@@ -20,6 +20,7 @@
 #include "patches.generated.h"
 
 // ---- YRpp（原版类型与地址声明）---------------------------------------------------------
+#include <Helpers/Macro.h>
 #include <Unsorted.h>
 #include <CCINIClass.h>
 #include <SessionClass.h>
@@ -270,6 +271,7 @@ static int g_humanHouses = 1;   // 运行期值（配置区在文件后方，避
 static int g_headless = 0;
 static int g_skipRender = 0;
 static int g_fixedSeed = 0;          // >0 = 固定种子（确定性实验）：钉住 Game::Seed 与场景 RNG
+static int g_probeBeginProd = 0;     // 1 = 记录 BeginProduction 的实参（学习生产语义，不改变行为）
 
 // ---- 跳过绘制：把 TacticalClass::Render(0x6D3D10) 的 vtable 槽位换成桩函数 -----------------
 // 依据：TacticalClass::Instance 是 0x887324 处的指针；游戏无 BaseReloc，vtable 里存的就是绝对地址。
@@ -818,6 +820,7 @@ void LoadSpawnConfig()
         g_cfg.SkipRender    = ini->ReadInteger(S, "SkipRender", g_cfg.SkipRender);
         g_skipRender        = g_cfg.SkipRender;
         g_fixedSeed         = g_cfg.Seed;   // >0 时启用确定性播种
+        g_probeBeginProd    = ini->ReadInteger(S, "ProbeBeginProd", 0);
         LogFmt("config: Headless=%d HumanHouses=%d", g_cfg.Headless, g_cfg.HumanHouses);
         char buf[256] = "";
         ini->ReadString(S, "Name", "", buf, sizeof(buf));
@@ -1012,6 +1015,22 @@ DEFINE_HOOK(0x7CD810, YRHook_ExeRun, 0x9)
             allOk = false;
     }
     LogFmt("ExeRun: patches %s", allOk ? "APPLIED" : "INCOMPLETE");
+    return 0;
+}
+
+// ---- 观测 HouseClass::BeginProduction 的真实调用（生产语义学习）--------------------------
+// 入口 0x4FA350：__thiscall，4 个栈参数（ret 0x10）。先只记录、不改变行为；
+// 等拿到 AI 触发的合法参数样本后，再把 produce 命令改成走这条原版路径。
+DEFINE_HOOK(0x4FA350, YRHook_BeginProduction_Probe, 0x5)
+{
+    if (!g_probeBeginProd)
+        return 0;
+    GET_STACK(DWORD, a1, 0x4);
+    GET_STACK(DWORD, a2, 0x8);
+    GET_STACK(DWORD, a3, 0xC);
+    GET_STACK(DWORD, a4, 0x10);
+    LogFmt("BeginProduction: this=%08X a1=%08X a2=%08X a3=%08X a4=%08X", (unsigned)R->ECX(), a1, a2, a3, a4);
+    FlushLog();
     return 0;
 }
 

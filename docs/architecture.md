@@ -176,6 +176,9 @@ opcode：`1=move(格坐标 p1,p2)` `2=attack(p1=目标实体 id)` `3=stop` `4=de
 
 **`HouseClass::BeginProduction` 静态分析结论（2026-10-13）**
 
+> 已就位：`SPAWN.INI [Settings] ProbeBeginProd=1` 会在每次原版调用时打印 4 个实参（`BeginProduction: this=… a1=… a2=… a3=… a4=…`）。
+> 用途：先让 **AI 自己造建筑**触发真实调用，取到合法参数样本后再把 `produce` 命令改走这条原版路径——不猜参数硬调。
+
 | 项 | 值 |
 |---|---|
 | 入口 | **0x4FA350**（Phobos 的 0x4FA520 hook 点在这个函数体内，是某个分支之后） |
