@@ -30,17 +30,30 @@
 #include <HouseClass.h>
 #include <MPGameModeClass.h>
 #include <WWMouseClass.h>
+#include <MapClass.h>
+#include <UnitClass.h>
+#include <CellClass.h>
 #include <Memory.h>
 
 namespace {
 
 void LogFmt(char const* fmt, ...);   // 前向声明：EnsureCtrl 早于其定义使用
+void FlushLog();                    // 同上：ProcessCommands 早于其定义使用
 
 // ---- 控制块（每实例一份命名共享内存；训练侧读写，无需逐帧文件 IO）--------------------
+// 训练侧命令（写入槽位后 cmd_write++；DLL 执行后 cmd_done++）
+struct CtrlCommand
+{
+    long seq;        // 非 0 表示该槽有效
+    long opcode;     // 1=move(格坐标 p1,p2) 2=attack(p1=目标实体 id) 3=stop 4=deploy
+    long entity_id;  // 执行者实体 id
+    long p1, p2;
+};
+
 struct CtrlBlock
 {
     unsigned int magic;         // 'RArC'
-    unsigned int version;       // 2
+    unsigned int version;       // 3
     volatile long paused;       // 1 = 暂停（跳过帧体）
     volatile long steps;        // 还需执行的帧数
     volatile long framesRan;    // 已执行帧数（帧尾自增）
@@ -50,6 +63,10 @@ struct CtrlBlock
     volatile long seed;         // Game::Seed(0xA8ED94) 当前值
     volatile long startFrame;   // 本局开始时的帧号（帧边界基准）
     volatile long inMatch;      // 1 = 已通过 StartScenario 进入对局
+    volatile long cmd_write;    // 训练侧：已写入命令数（单调）
+    volatile long cmd_done;     // DLL：已执行命令数（单调）
+    volatile long cmd_err;      // 最近一次命令执行错误码
+    CtrlCommand cmds[16];       // 命令环
 };
 static const unsigned int kCtrlMagic = 0x43724152u;  // "RArC"
 CtrlBlock* g_ctrl = nullptr;
@@ -102,10 +119,24 @@ void EnsureCtrl()
 }
 
 // ---- 观测快照（帧边界写入；seqlock：seq 奇=写入中，偶=稳定）-------------------------
+// 单个实体（训练侧只见到局内稳定 id，不暴露内存地址）
+struct ObsEntity
+{
+    long id;          // 局内稳定 ID（本 DLL 分配；重开后作废）
+    long whatami;     // AbstractType（0=Unit 1=Infantry 2=Building 6=Aircraft …）
+    long type_index;  // 类型注册表索引
+    long house;       // 所属房号（本机玩家 = player_index）
+    long x, y, z;     // 世界坐标（lepton；256 lepton = 1 格）
+    long health;      // 当前血量
+    long mission;     // 当前任务（Mission 枚举）
+    long is_building; // 1 = 建筑
+    long target_id;   // 当前目标实体 id（0 = 无 / 不在表内）
+};
+
 struct ObsBlock
 {
     unsigned int magic;          // 'RArO'
-    unsigned int version;        // 1
+    unsigned int version;        // 2
     volatile long seq;           // 序号（奇=写入中 / 偶=可读）
     volatile long frame;         // 帧号（帧边界）
     volatile long match_id;
@@ -122,6 +153,8 @@ struct ObsBlock
     volatile long owned_navy;
     volatile long defeated;
     volatile long houses;        // 场上房屋数（调试用；训练默认只给玩家可见信息）
+    volatile long entity_count;  // 有效实体数（<= kMaxEntities）
+    ObsEntity entities[200];     // 实体表（帧边界重写）
 };
 static const unsigned int kObsMagic = 0x4F724152u;  // "RArO"
 ObsBlock* g_obs = nullptr;
@@ -156,6 +189,50 @@ void EnsureObs()
     LogFmt("obs: shared memory '%s' ready", name);
 }
 
+// ---- 实体身份表（指针 -> 局内稳定 id）------------------------------------------------
+static const int kMaxEntities = 200;
+static const int kEntTableSize = 512;
+void* g_entPtr[kEntTableSize] = {nullptr};
+long  g_entId[kEntTableSize] = {0};
+int   g_entUsed = 0;
+long  g_nextEntityId = 1;
+long  g_entMatchId = -1;
+
+void ResetEntityTable()
+{
+    memset(g_entPtr, 0, sizeof(g_entPtr));
+    memset(g_entId, 0, sizeof(g_entId));
+    g_entUsed = 0;
+    g_nextEntityId = 1;
+}
+
+long EntityIdFor(void* ptr)
+{
+    if (!ptr)
+        return 0;
+    for (int i = 0; i < g_entUsed; ++i) {
+        if (g_entPtr[i] == ptr)
+            return g_entId[i];
+    }
+    if (g_entUsed >= kEntTableSize)
+        return 0;
+    g_entPtr[g_entUsed] = ptr;
+    g_entId[g_entUsed] = g_nextEntityId++;
+    ++g_entUsed;
+    return g_entId[g_entUsed - 1];
+}
+
+void* EntityPtrFor(long id)
+{
+    if (id <= 0)
+        return nullptr;
+    for (int i = 0; i < g_entUsed; ++i) {
+        if (g_entId[i] == id)
+            return g_entPtr[i];
+    }
+    return nullptr;
+}
+
 // 只在帧边界调用：写完 seq 为偶数，读侧用 seqlock 模式取一致快照
 void WriteObs()
 {
@@ -180,7 +257,116 @@ void WriteObs()
         g_obs->defeated = me->Defeated ? 1 : 0;
     }
     g_obs->houses = HouseClass::Array.Count;
+
+    // 实体表：帧边界重建（局身份变化时清空，保证旧 id 失效）
+    if (g_obs->match_id != g_entMatchId) {
+        ResetEntityTable();
+        g_entMatchId = g_obs->match_id;
+    }
+    int n = 0;
+    auto& arr = TechnoClass::Array;
+    for (int i = 0; i < arr.Count && n < kMaxEntities; ++i) {
+        TechnoClass* pT = arr.GetItem(i);
+        if (!pT || pT->InLimbo)
+            continue;
+        ObsEntity& e = g_obs->entities[n];
+        e.id = EntityIdFor(pT);
+        if (!e.id)
+            continue;
+        e.whatami = (long)pT->WhatAmI();
+        // 类型标识用类型名哈希（不依赖内部索引表，重开/换版本都稳定可读）
+        e.type_index = pT->GetType() ? (long)Fnv1a(pT->GetType()->Name) : -1;
+        e.house = pT->Owner ? (long)pT->Owner->ArrayIndex : -1;
+        CoordStruct crd = pT->GetCoords();
+        e.x = crd.X; e.y = crd.Y; e.z = crd.Z;
+        e.health = pT->Health;
+        e.mission = 0;   // 当前任务字段（MissionClass 内部成员）暂不导出，见 roadmap 第 3 日
+        e.is_building = (pT->WhatAmI() == AbstractType::Building) ? 1 : 0;
+        e.target_id = pT->Target ? EntityIdFor(pT->Target) : 0;
+        ++n;
+    }
+    g_obs->entity_count = n;
+
     g_obs->seq = g_obs->seq & ~1L;          // 变偶：完成
+}
+
+// ---- 命令执行（只在帧边界、游戏主线程上跑）------------------------------------------
+bool StillInGame(TechnoClass* p)
+{
+    auto& arr = TechnoClass::Array;
+    for (int i = 0; i < arr.Count; ++i) {
+        if (arr.GetItem(i) == p)
+            return true;
+    }
+    return false;
+}
+
+void ProcessCommands()
+{
+    if (!g_ctrl)
+        return;
+    {   // 诊断：首次进入与 cmd_write 变化时记一行（含 inMatch/paused 供排查）
+        static long lastWrite = -1;
+        static bool first = false;
+        if (!first || g_ctrl->cmd_write != lastWrite) {
+            first = true;
+            lastWrite = g_ctrl->cmd_write;
+            LogFmt("cmd: seen write=%ld done=%ld inMatch=%ld paused=%ld steps=%ld",
+                   g_ctrl->cmd_write, g_ctrl->cmd_done, g_ctrl->inMatch, g_ctrl->paused, g_ctrl->steps);
+            FlushLog();
+        }
+    }
+    if (!g_ctrl->inMatch)
+        return;
+    int guard = 0;
+    while (g_ctrl->cmd_done < g_ctrl->cmd_write && guard++ < 32) {
+        long const idx = g_ctrl->cmd_done % 16;
+        CtrlCommand const c = g_ctrl->cmds[idx];
+        long err = 0;
+        TechnoClass* pT = reinterpret_cast<TechnoClass*>(EntityPtrFor(c.entity_id));
+        if (!pT || !StillInGame(pT)) {
+            err = 1;                        // 实体不存在/已消失（训练侧应视为命令失败）
+        } else {
+            switch (c.opcode) {
+            case 1: {                       // move：目标格坐标
+                CellStruct cs{ (short)c.p1, (short)c.p2 };
+                CellClass* pCell = MapClass::Instance.TryGetCellAt(cs);
+                if (pCell)
+                    pT->SetDestination(pCell, true);
+                else
+                    err = 2;
+                break;
+            }
+            case 2: {                       // attack：目标实体
+                TechnoClass* pTarget = reinterpret_cast<TechnoClass*>(EntityPtrFor(c.p1));
+                if (pTarget && StillInGame(pTarget)) {
+                    pT->SetTarget(pTarget);
+                    pT->QueueMission(Mission::Attack, true);   // true = 立即开始该任务
+                    if (!pT->Target) {
+                        pT->Override_Mission(Mission::Attack, pTarget, nullptr);  // 兜底
+                        err = 6;
+                    }
+                } else {
+                    err = 3;
+                }
+                break;
+            }
+            case 3:                         // stop：回守卫
+                pT->QueueMission(Mission::Guard, false);
+                break;
+            case 4:                         // deploy：MCV 展开
+                if (pT->WhatAmI() == AbstractType::Unit)
+                    reinterpret_cast<UnitClass*>(pT)->Deploy();
+                else
+                    err = 4;
+                break;
+            default:
+                err = 5;
+            }
+        }
+        g_ctrl->cmd_err = err;
+        g_ctrl->cmd_done++;
+    }
 }
 
 char g_log[8192];
@@ -543,8 +729,8 @@ DEFINE_HOOK(0x55D360, YRHook_FrameStep_Begin, 0x5)
             Sleep(1);
             return 0x55DEDB;
         }
-        g_ctrl->framesRan;   // 保持字段被引用
     }
+    ProcessCommands();   // 本帧会执行：先消费训练侧命令（在游戏主线程上）
     return 0;
 }
 

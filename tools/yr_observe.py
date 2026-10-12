@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
-"""读取实例的帧边界观测快照（yr_hook.dll 的 ObsBlock，seqlock 一致性读取）。
+"""读取实例的帧边界观测快照（含实体表）。seqlock 一致性读取。
 
 用法：
-  py -3 tools/yr_observe.py --instance .local/instances/inst01
-  py -3 tools/yr_observe.py --instance .local/instances/inst01 --loop 5 --interval 0.5
+  py -3 tools/yr_observe.py --instance .local/instances/inst01 [--entities] [--limit 20] [--house 0] [--loop N --interval S]
 """
 import argparse
 import ctypes
@@ -21,10 +20,12 @@ k32.MapViewOfFile.restype = ctypes.c_void_p
 k32.MapViewOfFile.argtypes = [wt.HANDLE, wt.DWORD, wt.DWORD, wt.DWORD, ctypes.c_size_t]
 
 MAGIC = 0x4F724152
-FIELDS = ["magic", "version", "seq", "frame", "match_id", "seed", "in_match", "player_index",
+HEADER = ["magic", "version", "seq", "frame", "match_id", "seed", "in_match", "player_index",
           "money", "power_output", "power_drain", "owned_units", "owned_buildings",
-          "owned_infantry", "owned_aircraft", "owned_navy", "defeated", "houses"]
-FMT = "<II" + "l" * (len(FIELDS) - 2)
+          "owned_infantry", "owned_aircraft", "owned_navy", "defeated", "houses", "entity_count"]
+ENT = ["id", "whatami", "type_hash", "house", "x", "y", "z", "health", "mission", "is_building", "target_id"]
+MAX_ENT = 200
+FMT = "<II" + "l" * (len(HEADER) - 2) + "l" * (MAX_ENT * len(ENT))
 SIZE = struct.calcsize(FMT)
 FILE_MAP_ALL_ACCESS = 0xF001F
 
@@ -52,36 +53,52 @@ def attach(instance: str):
     return name, p
 
 
-def read_consistent(p, tries=200):
-    """seqlock 读：seq 为偶数且前后一致才算稳定快照。"""
+def snapshot(p, tries=200):
     for _ in range(tries):
-        b1 = struct.unpack(FMT, ctypes.string_at(p, SIZE))
-        if b1[2] & 1:            # seq 奇 = 正在写
-            time.sleep(0.0005)
-            continue
-        b2 = struct.unpack(FMT, ctypes.string_at(p, SIZE))
-        if b1[2] == b2[2]:
-            return dict(zip(FIELDS, b2))
+        a = struct.unpack(FMT, ctypes.string_at(p, SIZE))
+        if a[2] & 1:
+            time.sleep(0.0005); continue
+        b = struct.unpack(FMT, ctypes.string_at(p, SIZE))
+        if a[2] == b[2]:
+            break
         time.sleep(0.0005)
-    return dict(zip(FIELDS, struct.unpack(FMT, ctypes.string_at(p, SIZE))))
+    hdr = dict(zip(HEADER, b[:len(HEADER)]))
+    ents = []
+    base = len(HEADER)
+    for i in range(min(hdr["entity_count"], MAX_ENT)):
+        off = base + i * len(ENT)
+        ents.append(dict(zip(ENT, b[off:off + len(ENT)])))
+    hdr["entities"] = ents
+    return hdr
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--instance", required=True)
-    ap.add_argument("--loop", type=int, default=0, help="采样次数（0 = 一次）")
+    ap.add_argument("--entities", action="store_true", help="输出实体表")
+    ap.add_argument("--limit", type=int, default=20)
+    ap.add_argument("--house", type=int, default=None, help="只看某房号")
+    ap.add_argument("--loop", type=int, default=0)
     ap.add_argument("--interval", type=float, default=0.5)
     ns = ap.parse_args()
 
     name, p = attach(ns.instance)
-    snap = read_consistent(p)
+    snap = snapshot(p)
     if snap["magic"] != MAGIC:
-        print(json.dumps({"error": "obs block not initialised (game not running?)", "name": name, "raw": snap}, ensure_ascii=False))
+        print(json.dumps({"error": "obs block not initialised", "name": name, "raw": {k: snap[k] for k in HEADER}}, ensure_ascii=False))
         return 2
+
     n = ns.loop if ns.loop > 0 else 1
     for i in range(n):
-        snap = read_consistent(p)
-        print(json.dumps(snap, ensure_ascii=False))
+        s = snapshot(p)
+        out = {k: s[k] for k in HEADER}
+        if ns.entities:
+            ents = s["entities"]
+            if ns.house is not None:
+                ents = [e for e in ents if e["house"] == ns.house]
+            out["entities"] = ents[: ns.limit]
+            out["entities_total"] = len(s["entities"])
+        print(json.dumps(out, ensure_ascii=False))
         if i + 1 < n:
             time.sleep(ns.interval)
     return 0

@@ -120,6 +120,30 @@ AI 槽位（**只填 `1..AIPlayers`，其余置 -1**，全填 -1 会被当成空
 
 **已知限制**：暂停期间不跑消息泵（帧体被跳过），窗口 `Responding=False`。对"无画面训练"无影响；第 4 日做无画面改造时一并处理（保留隐藏窗口与必要消息处理）。
 
+## 第 3 日（进行中）：实体级观测 + 命令通道
+
+**实体观测（`ObsBlock` 内嵌实体表，最多 200 条，帧边界重建）**
+
+| 字段 | 含义 |
+|---|---|
+| `id` | 局内稳定 ID（DLL 维护 指针→id 表；`match_id` 变化即清空，旧 id 失效；**不暴露内存地址**） |
+| `whatami` | `AbstractType`：**1=Unit 2=Aircraft 6=Building 15=Infantry**（0=None；实测踩过：把 1 当步兵会误判） |
+| `type_hash` | 类型名字符串的 FNV-1a 哈希（不依赖内部索引表） |
+| `house` | 所属房号（`player_index` = 本机玩家） |
+| `x,y,z` | 世界坐标（lepton，256 lepton = 1 格） |
+| `health / is_building / target_id` | 血量 / 是否建筑 / 当前目标实体 id |
+
+数据源 `TechnoClass::Array`；观测口径为**玩家可见**（当前版本仍包含其它房实体，训练侧过滤由协议层做，见 roadmap）。
+
+**命令通道（`CtrlBlock` 内嵌 16 槽命令环）**：训练侧填槽后 `cmd_write++`，DLL 在**帧起点钩子**（本帧将执行时）于游戏主线程消费并 `cmd_done++`，错误码写 `cmd_err`。
+opcode：`1=move(格坐标 p1,p2)` `2=attack(p1=目标实体 id)` `3=stop` `4=deploy`。
+执行前用 `TechnoClass::Array` 校验对象仍存活（已消失 → `err=1`，训练侧应视为命令失败）；移动走 `MapClass::TryGetCellAt` + `SetDestination`，攻击走 `SetTarget` + `QueueMission(Mission::Attack, true)`（`true`=立即开始；实测 `false` 不会接战）。
+
+**实测（2026-10-13，第 3 日）**
+- move：命令 MCV 从 (74,118) 到 (81,121)，`step 300` 后**精确抵达 (81,121)**（移动 10 格），`cmd_err=0`。
+- attack：命令坦克（hp 300）攻击 6 格外的建筑（hp 1000），`step 600` 后距离缩到 1 格且**目标掉血 1000 → 710**，我方 `target_id=17` 已锁定。
+- 工具：`tools/yr_observe.py --entities`、`tools/yr_cmd.py {move|attack|stop|deploy}`。
+
 ## 观测到的启动时序（实例可用性判据）
 
 示例（inst01，800x600 窗口化）：进程创建 → 主菜单可渲染约需 **25–30 s**（此前窗口客户区为全黑，属正常加载阶段，不是故障）。
