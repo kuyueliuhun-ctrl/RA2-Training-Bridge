@@ -45,6 +45,8 @@ E:\RA2YR                     原版安装：只读，永不被修改
 | 1 | AppMutex `29e3bb2a-2f36-11d3-a72c-0090272fa661`（RVA 0x440F14） | `push` @0x2BBE56，`CreateMutexA` @0x2BBE5F，`cmp eax,0xB7` @0x2BBE70，`jne` @0x2BBE75 | 已存在 → 聚焦已有窗口、打印 "TibSun is already running...Bail!"、`return 0` 退出 | 跳转补丁 0x2BBE56 → 0x2BBEE3（已实施，字节 `E9 88 00 00 00`） |
 | 2 | AutoPlayMutex `01AF9993-3492-11d3-8F6F-0060089C05B1`（RVA 0x440EB0） | 0x2BBEE9 起：`OpenMutexA` → `WaitForSingleObject(30000)` → `CreateMutexA` → `Sleep(2500)` 重试环（0x2BBFA7） | 已存在则等待最长 30 s 并重试——**多实例并发启动会被串行化**，与其它 YR 系程序（含用户的 MO）互相阻塞 | 运行器按 3–5 s 错峰启动；后续可改为把 GUID 串按实例改写为唯一名 |
 
+> **与用户自用游戏的交叉影响**：本项目实例运行期间会持有 AutoPlayMutex，用户自己启动的 Mental Omega（同系程序）会被同样串行化（最多等待 30 s）。运行实验前先确认用户不在游戏内，实验后按登记表清理。
+
 > 注意：`CopyProtect__IsLauncherRunning` 是 WinMain 之前的独立子函数（0x49F5C0，内部同样 `CreateMutexA`+`cmp 0xB7`），直启返回假即打印 "Launcher not running....Bail!" 并 `return 0`——这是"必须打补丁才能直启"的直接原因。
 
 ## 关键挂钩点（生态证据 + 本地字节互证）
@@ -68,6 +70,11 @@ E:\RA2YR                     原版安装：只读，永不被修改
   停止一律用 `tools/yr_stop.py`（路径不符则拒绝终止）。**禁止按映像名批量杀**——本机同时运行着用户自用的 Mental Omega（同映像名 `gamemd.exe`），2026-10-13 已发生一次误伤事故。
 - 实例目录、日志、证据截图都落在 `.local/`；每次实验后按 PID 清理并复核。
 - 本机同时存在两套游戏栈：`E:\RA2YR`（原版 1.001 副本，本项目对象）与 `E:\Mental Omega`（用户自用，Ares+Phobos+Syringe，注册表 InstallPath 指向它）。二者互不影响，但注册表 `Westwood\Yuri's Revenge` 只与启动器有关。
+
+## 观测到的启动时序（实例可用性判据）
+
+示例（inst01，800x600 窗口化）：进程创建 → 主菜单可渲染约需 **25–30 s**（此前窗口客户区为全黑，属正常加载阶段，不是故障）。
+等待 30 s 再判定实例状态；判定手段：`Get-Process` 的 `MainWindowTitle/Responding` + `tools/capture_window.ps1` 抓窗口画面。
 
 ## 运行方式（当前）
 

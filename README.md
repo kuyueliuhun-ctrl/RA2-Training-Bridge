@@ -11,7 +11,7 @@
 | 每实例可写目录隔离 | ✅ | `scripts/game_copy.ps1` + `scripts/instance_config.ps1`（INI/ddraw.ini 为真实副本） |
 | 不经启动器直接运行原版 exe | ✅ | CopyProtect 三处补丁，见 `configs/gamemd_1001.json` |
 | 跳过单实例守卫 | ✅ | AppMutex 跳转补丁（`0x6BBE56` → `0x6BBEE3`） |
-| **两个真实实例同一桌面会话并存** | ✅ | 2026-10-13 00:15/00:16，pid 38584(inst01) + 35868(inst02)，窗口标题均为 "Yuri's Revenge"，内存补丁已在进程内逐字节复核 |
+| **两个真实实例同一桌面会话并存** | ✅ | 2026-10-13 00:24，pid 9672(inst01) + 7912(inst02) 同时存活、均进入主菜单并正常渲染；内存补丁逐字节复核；截图 `.local/evidence/inst01.png`、`inst02.png`；按登记表安全停止 |
 | 按配置直接进入场景（spawn.ini） | ⏳ | 下一步：注入自研钩子 DLL |
 | 无画面运行 / 按步推进（第 4–5 日） | ⏳ | 逐帧挂钩点候选 `0x55DDA0`（MainLoop_AfterRender） |
 

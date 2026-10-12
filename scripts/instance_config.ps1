@@ -10,6 +10,8 @@ param(
   [int]$Width = 800,
   [int]$Height = 600,
   [int]$MaxFps = 60,
+  [int]$PosX = -1,
+  [int]$PosY = -1,
   [switch]$Fullscreen
 )
 
@@ -60,6 +62,8 @@ $dLines = Set-IniValue $dLines 'ddraw' 'fullscreen'    ($(if ($Fullscreen) { 'tr
 $dLines = Set-IniValue $dLines 'ddraw' 'noactivateapp' 'true'
 $dLines = Set-IniValue $dLines 'ddraw' 'maxfps'        $MaxFps
 $dLines = Set-IniValue $dLines 'ddraw' 'maintas'       'false'
+if ($PosX -ge 0) { $dLines = Set-IniValue $dLines 'ddraw' 'posX' $PosX }
+if ($PosY -ge 0) { $dLines = Set-IniValue $dLines 'ddraw' 'posY' $PosY }
 [IO.File]::WriteAllText($ddraw, ($dLines -join $nl), $gbk)
 
 [pscustomobject]@{ Instance=$dir; Screen="$Width x $Height"; Windowed=(-not $Fullscreen); MaxFps=$MaxFps } | Format-List
