@@ -23,6 +23,7 @@
 #include <Unsorted.h>
 #include <CCINIClass.h>
 #include <SessionClass.h>
+#include <Randomizer.h>
 #include <GameModeOptionsClass.h>
 #include <GameOptionsClass.h>
 #include <ScenarioClass.h>
@@ -268,6 +269,7 @@ void* EntityPtrFor(long id)
 static int g_humanHouses = 1;   // 运行期值（配置区在文件后方，避免移动定义）
 static int g_headless = 0;
 static int g_skipRender = 0;
+static int g_fixedSeed = 0;          // >0 = 固定种子（确定性实验）：钉住 Game::Seed 与场景 RNG
 
 // ---- 跳过绘制：把 TacticalClass::Render(0x6D3D10) 的 vtable 槽位换成桩函数 -----------------
 // 依据：TacticalClass::Instance 是 0x887324 处的指针；游戏无 BaseReloc，vtable 里存的就是绝对地址。
@@ -815,6 +817,7 @@ void LoadSpawnConfig()
         g_headless          = g_cfg.Headless;
         g_cfg.SkipRender    = ini->ReadInteger(S, "SkipRender", g_cfg.SkipRender);
         g_skipRender        = g_cfg.SkipRender;
+        g_fixedSeed         = g_cfg.Seed;   // >0 时启用确定性播种
         LogFmt("config: Headless=%d HumanHouses=%d", g_cfg.Headless, g_cfg.HumanHouses);
         char buf[256] = "";
         ini->ReadString(S, "Name", "", buf, sizeof(buf));
@@ -909,8 +912,14 @@ bool StartSkirmish(const char* scenarioName)
     node->Time    = -1;
     Game::PlayerCount = NodeNameType::Array.Count;
 
-    // [7] 随机种子（原流程在 0x52E619 也会调用）
-    Game::InitRandom();
+    // [7] 随机种子：固定种子时不调用 Game::InitRandom（它会把 Game::Seed 换成时钟值），
+    //     改由 0x5C489C 钩子在场景初始化那一刻强制播种。
+    if (g_fixedSeed > 0) {
+        Game::Seed = g_fixedSeed;
+        LogFmt("seed: fixed seed configured (%d) -> defer to scenario-init hook", g_fixedSeed);
+    } else {
+        Game::InitRandom();
+    }
 
     // [8] GameMode = Skirmish（PlayerCount==1 且非战役）
     pSession->GameMode = GameMode::Skirmish;
@@ -1003,6 +1012,21 @@ DEFINE_HOOK(0x7CD810, YRHook_ExeRun, 0x9)
             allOk = false;
     }
     LogFmt("ExeRun: patches %s", allOk ? "APPLIED" : "INCOMPLETE");
+    return 0;
+}
+
+// ---- 确定性播种：拦下场景初始化里的 call Game::InitRandom（0x5C489C）--------------------
+// 背景：Game::InitRandom 自身会做 Game::Seed = <时钟>()，所以配置的种子会被冲掉；
+// 该调用点位于场景初始化路径（其后紧跟读 Game::Seed 的日志调用）。
+DEFINE_HOOK(0x5C489C, YRHook_ScenarioInitRandom, 0x5)
+{
+    if (g_fixedSeed > 0) {
+        Game::Seed = g_fixedSeed;
+        new (&ScenarioClass::Instance->Random) Randomizer((DWORD)g_fixedSeed);
+        LogFmt("seed: forced Game::Seed=%d + reseeded scenario RNG (skipped game InitRandom)", g_fixedSeed);
+        FlushLog();
+        return 0x5C48A1;   // 跳过原 call Game::InitRandom
+    }
     return 0;
 }
 

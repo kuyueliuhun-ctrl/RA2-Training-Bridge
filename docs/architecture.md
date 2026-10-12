@@ -285,7 +285,8 @@ opcode：`1=move(格坐标 p1,p2)` `2=attack(p1=目标实体 id)` `3=stop` `4=de
 
 三条处理（按安全性排序）：
 
-1. **影片包置空（推荐，生态已验证）**：CnCNet 参考安装 `C:\Ra2Game412` 里 `movies01.mix`、`movmd03.mix` 都是 **0 字节**——即"删掉影片包来跳过开场动画"是社区做法。
+1. **影片包置空（推荐，生态已验证）**：CnCNet 参考安装里的 movies01.mix / movmd03.mix 都是 **0 字节**，心灵终结的 movmo03.mix 同样如此——"置空影片包跳过开场动画"是社区通行做法（单靠 [Intro] Play=no 不足以消除用户看到的开屏动画）。
+   现成脚本：scripts/disable_movies.ps1 -GameDir <目录> [-WhatIf|-Restore]：把影片包**移动**到 <目录>.movies_backup 再建 0 字节同名文件，可一键还原；theme*.mix（配乐）不在默认列表内。
    我们在**实例目录**里照做：先 `Remove-Item` 断开硬链接，再新建空文件（**绝不能就地写入**，否则会改到基准副本与原版安装；已实测原版 `movies01.mix` 357 MB / `movies02.mix` 304 MB 保持原样）。
    该步骤已进入 `scripts/instance_deploy.ps1`（默认执行，`-KeepMovies` 可关闭）。
 2. **打开 YR 自带的窗口化键**：`RA2MD.INI [Video] Windowed=True` + `NoWindowFrame=True`（CnCNet 安装即如此），与 cnc-ddraw 的 `ddraw.ini [ddraw] windowed=true` 形成双保险。
