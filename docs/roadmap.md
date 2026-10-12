@@ -21,7 +21,7 @@
 
 ## 待验证/风险
 
-- 观察到一次额外的 `gamemd.exe` 影子进程（pid 38708，无路径、OpenProcess 拒绝访问）：需确认原版是否在启动时自派生进程（后续用调试探针的 CREATE_PROCESS 事件核查）。
+- ~~影子 `gamemd.exe` 进程~~ **已查明**：是用户本机 Mental Omega 栈自身启动的（`Syringe.exe` → `gamemd.exe`，以管理员完整性运行故路径不可读），与本项目实例无关。
 - 生态地址来自 CnCNet/yrpp-spawner（固定 commit）与本机字节互证，但"直进对局"分支的实现（`Spawner.cpp`）尚未在本机跑通。
 - 本机为"集成补丁"副本：`CopyProtect__Validate` 与 `GetCDIndex` 已被预先修改，替换 exe 后补丁表需同步复核（启动器会因签名不符而拒绝启动，属预期保护）。
 

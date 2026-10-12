@@ -47,6 +47,12 @@ E:\RA2YR                     原版安装：只读，永不被修改
 | 主循环（渲染后） | 0x55DDA0 | `B9 60 BC A8 00 E8 86 66 07 00 …` | 逐帧挂钩首选（第 2 日） |
 | 直进对局 | Main_Game 0x48CDD3 / 0x48CFAA | `E8 …（call rel32）` | 改跳自研 StartScenario |
 
+## 运行与清理约定
+
+- **只按记录的 PID 终止进程，禁止按映像名批量杀**（本机同时运行着用户的 Mental Omega 实例，按名杀会误伤）。
+- 实例目录、日志、证据截图都落在 `.local/`；每次实验后按 PID 清理并复核。
+- 本机同时存在两套游戏栈：`E:\RA2YR`（原版 1.001 副本，本项目对象）与 `E:\Mental Omega`（用户自用，Ares+Phobos+Syringe，注册表 InstallPath 指向它）。二者互不影响，但注册表 `Westwood\Yuri's Revenge` 只与启动器有关。
+
 ## 运行方式（当前）
 
 `tools/yr_launch.py`：`CreateProcess(CREATE_SUSPENDED)` → 逐项校验 `expect` → 写入补丁 → `ResumeThread`；任何签名不符即终止且不启动。
