@@ -29,7 +29,7 @@ FLDS = ["magic", "version", "paused", "steps", "frames_ran", "current_frame", "u
 FMT = "<II" + "l" * (len(FLDS) - 2) + "l" * (SLOTS * 5)
 SIZE = struct.calcsize(FMT)
 FILE_MAP_ALL_ACCESS = 0xF001F
-OPCODES = {"move": 1, "attack": 2, "stop": 3, "deploy": 4}
+OPCODES = {"move": 1, "attack": 2, "stop": 3, "deploy": 4, "produce": 5}
 
 
 def fnv1a(text: str) -> int:
@@ -42,6 +42,10 @@ def fnv1a(text: str) -> int:
         h ^= ord(c)
         h = (h * 16777619) & 0xFFFFFFFF
     return h
+
+
+def signed32(v: int) -> int:
+    return v - 0x100000000 if v >= 0x80000000 else v
 
 
 def attach(instance: str):
@@ -77,6 +81,8 @@ def main():
     ap.add_argument("--unit", type=int, default=0)
     ap.add_argument("--target", type=int, default=0)
     ap.add_argument("--cell", type=int, nargs=2, default=[0, 0])
+    ap.add_argument("--type", type=str, default="", help="produce：类型名（如 GAPOWR），按 FNV-1a 转 hash 下发")
+    ap.add_argument("--house", type=int, default=-1, help="produce：目标房号（默认本机玩家）")
     ns = ap.parse_args()
 
     name, p = attach(ns.instance)
@@ -94,6 +100,11 @@ def main():
         p1, p2 = ns.cell
     elif ns.cmd == "attack":
         p1 = ns.target
+    elif ns.cmd == "produce":
+        if not ns.type:
+            raise SystemExit("produce 需要 --type <类型名>")
+        p1 = signed32(fnv1a(ns.type))
+        p2 = ns.house
 
     idx = d["cmd_write"] % SLOTS
     d["cmds"][idx] = [d["cmd_write"] + 1, op, ns.unit, p1, p2]

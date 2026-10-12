@@ -31,6 +31,11 @@
 #include <MPGameModeClass.h>
 #include <WWMouseClass.h>
 #include <MapClass.h>
+#include <FactoryClass.h>
+#include <BuildingTypeClass.h>
+#include <UnitTypeClass.h>
+#include <InfantryTypeClass.h>
+#include <AircraftTypeClass.h>
 #include <UnitClass.h>
 #include <CellClass.h>
 #include <Memory.h>
@@ -119,6 +124,13 @@ void EnsureCtrl()
 }
 
 // ---- 观测快照（帧边界写入；seqlock：seq 奇=写入中，偶=稳定）-------------------------
+// 类型目录条目（训练侧用 hash 指代类型，名称对照写在 yr_hook.log）
+struct ObsTypeEntry
+{
+    long hash;
+    long kind;
+};
+
 // 单个房屋的经济/控制状态（供多受控玩家使用）
 struct ObsHouse
 {
@@ -169,6 +181,8 @@ struct ObsBlock
     volatile long defeated;
     volatile long houses;        // 场上房屋数（调试用；训练默认只给玩家可见信息）
     volatile long entity_count;  // 有效实体数（<= kMaxEntities）
+    volatile long type_count;    // 类型目录条目数（catalog）
+    ObsTypeEntry types[512];     // 类型目录：{hash, kind}（kind 1=建筑 2=载具 3=步兵 4=空军）
     volatile long obs_house_count;
     ObsHouse obs_houses[8];      // 逐房经济（受控玩家可多于一房）
     ObsEntity entities[200];     // 实体表（帧边界重写）
@@ -252,6 +266,38 @@ void* EntityPtrFor(long id)
 
 static int g_humanHouses = 1;   // 运行期值（配置区在文件后方，避免移动定义）
 
+// 类型目录落盘（hash kind name），供训练侧做 hash<->名称 对照
+void WriteCatalogFile()
+{
+    char path[MAX_PATH]{};
+    if (!GetModuleFileNameA(nullptr, path, MAX_PATH))
+        return;
+    for (int i = (int)lstrlenA(path) - 1; i >= 0; --i) {
+        if (path[i] == 92) { path[i + 1] = 0; break; }
+    }
+    lstrcatA(path, "yr_catalog.txt");
+    HANDLE h = CreateFileA(path, GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE)
+        return;
+    char line[256];
+    auto dump = [&](auto& arr, long kind) {
+        for (auto const& pT : arr) {
+            if (!pT)
+                continue;
+            int n = _snprintf_s(line, sizeof(line), _TRUNCATE, "%ld %ld %s\r\n", (long)Fnv1a(pT->Name), kind, pT->Name);
+            if (n > 0) {
+                DWORD w = 0;
+                WriteFile(h, line, (DWORD)n, &w, nullptr);
+            }
+        }
+    };
+    dump(BuildingTypeClass::Array, 1);
+    dump(UnitTypeClass::Array, 2);
+    dump(InfantryTypeClass::Array, 3);
+    dump(AircraftTypeClass::Array, 4);
+    CloseHandle(h);
+}
+
 // 只在帧边界调用：写完 seq 为偶数，读侧用 seqlock 模式取一致快照
 void WriteObs()
 {
@@ -321,6 +367,28 @@ void WriteObs()
     if (g_obs->match_id != g_entMatchId) {
         ResetEntityTable();
         g_entMatchId = g_obs->match_id;
+        // 类型目录（catalog）：每局一次，同时把 hash<->名称 写进日志供训练侧对照
+        int tn = 0;
+        LogFmt("catalog: begin");
+        auto addTypes = [&](auto& arr, long kind) {
+            for (auto const& pT : arr) {
+                if (!pT || tn >= 512)
+                    continue;
+                long h = (long)Fnv1a(pT->Name);
+                g_obs->types[tn].hash = h;
+                g_obs->types[tn].kind = kind;
+                ++tn;
+                LogFmt("catalog: %ld %ld %s", h, kind, pT->Name);
+            }
+        };
+        addTypes(BuildingTypeClass::Array, 1);
+        addTypes(UnitTypeClass::Array, 2);
+        addTypes(InfantryTypeClass::Array, 3);
+        addTypes(AircraftTypeClass::Array, 4);
+        g_obs->type_count = tn;
+        LogFmt("catalog: end (count=%d)", tn);
+        FlushLog();
+        WriteCatalogFile();
     }
     int n = 0;
     auto& arr = TechnoClass::Array;
@@ -347,6 +415,20 @@ void WriteObs()
     g_obs->entity_count = n;
 
     g_obs->seq = g_obs->seq & ~1L;          // 变偶：完成
+}
+
+// ---- 类型查找（按名称 hash，覆盖建筑/载具/步兵/空军）----------------------------------
+TechnoTypeClass* FindTypeByHash(long hash)
+{
+    for (auto const& pT : BuildingTypeClass::Array)
+        if (pT && (long)Fnv1a(pT->Name) == hash) return pT;
+    for (auto const& pT : UnitTypeClass::Array)
+        if (pT && (long)Fnv1a(pT->Name) == hash) return pT;
+    for (auto const& pT : InfantryTypeClass::Array)
+        if (pT && (long)Fnv1a(pT->Name) == hash) return pT;
+    for (auto const& pT : AircraftTypeClass::Array)
+        if (pT && (long)Fnv1a(pT->Name) == hash) return pT;
+    return nullptr;
 }
 
 // ---- 命令执行（只在帧边界、游戏主线程上跑）------------------------------------------
@@ -382,6 +464,51 @@ void ProcessCommands()
         long const idx = g_ctrl->cmd_done % 16;
         CtrlCommand const c = g_ctrl->cmds[idx];
         long err = 0;
+        // 无执行者实体的命令（produce）：先处理，避免被实体查找拦下
+        if (c.opcode == 5) {
+            TechnoTypeClass* pType = FindTypeByHash(c.p1);
+            HouseClass* pOwner = (c.p2 >= 0 && c.p2 < HouseClass::Array.Count)
+                                     ? HouseClass::Array.GetItem((int)c.p2)
+                                     : HouseClass::CurrentPlayer;
+            if (!pType) {
+                err = 7;                    // 类型不存在
+            } else if (!pOwner) {
+                err = 8;                    // 找不到房
+            } else {
+                // 生产建筑判定与游戏自身一致：建筑的 Type->Factory == 被生产物的 AbstractType
+                FactoryClass* pFactory = nullptr;
+                for (auto const& pBld : pOwner->Buildings) {
+                    if (pBld && pBld->Type && pBld->Type->Factory == pType->WhatAmI()
+                        && pBld->Type->Naval == pType->Naval && pBld->Factory) {
+                        pFactory = pBld->Factory;
+                        break;
+                    }
+                }
+                if (!pFactory)
+                    pFactory = pOwner->GetPrimaryFactory(pType->WhatAmI(), pType->Naval, BuildCat::DontCare);
+                if (!pFactory) {
+                    LogFmt("produce-miss: house=%d buildings=%d want=(whatami=%d naval=%d) [%s]",
+                           pOwner->ArrayIndex, pOwner->Buildings.Count, (int)pType->WhatAmI(), (int)pType->Naval, pType->Name);
+                    for (auto const& pBld : pOwner->Buildings) {
+                        if (pBld && pBld->Type)
+                            LogFmt("   have: %s factory=%d naval=%d hasFactoryPtr=%d",
+                                   pBld->Type->Name, (int)pBld->Type->Factory, (int)pBld->Type->Naval, pBld->Factory ? 1 : 0);
+                    }
+                    FlushLog();
+                }
+                if (!pFactory) {
+                    err = 9;                // 没有对应生产建筑
+                } else if (!pFactory->DemandProduction(pType, pOwner, false)) {
+                    err = 10;               // 排产被拒（资金/前置/上限）
+                } else {
+                    LogFmt("produce: house %d -> %s (hash=%ld)", pOwner->ArrayIndex, pType->Name, c.p1);
+                    FlushLog();
+                }
+            }
+            g_ctrl->cmd_err = err;
+            g_ctrl->cmd_done++;
+            continue;
+        }
         TechnoClass* pT = reinterpret_cast<TechnoClass*>(EntityPtrFor(c.entity_id));
         if (!pT || !StillInGame(pT)) {
             err = 1;                        // 实体不存在/已消失（训练侧应视为命令失败）
@@ -414,10 +541,13 @@ void ProcessCommands()
                 pT->QueueMission(Mission::Guard, false);
                 break;
             case 4:                         // deploy：MCV 展开
-                if (pT->WhatAmI() == AbstractType::Unit)
-                    reinterpret_cast<UnitClass*>(pT)->Deploy();
-                else
+                if (pT->WhatAmI() == AbstractType::Unit) {
+                    UnitClass* pU = reinterpret_cast<UnitClass*>(pT);
+                    if (!pU->TryToDeploy())
+                        pU->Deploy();       // 兜底：直接置部署任务
+                } else {
                     err = 4;
+                }
                 break;
             default:
                 err = 5;
@@ -428,7 +558,7 @@ void ProcessCommands()
     }
 }
 
-char g_log[8192];
+char g_log[32768];
 unsigned int g_logLen = 0;
 
 void LogFmt(char const* fmt, ...)

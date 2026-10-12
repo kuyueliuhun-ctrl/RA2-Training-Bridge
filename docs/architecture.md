@@ -158,6 +158,20 @@ opcode：`1=move(格坐标 p1,p2)` `2=attack(p1=目标实体 id)` `3=stop` `4=de
 - **两个受控玩家各自独立受控**：房 0 单位 (75,30)→(80,32)、房 1 单位 (74,118)→(79,120)，均**精确抵达**、`cmd_err=0`。
 - **双方交火**：我方 4 车突击房 1 目标，`step` 过程中目标掉血 1000→740；我方编队在对方还击下全灭（自动索敌按设计保留）。
 
+## 运营/生产（第 3 日，进行中）
+
+**类型目录（catalog）**：每局开始时把建筑/载具/步兵/空军的全部类型导出为 `yr_catalog.txt`（`hash kind name`，561 条），同时在 `ObsBlock.types[512]` 里给出 `{hash, kind}`。训练侧用 FNV-1a(名称) 指代类型（与 DLL 同一算法，含大小写折叠）。注意 `AbstractTypeClass::Name` 在本镜像里是**显示名**（"Allied Power Plant"），不是 INI ID（GAPOWR）。
+
+**命令**：`opcode 5 = produce {p1 = 类型 hash, p2 = 房号(-1=本机玩家)}`；`opcode 4 = deploy`（MCV 展开）。
+
+**已完成并实测**
+- `deploy`：`TryToDeploy()`（失败再兜底 `Deploy()`）→ MCV 成功展开为**建造厂**（`owned_buildings 0→1`，实体表出现建筑）。
+- 命令分派修正：无执行者实体的命令（produce）必须**在实体查找之前**处理，否则会被 "实体不存在" 拦下（`err=1`）。
+
+**当前阻塞（已定位，未解决）**：`produce` 走到工厂判定时返回 `err=9`。诊断日志（`produce-miss`）显示：
+建造厂 `Type->Factory=7`（= `AbstractType::BuildingType`）与目标 `whatami=7`、`naval=0` **完全匹配**，但该建筑的 **`BuildingClass::Factory` 指针为 NULL** —— 即原版在我方路径下尚未为该生产建筑建立 `FactoryClass` 实例（正常游戏流程里由建造完成/侧栏排产触发）。
+下一步可选：(a) 等待建造完成状态后再试（已验证 13 游戏秒仍为空）；(b) 查找侧栏点击进生产时调用的入口函数；(c) 自行 `GameCreate<FactoryClass>` + `HouseClass::SetPrimaryFactory`（需确认构造参数）。
+
 ## 观测到的启动时序（实例可用性判据）
 
 示例（inst01，800x600 窗口化）：进程创建 → 主菜单可渲染约需 **25–30 s**（此前窗口客户区为全黑，属正常加载阶段，不是故障）。

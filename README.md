@@ -16,7 +16,7 @@
 | 32 位钩子注入链（SyringeEx 自建） | ✅ | 自源码构建 `Syringe.exe`（v145 工具集）→ `.syhks00` 钩子安装 + `.syexe00` 宿主校验；`yr_hook.dll` 版本门拒绝非 1.001 |
 | **帧边界观测快照** | ✅ | `Local\RA_r_obs_<hash>` seqlock 快照：frame/match_id/seed/资金/电力/单位与建筑计数/败北；暂停时零写入，step 后帧号精确对齐；两实例互不串局 |
 | **按步推进（暂停 / step 1·4·8）** | ✅ | 帧起点 0x55D360 + 帧尾 0x55D871/0x55DEC1/0x55DED5 钩子；控制通道 `Local\RA_r_ctrl_<hash>` 共享内存 + `tools/yr_control.py`；实测 step 精确、暂停零增长、CPU 0.14 s/3 s |
-| **实体观测 + 下令（第 3 日）** | 🚧 | 实体表（id/类型/坐标/血量/目标，200 条）+ 命令环（move/attack/stop/deploy）+ **同进程双受控玩家**（`HumanHouses=2`）；实测：移动精确到位、攻击掉血、两受控玩家各自独立受控并交火；工具 `yr_observe.py` / `yr_cmd.py`；待做：生产/维修/出售/特殊能力 |
+| **实体观测 + 下令（第 3 日）** | 🚧 | 实体表（id/类型/坐标/血量/目标，200 条）+ 命令环（move/attack/stop/deploy）+ **同进程双受控玩家**（`HumanHouses=2`）；实测：移动精确到位、攻击掉血、两受控玩家各自独立受控并交火、MCV 展开为建造厂；工具 `yr_observe.py` / `yr_cmd.py`；待做：生产（已定位 `FactoryClass` 为空）/放置/维修/出售/特殊能力 |
 | 无画面运行（第 4 日） | ⏳ | 绘制跳过与焦点处理未做；暂停期间窗口不响应消息泵 |
 
 ## 快速开始
