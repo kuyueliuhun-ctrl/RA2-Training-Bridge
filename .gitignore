@@ -1,0 +1,18 @@
+# 本地运行产物、游戏副本与缓存，不入库
+.local/
+
+# 构建产物
+target/
+build/
+out/
+*.obj
+*.pdb
+*.ilk
+
+# Python
+__pycache__/
+*.pyc
+
+# 日志与临时文件
+*.log
+*.tmp

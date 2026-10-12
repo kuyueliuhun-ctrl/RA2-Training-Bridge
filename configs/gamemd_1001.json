@@ -1,0 +1,46 @@
+{
+  "game": "Yuri's Revenge 1.001 (gamemd.exe, 集成补丁副本)",
+  "sha256": "7B8A068535D6AF06845EDF95AE829B113D00C02909330E16F197426CD7DB94B6",
+  "image_base": "0x400000",
+  "_note": "地址为 VRA（image_base + RVA）；本 exe 的节表 RawPtr==VA，故 文件偏移 = VRA - 0x400000。expect 是原版/本副本磁盘上的原始字节，用于启动前签名校验。",
+  "patches": [
+    {
+      "name": "CopyProtect__IsLauncherRunning",
+      "va": "0x49F5C0",
+      "expect": "51 53 56 68 08 F4 81 00",
+      "replace": "B0 01 C3",
+      "why": "强制返回 true，允许不经启动器直接运行",
+      "source": "CnCNet/yrpp-spawner@d133ceb src/Misc/CopyProtection.cpp"
+    },
+    {
+      "name": "CopyProtect__NotifyLauncher",
+      "va": "0x49F620",
+      "expect": "83 EC 1C 53 55 56 57",
+      "replace": "B0 01 C3",
+      "why": "启动器通知桩返回 true",
+      "source": "CnCNet/yrpp-spawner@d133ceb src/Misc/CopyProtection.cpp"
+    },
+    {
+      "name": "WinMain__SkipCreateAppMutex",
+      "va": "0x6BBE56",
+      "expect": "68 14 0F 84 00",
+      "replace": "E9 88 00 00 00",
+      "why": "跳过机器级 GUID AppMutex(29e3bb2a-...)，使多实例可并存（跳至 0x6BBEE3）",
+      "source": "CnCNet/yrpp-spawner@d133ceb src/Misc/SkipCreateAppMutex.cpp"
+    }
+  ],
+  "verify_only": [
+    {
+      "name": "CopyProtect__Validate",
+      "va": "0x49F7A0",
+      "expect_prefix": "B0 01 C3",
+      "note": "本副本已被预先打为 mov al,1; retn"
+    },
+    {
+      "name": "GetCDIndex",
+      "va": "0x4A80D0",
+      "expect_prefix": "B8 02 00 00 00 C3",
+      "note": "本副本已被预先打为 no-CD"
+    }
+  ]
+}

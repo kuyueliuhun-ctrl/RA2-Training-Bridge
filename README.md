@@ -1,0 +1,46 @@
+# RA_r —— 《尤里的复仇》训练环境与机制驱动复刻
+
+按 [plan.md](plan.md) 推进：**优先改造原版游戏**（私有运行副本、多实例、按步推进、双智能体训练、无画面运行），
+原版路线验证失败后再建设独立可玩复刻。两条路线共用同一训练接口，原版始终保留为行为对照工具。
+
+## 当前进度（第 1 工作日：兼容与隔离）
+
+| 事项 | 状态 | 证据 |
+|---|---|---|
+| 私有运行副本（不动物件原版安装） | ✅ | `.local/game_base`，1.8 GB 资源用 NTFS 硬链接，每实例仅多占约 20 MB |
+| 每实例可写目录隔离 | ✅ | `scripts/game_copy.ps1` + `scripts/instance_config.ps1`（INI/ddraw.ini 为真实副本） |
+| 不经启动器直接运行原版 exe | ✅ | CopyProtect 三处补丁，见 `configs/gamemd_1001.json` |
+| 跳过单实例守卫 | ✅ | AppMutex 跳转补丁（`0x6BBE56` → `0x6BBEE3`） |
+| **两个真实实例同一桌面会话并存** | ✅ | 2026-10-13 00:15/00:16，pid 38584(inst01) + 35868(inst02)，窗口标题均为 "Yuri's Revenge"，内存补丁已在进程内逐字节复核 |
+| 按配置直接进入场景（spawn.ini） | ⏳ | 下一步：注入自研钩子 DLL |
+| 无画面运行 / 按步推进（第 4–5 日） | ⏳ | 逐帧挂钩点候选 `0x55DDA0`（MainLoop_AfterRender） |
+
+## 快速开始
+
+```powershell
+# 1) 准备基准副本（只读资源硬链接，可写文件复制）
+pwsh scripts/game_copy.ps1 -Source 'E:\RA2YR' -Dest '.local\game_base'
+
+# 2) 派生实例（同一份基准再次硬链接）
+pwsh scripts/game_copy.ps1 -Source '.local\game_base' -Dest '.local\instances\inst01'
+
+# 3) 写实例隔离配置（窗口化 800x600、不抢焦点、关开场动画）
+pwsh scripts/instance_config.ps1 -InstanceDir '.local\instances\inst01' -Width 800 -Height 600
+
+# 4) 带补丁启动（暂停启动 → 签名校验 → 打补丁 → 恢复）
+py -3 tools/yr_launch.py --instance '.local\instances\inst01'
+```
+
+## 目录
+
+- `configs/` —— 集中配置：`gamemd_1001.json`（游戏身份、补丁地址、原始签名与替换字节）
+- `scripts/` —— 实例准备与配置（后续并入 `crates/runner`）
+- `tools/` —— `yr_launch.py`（补丁启动器）、`win_debug_probe.py`（调试探针：模块/异常/API 断点/栈回溯）
+- `docs/` —— `architecture.md`（当前架构与关键机制）、`roadmap.md`（阶段、验收与缺口）
+- `.local/` —— 不入库：游戏副本、实例目录、分析产物、证据截图、第三方源码副本
+
+## 约定
+
+- **不修改 `E:\RA2YR` 原版安装**；一切运行都在 `.local/` 的副本与实例目录内进行。
+- 补丁一律**先校验原始字节再写入**，不兼容即明确停止加载（见 `tools/yr_launch.py`）。
+- 游戏资源、日志、存档、构建产物留在 `.local/`，仓库只保留源码、配置与小型回归样本。

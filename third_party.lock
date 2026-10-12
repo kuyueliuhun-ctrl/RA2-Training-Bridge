@@ -1,0 +1,47 @@
+# third_party.lock —— 外部代码来源与许可记录
+# 项目许可：GPL-3.0（与所复用代码兼容）
+#
+# 本文件集中记录外部代码的出处、固定版本与许可；代码旁不再重复堆报告。
+
+[cncnet/yrpp-spawner]
+repo        = https://github.com/CnCNet/yrpp-spawner
+commit      = d133cebc1dcd2707ba9e05b01e5bf0fee0770019
+license     = GPL-3.0
+used_for    = 补丁地址与做法：src/Misc/CopyProtection.cpp、src/Misc/SkipCreateAppMutex.cpp、src/Misc/NoCD.cpp、
+              src/Spawner/Spawner.Hook.cpp（直进对局）、Main.Hook.cpp（DEFINE_HOOK 用法）
+notes       = 仅借鉴补丁语义与地址；本仓库不复制其代码树。地址已用本机 gamemd.exe 原始字节逐条互证。
+local_copy  = .local/analysis/_src/yrpp-spawner-main（不入库）
+
+[syringe / syringeex]
+repo        = https://github.com/Phobos-developers/Syringe（现重定向至 SyringeEx）
+commit      = 535056d3
+license     = GPL-3.0
+used_for    = 注入机制（CreateProcess(SUSPENDED|DEBUG_ONLY_THIS_PROCESS) + 入口点 INT3 + LoadLibrary 自举）、
+              .syhks00 / .syexe00 元数据格式
+local_tool  = .local/tools/Syringe.exe（来自本机 E:\Mental Omega，SHA256 ECADD925D0C9B65B0D748B12BC827046E30E27DAA0A8AE230D61DE5FEA3EF5CC）
+
+[yrpp]
+repo        = https://github.com/Phobos-developers/YRpp
+commit      = b22f1860
+license     = GPL-3.0
+used_for    = 32 位钩子 DLL 的头文件、DEFINE_HOOK/GET/GET_STACK 宏、1.001 类型与地址声明
+build_note  = 纯头文件 + 单 TU StaticInits.cpp；MSVC 32 位 /MT、/GS-、/GR-、std:c++20、-D SYR_VER=2
+
+[phobos]
+repo        = https://github.com/Phobos-developers/Phobos
+commit      = 388a46bf
+license     = GPL-3.0
+used_for    = 参考逐帧控制与已定位的原版流程；逐项区分原版行为与扩展行为
+
+[cnc-ddraw]
+repo        = https://github.com/FunkyFr3sh/cnc-ddraw（本机随副本自带 ddraw.dll，未改源码）
+used_for    = 窗口化渲染，多实例并存的显示层前提；每实例各自的 ddraw.ini
+
+[game]
+path        = E:\RA2YR\gamemd.exe
+sha256      = 7B8A068535D6AF06845EDF95AE829B113D00C02909330E16F197426CD7DB94B6
+size        = 4813072
+crc32       = 0x54CC0A13
+timestamp   = 0x3BDF544E (2005-03-18)
+version     = Yuri's Revenge 1.001（版本资源 1.11）
+notes       = 原版安装保持只读；所有运行在 .local 副本中进行
