@@ -274,16 +274,26 @@ void ApplyHeadless()
 {
     if (g_headlessApplied)
         return;
-    HWND h = FindWindowA("29e3bb2a-2f36-11d3-a72c-0090272fa661", nullptr);
-    if (!h)
-        h = FindWindowA(nullptr, "Yuri's Revenge");
-    if (h) {
-        ShowWindow(h, SW_HIDE);
-        LogFmt("headless: window hidden (hwnd=0x%08X)", (unsigned)(uintptr_t)h);
-    } else {
-        LogFmt("headless: game window not found (will retry)");
+    // 多实例下窗口类名相同，必须按"进程号 + 顶层窗口"挑选，绝不能只按类名找（会隐藏别的实例）
+    struct Ctx { DWORD pid; HWND best; };
+    Ctx ctx{ GetCurrentProcessId(), nullptr };
+    EnumWindows([](HWND hwnd, LPARAM lp) -> BOOL {
+        Ctx* c = reinterpret_cast<Ctx*>(lp);
+        DWORD pid = 0;
+        GetWindowThreadProcessId(hwnd, &pid);
+        if (pid == c->pid && GetWindow(hwnd, GW_OWNER) == nullptr && IsWindowVisible(hwnd)) {
+            c->best = hwnd;
+            return FALSE;   // 找到即停
+        }
+        return TRUE;
+    }, reinterpret_cast<LPARAM>(&ctx));
+
+    if (!ctx.best) {
+        LogFmt("headless: own visible top-level window not found yet (will retry)");
         return;
     }
+    ShowWindow(ctx.best, SW_HIDE);
+    LogFmt("headless: own window hidden (hwnd=0x%08X)", (unsigned)(uintptr_t)ctx.best);
     g_headlessApplied = true;
     FlushLog();
 }
