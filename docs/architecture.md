@@ -107,6 +107,17 @@ AI 槽位（**只填 `1..AIPlayers`，其余置 -1**，全填 -1 会被当成空
 - 自由运行帧率：窗口化 800×600 下约 250–1000 帧/秒（随渲染负载变化；逻辑节奏不由此计数器决定）。
 - 局身份：每次开局生成新的 `match_id` 并采样 `Game::Seed`；实测重开后 `match_id`(403005812→1395740919) 与 `seed` 都变化 → 旧标识自动失效。
 
+**帧边界快照（观测 v1）**：帧尾写入第二块命名共享内存 `Local\RA_r_obs_<dirhash>`（`ObsBlock`，magic `RArO`），**seqlock** 语义（seq 奇=写入中；读侧比较前后 seq 取一致快照，避免撕裂）。
+字段：`frame / match_id / seed / in_match / player_index / money / power_output / power_drain / owned_units·buildings·infantry·aircraft·navy / defeated / houses`。
+数据来源：`HouseClass::CurrentPlayer`（本机玩家房）——即**玩家可见口径**；`houses` 仅作调试图示，训练默认不使用。
+工具：`tools/yr_observe.py --instance <dir> [--loop N --interval S]`。
+
+**实测（第 2 日收口）**
+- 运行中：frame 12757 → 15322 持续推进；`money=10000` 与 `Credits` 一致；起始单位数量与 `UnitCount=10` 相符。
+- 暂停：连续两次采样 **frame 与 seq 完全相同**（帧尾钩子未执行 → 快照根本不写）。
+- `step 4`：frame 15413 → **15417**（恰好 +4），快照随之更新。
+- **两实例隔离**：inst01 / inst02 的 `match_id`(858772687 vs 1789959845)、`seed`、frame、单位构成都不同；暂停 inst02 后 inst01 仍在推进（21247 → 继续）——命令通道按实例独立，不串局。
+
 **已知限制**：暂停期间不跑消息泵（帧体被跳过），窗口 `Responding=False`。对"无画面训练"无影响；第 4 日做无画面改造时一并处理（保留隐藏窗口与必要消息处理）。
 
 ## 观测到的启动时序（实例可用性判据）

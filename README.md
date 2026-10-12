@@ -14,6 +14,7 @@
 | **两个真实实例同一桌面会话并存** | ✅ | 2026-10-13 00:24，pid 9672(inst01) + 7912(inst02) 同时存活、均进入主菜单并正常渲染；内存补丁逐字节复核；截图 `.local/evidence/inst01.png`、`inst02.png`；按登记表安全停止 |
 | 按配置直接进入场景（SPAWN.INI） | ✅ | 自研 `native/yr_hook` 钩子 DLL：改跳 Main_Game 两处开局调用点 → `ScenarioClass::StartScenario`；两实例均返回 TRUE 并进入对局（证据 `.local/evidence/inst01_match.png`、`inst02_match.png`） |
 | 32 位钩子注入链（SyringeEx 自建） | ✅ | 自源码构建 `Syringe.exe`（v145 工具集）→ `.syhks00` 钩子安装 + `.syexe00` 宿主校验；`yr_hook.dll` 版本门拒绝非 1.001 |
+| **帧边界观测快照** | ✅ | `Local\RA_r_obs_<hash>` seqlock 快照：frame/match_id/seed/资金/电力/单位与建筑计数/败北；暂停时零写入，step 后帧号精确对齐；两实例互不串局 |
 | **按步推进（暂停 / step 1·4·8）** | ✅ | 帧起点 0x55D360 + 帧尾 0x55D871/0x55DEC1/0x55DED5 钩子；控制通道 `Local\RA_r_ctrl_<hash>` 共享内存 + `tools/yr_control.py`；实测 step 精确、暂停零增长、CPU 0.14 s/3 s |
 | 无画面运行（第 4 日） | ⏳ | 绘制跳过与焦点处理未做；暂停期间窗口不响应消息泵 |
 

@@ -101,6 +101,88 @@ void EnsureCtrl()
     LogFmt("ctrl: shared memory '%s' ready (paused=%ld steps=%ld)", g_ctrlName, g_ctrl->paused, g_ctrl->steps);
 }
 
+// ---- 观测快照（帧边界写入；seqlock：seq 奇=写入中，偶=稳定）-------------------------
+struct ObsBlock
+{
+    unsigned int magic;          // 'RArO'
+    unsigned int version;        // 1
+    volatile long seq;           // 序号（奇=写入中 / 偶=可读）
+    volatile long frame;         // 帧号（帧边界）
+    volatile long match_id;
+    volatile long seed;
+    volatile long in_match;
+    volatile long player_index;  // 本机玩家房号（ArrayIndex）
+    volatile long money;
+    volatile long power_output;
+    volatile long power_drain;
+    volatile long owned_units;
+    volatile long owned_buildings;
+    volatile long owned_infantry;
+    volatile long owned_aircraft;
+    volatile long owned_navy;
+    volatile long defeated;
+    volatile long houses;        // 场上房屋数（调试用；训练默认只给玩家可见信息）
+};
+static const unsigned int kObsMagic = 0x4F724152u;  // "RArO"
+ObsBlock* g_obs = nullptr;
+
+void EnsureObs()
+{
+    if (g_obs)
+        return;
+    char name[128];
+    char dir[MAX_PATH]{};
+    GetModuleFileNameA(nullptr, dir, MAX_PATH);
+    for (int i = (int)lstrlenA(dir) - 1; i >= 0; --i) {
+        if (dir[i] == 92) { dir[i] = 0; break; }
+    }
+    _snprintf_s(name, sizeof(name), _TRUNCATE, "Local\\RA_r_obs_%08X", Fnv1a(dir));
+    HANDLE hm = CreateFileMappingA(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, sizeof(ObsBlock), name);
+    if (!hm) {
+        LogFmt("obs: CreateFileMapping('%s') failed err=%lu", name, GetLastError());
+        return;
+    }
+    void* p = MapViewOfFile(hm, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(ObsBlock));
+    if (!p) {
+        LogFmt("obs: MapViewOfFile failed err=%lu", GetLastError());
+        return;
+    }
+    g_obs = reinterpret_cast<ObsBlock*>(p);
+    if (g_obs->magic != kObsMagic) {
+        memset(g_obs, 0, sizeof(ObsBlock));
+        g_obs->magic = kObsMagic;
+        g_obs->version = 1;
+    }
+    LogFmt("obs: shared memory '%s' ready", name);
+}
+
+// 只在帧边界调用：写完 seq 为偶数，读侧用 seqlock 模式取一致快照
+void WriteObs()
+{
+    if (!g_obs)
+        return;
+    g_obs->seq = (g_obs->seq | 1) + 1;      // 变奇：开始写
+    g_obs->frame = *reinterpret_cast<volatile long*>(0xA8ED84u);
+    g_obs->match_id = g_ctrl ? g_ctrl->matchId : 0;
+    g_obs->seed = Game::Seed;
+    g_obs->in_match = g_ctrl ? g_ctrl->inMatch : 0;
+    HouseClass* me = HouseClass::CurrentPlayer;
+    if (me) {
+        g_obs->player_index = me->ArrayIndex;
+        g_obs->money = me->Balance;
+        g_obs->power_output = me->PowerOutput;
+        g_obs->power_drain = me->PowerDrain;
+        g_obs->owned_units = me->OwnedUnits;
+        g_obs->owned_buildings = me->OwnedBuildings;
+        g_obs->owned_infantry = me->OwnedInfantry;
+        g_obs->owned_aircraft = me->OwnedAircraft;
+        g_obs->owned_navy = me->OwnedNavy;
+        g_obs->defeated = me->Defeated ? 1 : 0;
+    }
+    g_obs->houses = HouseClass::Array.Count;
+    g_obs->seq = g_obs->seq & ~1L;          // 变偶：完成
+}
+
 char g_log[8192];
 unsigned int g_logLen = 0;
 
@@ -442,6 +524,7 @@ DEFINE_HOOK(0x6BC0D7, YRHook_WinMain_LoadSettings, 0x5)
     LogFmt("milestone: WinMain_LoadSettings reached");
     LoadSpawnConfig();
     EnsureCtrl();
+    EnsureObs();
     return 0;
 }
 
@@ -476,6 +559,7 @@ DEFINE_HOOK(0x55DED5, YRHook_FrameStep_End, 0x6)
         g_ctrl->currentFrame = *reinterpret_cast<volatile long*>(0xA8ED84u);
         g_ctrl->seed = Game::Seed;
     }
+    WriteObs();   // 帧边界快照
     return 0;
 }
 
