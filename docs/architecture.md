@@ -172,7 +172,19 @@ opcode：`1=move(格坐标 p1,p2)` `2=attack(p1=目标实体 id)` `3=stop` `4=de
 用游戏自己的查找函数 `ObjectTypeClass::FindFactory(false, true, true, pOwner)` 验证：它**能**找到建造厂，但现场是
 `FactoryPlants = 0`、`FactoryClass::Array.Count = 0`、`BuildingClass::Factory = NULL` —— 即原版**根本还没为这座建造厂创建 FactoryClass 对象**。
 对照实验（`AIPlayers=1`）里，日志捕捉到 `factories: array=0 → array=1`：**原版是"某房第一次请求生产时"才创建工厂对象**（AI 走的就是这条路）。
-→ 结论：我们的 `produce` 不该自己去拼工厂，而应调用游戏自己的入口 `HouseClass::BeginProduction`（Phobos 在 0x4FA520 / 0x4FA612 有 hook，函数体在此附近），由它完成"建工厂 + 登记 FactoryPlants + 排产"。下一步：反汇编该函数确定参数签名后接入。
+→ 结论：我们的 `produce` 不该自己去拼工厂，而应调用游戏自己的入口 `HouseClass::BeginProduction`，由它完成"建工厂 + 登记 FactoryPlants + 排产"。
+
+**`HouseClass::BeginProduction` 静态分析结论（2026-10-13）**
+
+| 项 | 值 |
+|---|---|
+| 入口 | **0x4FA350**（Phobos 的 0x4FA520 hook 点在这个函数体内，是某个分支之后） |
+| 调用约定 | `__thiscall`：`this` 在 ECX（`mov edi, ecx`），**4 个栈参数**（函数内多处 `ret 0x10`） |
+| Prologue | `83 EC 14 53 55 8B 6C 24 24 56 57 8B F9` → arg1=`[esp+0x24]`→ebp，arg2=`[esp+0x28]`→ebx |
+| 现有调用点 | 2 处：0x4C7130、0x4CA60A |
+| 调用点参数形态（0x4C7130） | `push 0; setne cl; push ecx; push edx; push eax; mov ecx,edi; call` → `(eax, edx, bool, 0)` |
+
+**下一步（安全学习路径）**：hook 0x4FA350 打印 4 个实参，先观察**由 AI 触发的真实调用**（开 `AIPlayers=1` 让电脑自己造建筑）取到合法的参数样本，再依样调用；不要去猜参数硬调，避免破坏游戏状态。
 
 **更早的阻塞记录（已被上面取代）**：`produce` 走到工厂判定时返回 `err=9`。诊断日志（`produce-miss`）显示：
 建造厂 `Type->Factory=7`（= `AbstractType::BuildingType`）与目标 `whatami=7`、`naval=0` **完全匹配**，但该建筑的 **`BuildingClass::Factory` 指针为 NULL** —— 即原版在我方路径下尚未为该生产建筑建立 `FactoryClass` 实例（正常游戏流程里由建造完成/侧栏排产触发）。
