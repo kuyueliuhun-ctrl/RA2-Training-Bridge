@@ -293,7 +293,8 @@ opcode：`1=move(格坐标 p1,p2)` `2=attack(p1=目标实体 id)` `3=stop` `4=de
    我们在**实例目录**里照做：先 `Remove-Item` 断开硬链接，再新建空文件（**绝不能就地写入**，否则会改到基准副本与原版安装；已实测原版 `movies01.mix` 357 MB / `movies02.mix` 304 MB 保持原样）。
    该步骤已进入 `scripts/instance_deploy.ps1`（默认执行，`-KeepMovies` 可关闭）。
 2. **打开 YR 自带的窗口化键**：`RA2MD.INI [Video] Windowed=True` + `NoWindowFrame=True`（CnCNet 安装即如此），与 cnc-ddraw 的 `ddraw.ini [ddraw] windowed=true` 形成双保险。
-3. **不要用的做法**：生态给出的"跳过 Intro 分支"补丁 `0x52CB50 → 0x52CB6E`。本机实测**直接导致游戏起不来**（`yr_hook.log` 只留下 `ExeRun: patches APPLIED`，此后无任何 hook 命中）——与调研结论"该地址不是函数入口、只是函数体内一块"一致，已从补丁表移除。
+3. **已对原版安装实施**（2026-10-13，用户同意）：`E:\RA2YR` 的 movies01/02、movmd03 已置空（分别 340.9 / 290.1 / 375.9 MB 移入 `E:\RA2YR\.movies_backup\`），可 `-Restore` 还原。逻辑与资源读取不受影响，仅去掉视频。
+4. **不要用的做法**：生态给出的"跳过 Intro 分支"补丁 `0x52CB50 → 0x52CB6E`。本机实测**直接导致游戏起不来**（`yr_hook.log` 只留下 `ExeRun: patches APPLIED`，此后无任何 hook 命中）——与调研结论"该地址不是函数入口、只是函数体内一块"一致，已从补丁表移除。
 
 **实测（2026-10-13 02:40）**：影片包置空 + 窗口化键生效后——启动到进局 ~25 s（此前 30–45 s，且会播片）；窗口实测 **654×518**（屏幕 2048×1280）→ **窗口化确认**；`yr_hook.log` 记录 `headless: own window hidden (hwnd=0x002B11AE)`（Headless=1 时进局后自动隐藏）。
 

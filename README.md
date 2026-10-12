@@ -56,6 +56,7 @@ py -3 tools/yr_launch.py --instance '.local\instances\inst01'
 
 ## 约定
 
-- **不修改 `E:\RA2YR` 原版安装**；一切运行都在 `.local/` 的副本与实例目录内进行。
+- **默认不修改 `E:\RA2YR` 原版安装**；一切运行都在 `.local/` 的副本与实例目录内进行。
+  - 唯一已生效的例外（2026-10-13，经用户同意）：把原版的影片包 `movies01.mix / movies02.mix / movmd03.mix` **置空**以消除开场动画；原文件保存在 `E:\RA2YR\.movies_backup\`，用 `pwsh scripts/disable_movies.ps1 -GameDir 'E:\RA2YR' -Restore` 可一键还原。
 - 补丁一律**先校验原始字节再写入**，不兼容即明确停止加载（见 `tools/yr_launch.py`）。
 - 游戏资源、日志、存档、构建产物留在 `.local/`，仓库只保留源码、配置与小型回归样本。
