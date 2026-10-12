@@ -36,6 +36,17 @@ E:\RA2YR                     原版安装：只读，永不被修改
 因此在 `.text/.rdata/.data` 区间内 **文件偏移 = VRA − 0x400000**；`.rsrc` 不满足（VA 0x77A000 / RawPtr 0x47E000）。
 注：`.data` 的 `VSize(0x367BE4) > RawSize(0x6C000)` 属正常未初始化数据，**不是加壳**。
 
+## 启动序列中的两个机器级互斥体（多实例关键）
+
+`WinMain`（RVA 0x2BB9A0）内的两段互斥体逻辑：
+
+| 顺序 | 名称 | 位置 | 行为 | 处理 |
+|---|---|---|---|---|
+| 1 | AppMutex `29e3bb2a-2f36-11d3-a72c-0090272fa661`（RVA 0x440F14） | `push` @0x2BBE56，`CreateMutexA` @0x2BBE5F，`cmp eax,0xB7` @0x2BBE70，`jne` @0x2BBE75 | 已存在 → 聚焦已有窗口、打印 "TibSun is already running...Bail!"、`return 0` 退出 | 跳转补丁 0x2BBE56 → 0x2BBEE3（已实施，字节 `E9 88 00 00 00`） |
+| 2 | AutoPlayMutex `01AF9993-3492-11d3-8F6F-0060089C05B1`（RVA 0x440EB0） | 0x2BBEE9 起：`OpenMutexA` → `WaitForSingleObject(30000)` → `CreateMutexA` → `Sleep(2500)` 重试环（0x2BBFA7） | 已存在则等待最长 30 s 并重试——**多实例并发启动会被串行化**，与其它 YR 系程序（含用户的 MO）互相阻塞 | 运行器按 3–5 s 错峰启动；后续可改为把 GUID 串按实例改写为唯一名 |
+
+> 注意：`CopyProtect__IsLauncherRunning` 是 WinMain 之前的独立子函数（0x49F5C0，内部同样 `CreateMutexA`+`cmp 0xB7`），直启返回假即打印 "Launcher not running....Bail!" 并 `return 0`——这是"必须打补丁才能直启"的直接原因。
+
 ## 关键挂钩点（生态证据 + 本地字节互证）
 
 | 用途 | VRA | 原始字节 | 说明 |
@@ -44,12 +55,17 @@ E:\RA2YR                     原版安装：只读，永不被修改
 | CopyProtect(×3) | 0x49F5C0 / 0x49F620 / 0x49F7A0 | 见配置 | 回归 `mov al,1; retn` |
 | 入口点 | 0x7CD810 (EP 0x7CD80F) | `8B EC 6A FF 68 98 97 7F 00 …` | Syringe 注入点 |
 | 命令行解析 | 0x52F639 | `33 DB 83 FF 01 88 1D …` | `-SPAWN/-CD/-DumpTypes` 解析处 |
-| 主循环（渲染后） | 0x55DDA0 | `B9 60 BC A8 00 E8 86 66 07 00 …` | 逐帧挂钩首选（第 2 日） |
+| **对局逻辑帧起点** | 0x55D360 | `a0 a0 e9 a8 00 …`（恰 5 字节合法边界） | Phobos `MainLoop_FrameStep_Begin`，第 2 日按步推进挂钩点 |
+| 对局逻辑帧结束 | 0x55DED5 / 0x55D871 / 0x55DEC1 | `81 C4 B4 01 00 00 C3`（add esp,0x1b4;ret） | 帧结束点；停帧跳转 0x55DEDB |
 | 直进对局 | Main_Game 0x48CDD3 / 0x48CFAA | `E8 …（call rel32）` | 改跳自研 StartScenario |
+| 渲染后主循环 | 0x55DDA0 | `B9 60 BC A8 00 E8 86 66 07 00 …` | 绘制相关，第 4 日跳过图形时使用 |
+
+**帧号**：逻辑帧计数读 VA `0xA8ED84`（YRpp `Unsorted::CurrentFrame`）；`0xAA0430` 是消息循环迭代计数，**不是**帧号。
 
 ## 运行与清理约定
 
-- **只按记录的 PID 终止进程，禁止按映像名批量杀**（本机同时运行着用户的 Mental Omega 实例，按名杀会误伤）。
+- **只按登记表终止进程，且终止前校验映像路径**：`tools/yr_launch.py` 把每次启动的 `{instance,pid,exe}` 写入 `.local/state/instances.json`；
+  停止一律用 `tools/yr_stop.py`（路径不符则拒绝终止）。**禁止按映像名批量杀**——本机同时运行着用户自用的 Mental Omega（同映像名 `gamemd.exe`），2026-10-13 已发生一次误伤事故。
 - 实例目录、日志、证据截图都落在 `.local/`；每次实验后按 PID 清理并复核。
 - 本机同时存在两套游戏栈：`E:\RA2YR`（原版 1.001 副本，本项目对象）与 `E:\Mental Omega`（用户自用，Ares+Phobos+Syringe，注册表 InstallPath 指向它）。二者互不影响，但注册表 `Westwood\Yuri's Revenge` 只与启动器有关。
 

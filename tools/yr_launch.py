@@ -8,8 +8,8 @@ import argparse
 import ctypes
 import json
 import os
-import struct
 import sys
+import time
 from ctypes import wintypes as wt
 
 k32 = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -56,6 +56,7 @@ def main():
     ap.add_argument("--args", default="")
     ap.add_argument("--no-patch", action="store_true", help="只校验签名与启动，不打补丁（对照用）")
     ap.add_argument("--json", action="store_true", help="输出 JSON 结果")
+    ap.add_argument("--state", default=".local/state/instances.json", help="实例进程登记表（只按登记终止）")
     ns = ap.parse_args()
 
     cfg = json.load(open(ns.config, encoding="utf-8"))
@@ -109,6 +110,22 @@ def main():
     k32.ResumeThread(pi.hThread)
     report["steps"].append({"step": "ResumeThread", "ok": True})
     report["ok"] = True
+    # 登记实例进程：后续只按此表 + 路径校验终止，避免误伤同映像名的其他游戏进程
+    try:
+        st = os.path.abspath(ns.state)
+        os.makedirs(os.path.dirname(st), exist_ok=True)
+        db = {"instances": []}
+        if os.path.exists(st):
+            with open(st, encoding="utf-8") as fh:
+                db = json.load(fh)
+        db["instances"] = [r for r in db.get("instances", []) if r.get("pid") != pi.dwProcessId]
+        db["instances"].append({"instance": inst, "pid": pi.dwProcessId, "exe": exe,
+                                "started_at": time.strftime("%Y-%m-%dT%H:%M:%S"), "patched": not ns.no_patch})
+        with open(st, "w", encoding="utf-8") as fh:
+            json.dump(db, fh, ensure_ascii=False, indent=2)
+        report["steps"].append({"step": "state-recorded", "file": st})
+    except Exception as e:  # 登记失败不影响启动
+        report["steps"].append({"step": "state-record-failed", "err": str(e)})
     if ns.json:
         print(json.dumps(report, ensure_ascii=False))
     else:
