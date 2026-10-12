@@ -53,6 +53,9 @@ $lines = Set-IniValue $lines 'Video'  'ScreenHeight'    $Height
 $lines = Set-IniValue $lines 'Video'  'VideoBackBuffer' 'no'
 $lines = Set-IniValue $lines 'Video'  'AllowVRAMSidebar' 'no'
 $lines = Set-IniValue $lines 'Video'  'AllowHiResModes' 'yes'
+# YR 自带的窗口化键（CnCNet 安装同样使用）：与 cnc-ddraw 的 windowed=true 双保险，避免开场视频切独占全屏
+$lines = Set-IniValue $lines 'Video'  'Windowed'       ($(if ($Fullscreen) { 'False' } else { 'True' }))
+$lines = Set-IniValue $lines 'Video'  'NoWindowFrame'  ($(if ($Fullscreen) { 'False' } else { 'True' }))
 [IO.File]::WriteAllText($ini, ($lines -join $nl), $gbk)
 
 $dLines = $gbk.GetString([IO.File]::ReadAllBytes($ddraw)) -split "\r?\n"

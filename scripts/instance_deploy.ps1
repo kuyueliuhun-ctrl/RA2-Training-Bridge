@@ -15,6 +15,7 @@ param(
   [int]$AIDifficulty = 0,
   [int]$HumanHouses = 1,
   [int]$Headless = 0,
+  [switch]$KeepMovies,
   [string]$MapSource = 'E:\Mental Omega\spawnmap.ini',
   [string]$SpawnTemplate = 'configs\spawn.default.ini',
   [string]$SyringeExe = '.local\third_party\syringex\Release\Syringe.exe',
@@ -34,6 +35,18 @@ Copy-Item (Join-Path $repo $HookDll) (Join-Path $dir 'yr_hook.dll') -Force
 # 地图：本地文件（SPAWN.INI 里的 Scenario 名必须与落地文件名一致）
 if ($MapSource -and (Test-Path $MapSource)) {
   if ($Scenario -notmatch '\.') { Copy-Item $MapSource (Join-Path $dir $Scenario) -Force }
+}
+
+# 影片/开场动画：与 CnCNet 参考安装同样处理——把影片包换成 0 字节文件。
+# 注意：实例里的这些文件是硬链接，必须先 Remove-Item 断开链接再新建空文件，绝不能就地写入（会改到基准/原版）。
+if (-not $KeepMovies) {
+  foreach ($m in 'movies01.mix','movies02.mix','movmd03.mix') {
+    $f = Join-Path $dir $m
+    if (Test-Path $f) {
+      Remove-Item -LiteralPath $f -Force
+      New-Item -ItemType File -Path $f | Out-Null
+    }
+  }
 }
 
 # SPAWN.INI：模板 + 本实例覆盖
