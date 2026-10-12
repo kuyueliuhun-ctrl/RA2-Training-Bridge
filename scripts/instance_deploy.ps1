@@ -13,6 +13,7 @@ param(
   [int]$UnitCount = 10,
   [int]$AIPlayers = 1,
   [int]$AIDifficulty = 0,
+  [int]$HumanHouses = 1,
   [string]$MapSource = 'E:\Mental Omega\spawnmap.ini',
   [string]$SpawnTemplate = 'configs\spawn.default.ini',
   [string]$SyringeExe = '.local\third_party\syringex\Release\Syringe.exe',
@@ -43,6 +44,7 @@ $out = foreach ($line in $tpl) {
   elseif ($line -match '^\s*UnitCount\s*=') { 'UnitCount=' + $UnitCount }
   elseif ($line -match '^\s*AIPlayers\s*=') { 'AIPlayers=' + $AIPlayers }
   elseif ($line -match '^\s*AIDifficulty\s*=') { 'AIDifficulty=' + $AIDifficulty }
+  elseif ($line -match '^\s*HumanHouses\s*=') { 'HumanHouses=' + $HumanHouses }
   else { $line }
 }
 Set-Content -Path (Join-Path $dir 'SPAWN.INI') -Value $out -Encoding ASCII

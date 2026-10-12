@@ -144,6 +144,20 @@ opcode：`1=move(格坐标 p1,p2)` `2=attack(p1=目标实体 id)` `3=stop` `4=de
 - attack：命令坦克（hp 300）攻击 6 格外的建筑（hp 1000），`step 600` 后距离缩到 1 格且**目标掉血 1000 → 710**，我方 `target_id=17` 已锁定。
 - 工具：`tools/yr_observe.py --entities`、`tools/yr_cmd.py {move|attack|stop|deploy}`。
 
+## 同一进程内的多个受控玩家（第 3 日）
+
+配置：`SPAWN.INI [Settings] HumanHouses=N`（默认 1；N>=2 时把前 N 个**非被动房**设为人类控制）。
+实现：`HouseClass::IsHumanPlayer = true` + `AITriggersActive = false`，在开局后前 240 帧内反复应用（房屋创建有延迟，幂等）。
+设计取舍：**只关"战略 AI 决策"，保留单位任务与自动索敌**（plan.md 要求）——因此受控玩家之间交火时，被攻击方仍会还击。
+
+逐房经济观测：`ObsBlock.obs_houses[8]` = `{index, is_human, money, power_output, power_drain, units, buildings, infantry, aircraft, defeated}`。
+
+**实测（2026-10-13，第 3 日）**
+- `AIPlayers=1 + HumanHouses=2` → 场上 4 房，其中房 0、房 1 `is_human=1`（房 2/3 为中立被动房，未动）。
+- **AI 确实停摆**：连续 20 s（约 2.5 万帧）房 1 的 `units/buildings/infantry` 计数**完全不变**（对比：AI 运行时同期会建起 30+ 建筑）。
+- **两个受控玩家各自独立受控**：房 0 单位 (75,30)→(80,32)、房 1 单位 (74,118)→(79,120)，均**精确抵达**、`cmd_err=0`。
+- **双方交火**：我方 4 车突击房 1 目标，`step` 过程中目标掉血 1000→740；我方编队在对方还击下全灭（自动索敌按设计保留）。
+
 ## 观测到的启动时序（实例可用性判据）
 
 示例（inst01，800x600 窗口化）：进程创建 → 主菜单可渲染约需 **25–30 s**（此前窗口客户区为全黑，属正常加载阶段，不是故障）。

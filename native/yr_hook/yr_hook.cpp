@@ -119,6 +119,21 @@ void EnsureCtrl()
 }
 
 // ---- 观测快照（帧边界写入；seqlock：seq 奇=写入中，偶=稳定）-------------------------
+// 单个房屋的经济/控制状态（供多受控玩家使用）
+struct ObsHouse
+{
+    long index;
+    long is_human;      // 是否由我们（人类）控制
+    long money;
+    long power_output;
+    long power_drain;
+    long units;
+    long buildings;
+    long infantry;
+    long aircraft;
+    long defeated;
+};
+
 // 单个实体（训练侧只见到局内稳定 id，不暴露内存地址）
 struct ObsEntity
 {
@@ -154,6 +169,8 @@ struct ObsBlock
     volatile long defeated;
     volatile long houses;        // 场上房屋数（调试用；训练默认只给玩家可见信息）
     volatile long entity_count;  // 有效实体数（<= kMaxEntities）
+    volatile long obs_house_count;
+    ObsHouse obs_houses[8];      // 逐房经济（受控玩家可多于一房）
     ObsEntity entities[200];     // 实体表（帧边界重写）
 };
 static const unsigned int kObsMagic = 0x4F724152u;  // "RArO"
@@ -233,6 +250,8 @@ void* EntityPtrFor(long id)
     return nullptr;
 }
 
+static int g_humanHouses = 1;   // 运行期值（配置区在文件后方，避免移动定义）
+
 // 只在帧边界调用：写完 seq 为偶数，读侧用 seqlock 模式取一致快照
 void WriteObs()
 {
@@ -257,6 +276,46 @@ void WriteObs()
         g_obs->defeated = me->Defeated ? 1 : 0;
     }
     g_obs->houses = HouseClass::Array.Count;
+
+    // 多受控玩家：把非被动房的前 HumanHouses 个设为人类控制并关掉其战略 AI。
+    // 开局后前若干帧反复执行（房屋创建有延迟），幂等。
+    if (g_ctrl && g_ctrl->inMatch && g_humanHouses > 1
+        && (g_ctrl->currentFrame - g_ctrl->startFrame) < 240) {
+        int seen = 0;
+        for (int i = 0; i < HouseClass::Array.Count && seen < g_humanHouses; ++i) {
+            HouseClass* h = HouseClass::Array.GetItem(i);
+            if (!h || !h->Type || h->Type->MultiplayPassive)
+                continue;
+            if (!h->IsHumanPlayer) {
+                h->IsHumanPlayer = true;
+                h->AITriggersActive = false;
+                LogFmt("multi: house %d (%s) -> human control", h->ArrayIndex, h->Type->Name);
+                FlushLog();
+            }
+            ++seen;
+        }
+    }
+
+    // 逐房经济快照
+    int hn = 0;
+    for (int i = 0; i < HouseClass::Array.Count && hn < 8; ++i) {
+        HouseClass* h = HouseClass::Array.GetItem(i);
+        if (!h)
+            continue;
+        ObsHouse& o = g_obs->obs_houses[hn];
+        o.index = h->ArrayIndex;
+        o.is_human = h->IsHumanPlayer ? 1 : 0;
+        o.money = h->Balance;
+        o.power_output = h->PowerOutput;
+        o.power_drain = h->PowerDrain;
+        o.units = h->OwnedUnits;
+        o.buildings = h->OwnedBuildings;
+        o.infantry = h->OwnedInfantry;
+        o.aircraft = h->OwnedAircraft;
+        o.defeated = h->Defeated ? 1 : 0;
+        ++hn;
+    }
+    g_obs->obs_house_count = hn;
 
     // 实体表：帧边界重建（局身份变化时清空，保证旧 id 失效）
     if (g_obs->match_id != g_entMatchId) {
@@ -477,6 +536,7 @@ struct SpawnConfig
     int   Color = 5;
     int   Side = 0;
     int   SpawnLocations = -2;
+    int   HumanHouses = 1;   // 本进程内由我们控制的玩家房数（>=2 时把其余非被动房也设为人类控制）
 };
 
 SpawnConfig g_cfg;
@@ -514,6 +574,8 @@ void LoadSpawnConfig()
         g_cfg.MCVRedeploy   = ini->ReadBool(S, "MCVRedeploy", g_cfg.MCVRedeploy);
         g_cfg.Color         = ini->ReadInteger(S, "Color", g_cfg.Color);
         g_cfg.Side          = ini->ReadInteger(S, "Side", g_cfg.Side);
+        g_cfg.HumanHouses   = ini->ReadInteger(S, "HumanHouses", g_cfg.HumanHouses);
+        g_humanHouses       = g_cfg.HumanHouses;
         char buf[256] = "";
         ini->ReadString(S, "Name", "", buf, sizeof(buf));
         if (buf[0])

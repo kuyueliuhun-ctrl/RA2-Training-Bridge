@@ -22,10 +22,14 @@ k32.MapViewOfFile.argtypes = [wt.HANDLE, wt.DWORD, wt.DWORD, wt.DWORD, ctypes.c_
 MAGIC = 0x4F724152
 HEADER = ["magic", "version", "seq", "frame", "match_id", "seed", "in_match", "player_index",
           "money", "power_output", "power_drain", "owned_units", "owned_buildings",
-          "owned_infantry", "owned_aircraft", "owned_navy", "defeated", "houses", "entity_count"]
+          "owned_infantry", "owned_aircraft", "owned_navy", "defeated", "houses", "entity_count",
+          "obs_house_count"]
+HOUSE = ["index", "is_human", "money", "power_output", "power_drain", "units", "buildings",
+         "infantry", "aircraft", "defeated"]
+MAX_HOUSE = 8
 ENT = ["id", "whatami", "type_hash", "house", "x", "y", "z", "health", "mission", "is_building", "target_id"]
 MAX_ENT = 200
-FMT = "<II" + "l" * (len(HEADER) - 2) + "l" * (MAX_ENT * len(ENT))
+FMT = ("<II" + "l" * (len(HEADER) - 2) + "l" * (MAX_HOUSE * len(HOUSE)) + "l" * (MAX_ENT * len(ENT)))
 SIZE = struct.calcsize(FMT)
 FILE_MAP_ALL_ACCESS = 0xF001F
 
@@ -63,11 +67,17 @@ def snapshot(p, tries=200):
             break
         time.sleep(0.0005)
     hdr = dict(zip(HEADER, b[:len(HEADER)]))
+    houses = []
+    hbase = len(HEADER)
+    for i in range(min(hdr["obs_house_count"], MAX_HOUSE)):
+        off = hbase + i * len(HOUSE)
+        houses.append(dict(zip(HOUSE, b[off:off + len(HOUSE)])))
+    ebase = hbase + MAX_HOUSE * len(HOUSE)
     ents = []
-    base = len(HEADER)
     for i in range(min(hdr["entity_count"], MAX_ENT)):
-        off = base + i * len(ENT)
+        off = ebase + i * len(ENT)
         ents.append(dict(zip(ENT, b[off:off + len(ENT)])))
+    hdr["obs_houses"] = houses
     hdr["entities"] = ents
     return hdr
 
@@ -92,6 +102,7 @@ def main():
     for i in range(n):
         s = snapshot(p)
         out = {k: s[k] for k in HEADER}
+        out["obs_houses"] = s["obs_houses"]
         if ns.entities:
             ents = s["entities"]
             if ns.house is not None:
