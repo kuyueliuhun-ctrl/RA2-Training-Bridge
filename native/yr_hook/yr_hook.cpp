@@ -31,6 +31,7 @@
 #include <MPGameModeClass.h>
 #include <WWMouseClass.h>
 #include <MapClass.h>
+#include <TacticalClass.h>
 #include <FactoryClass.h>
 #include <BuildingTypeClass.h>
 #include <UnitTypeClass.h>
@@ -266,6 +267,45 @@ void* EntityPtrFor(long id)
 
 static int g_humanHouses = 1;   // 运行期值（配置区在文件后方，避免移动定义）
 static int g_headless = 0;
+static int g_skipRender = 0;
+
+// ---- 跳过绘制：把 TacticalClass::Render(0x6D3D10) 的 vtable 槽位换成桩函数 -----------------
+// 依据：TacticalClass::Instance 是 0x887324 处的指针；游戏无 BaseReloc，vtable 里存的就是绝对地址。
+// 桩函数用 __stdcall + 与 Render(DSurface*, bool, int) 相同的栈参数个数，栈清理约定由编译器保证。
+// 注意：只跳过"画战术视图"这一层，逻辑（Game::CallBack 等）不受影响；必须通过"绘制开/关逐帧对照"验证。
+// TacticalClass::Render 不是虚函数（3 个直接调用点：0x4F44DF / 0x4F44F4 / 0x4F4515）。
+// 调用形态：mov ecx,[0x887324]; push arg×3; call 0x6D3D10 → __thiscall，被调方清 12 字节栈。
+// 因此入口改为 "ret 0xC"（C2 0C 00）即可安全短路整帧战术视图绘制。
+static const unsigned char kRenderPrologue[5] = { 0x81, 0xEC, 0xF4, 0x00, 0x00 };   // sub esp,0xF4
+static const unsigned char kRenderStub5[5] = { 0xC2, 0x0C, 0x00, 0x90, 0x90 };      // ret 12; nop; nop
+
+void InstallRenderStub()
+{
+    static int attempts = 0;
+    static bool done = false;
+    if (done || attempts > 5)
+        return;
+    ++attempts;
+    unsigned char* target = reinterpret_cast<unsigned char*>(0x6D3D10u);
+    if (memcmp(target, kRenderPrologue, sizeof(kRenderPrologue)) != 0) {
+        LogFmt("render-stub: prologue MISMATCH at 0x6D3D10 (got %02X %02X %02X %02X %02X)",
+               target[0], target[1], target[2], target[3], target[4]);
+        FlushLog();
+        return;
+    }
+    DWORD old = 0;
+    if (!VirtualProtect(target, sizeof(kRenderStub5), PAGE_EXECUTE_READWRITE, &old)) {
+        LogFmt("render-stub: VirtualProtect failed err=%lu", GetLastError());
+        FlushLog();
+        return;
+    }
+    memcpy(target, kRenderStub5, sizeof(kRenderStub5));
+    VirtualProtect(target, sizeof(kRenderStub5), old, &old);
+    FlushInstructionCache(GetCurrentProcess(), target, sizeof(kRenderStub5));
+    done = true;
+    LogFmt("render-stub: TacticalClass::Render(0x6D3D10) -> ret 12 (战术视图绘制已跳过)");
+    FlushLog();
+}
 static bool g_headlessApplied = false;
 
 // 无画面：隐藏游戏主窗口（窗口类名 = AppMutex GUID 字符串），后续每帧保持"聚焦"，
@@ -374,6 +414,8 @@ void WriteObs()
         ApplyHeadless();
         Game::IsFocused = true;      // 无画面时强制保持聚焦，防止失焦暂停
     }
+    if (g_skipRender)
+        InstallRenderStub();
 
     // 多受控玩家：把非被动房的前 HumanHouses 个设为人类控制并关掉其战略 AI。
     // 开局后前若干帧反复执行（房屋创建有延迟），幂等。
@@ -729,6 +771,7 @@ struct SpawnConfig
     int   SpawnLocations = -2;
     int   HumanHouses = 1;   // 本进程内由我们控制的玩家房数（>=2 时把其余非被动房也设为人类控制）
     int   Headless = 0;      // 1 = 无画面：隐藏游戏窗口 + 保持"聚焦"状态（逻辑照常推进）
+    int   SkipRender = 0;    // 1 = 跳过战术视图绘制（vtable 桩）；需配合"绘制开/关对照"验证
 };
 
 SpawnConfig g_cfg;
@@ -770,6 +813,8 @@ void LoadSpawnConfig()
         g_humanHouses       = g_cfg.HumanHouses;
         g_cfg.Headless      = ini->ReadInteger(S, "Headless", g_cfg.Headless);
         g_headless          = g_cfg.Headless;
+        g_cfg.SkipRender    = ini->ReadInteger(S, "SkipRender", g_cfg.SkipRender);
+        g_skipRender        = g_cfg.SkipRender;
         LogFmt("config: Headless=%d HumanHouses=%d", g_cfg.Headless, g_cfg.HumanHouses);
         char buf[256] = "";
         ini->ReadString(S, "Name", "", buf, sizeof(buf));

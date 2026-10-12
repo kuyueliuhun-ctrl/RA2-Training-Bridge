@@ -15,6 +15,8 @@ param(
   [int]$AIDifficulty = 0,
   [int]$HumanHouses = 1,
   [int]$Headless = 0,
+  [int]$SkipRender = 0,
+  [int]$Seed = 0,
   [switch]$KeepMovies,
   [string]$MapSource = 'E:\Mental Omega\spawnmap.ini',
   [string]$SpawnTemplate = 'configs\spawn.default.ini',
@@ -60,6 +62,8 @@ $out = foreach ($line in $tpl) {
   elseif ($line -match '^\s*AIDifficulty\s*=') { 'AIDifficulty=' + $AIDifficulty }
   elseif ($line -match '^\s*HumanHouses\s*=') { 'HumanHouses=' + $HumanHouses }
   elseif ($line -match '^\s*Headless\s*=') { 'Headless=' + $Headless }
+  elseif ($line -match '^\s*SkipRender\s*=') { 'SkipRender=' + $SkipRender }
+  elseif ($line -match '^\s*Seed\s*=') { 'Seed=' + $Seed }
   else { $line }
 }
 Set-Content -Path (Join-Path $dir 'SPAWN.INI') -Value $out -Encoding ASCII
