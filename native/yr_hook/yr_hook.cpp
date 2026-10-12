@@ -355,6 +355,21 @@ void WriteObs()
     }
     g_obs->houses = HouseClass::Array.Count;
 
+    {   // 诊断：工厂对象数量变化（用于判断原版在什么时机创建 FactoryClass）
+        static long lastFC = -1;
+        long const fc = FactoryClass::Array.Count;
+        if (fc != lastFC) {
+            lastFC = fc;
+            int plants = 0;
+            for (int i = 0; i < HouseClass::Array.Count; ++i) {
+                HouseClass* h = HouseClass::Array.GetItem(i);
+                if (h) plants += h->FactoryPlants.Count;
+            }
+            LogFmt("factories: array=%ld plants_total=%d houses=%d", fc, plants, HouseClass::Array.Count);
+            FlushLog();
+        }
+    }
+
     if (g_headless) {
         ApplyHeadless();
         Game::IsFocused = true;      // 无画面时强制保持聚焦，防止失焦暂停
@@ -512,6 +527,15 @@ void ProcessCommands()
             } else if (!pOwner) {
                 err = 8;                    // 找不到房
             } else {
+                // 先用游戏自己的查找（等价侧栏逻辑），再看其 FactoryClass 是否就绪
+                BuildingClass* pFound = pType->FindFactory(false, true, true, pOwner);
+                LogFmt("produce-probe: FindFactory -> %s (FactoryPlants=%d FactoryArray=%d)",
+                       pFound && pFound->Type ? pFound->Type->Name : "(null)",
+                       pOwner->FactoryPlants.Count, FactoryClass::Array.Count);
+                if (pFound && pFound->Factory)
+                    LogFmt("produce-probe: found building has Factory ptr=%08X", (unsigned)(uintptr_t)pFound->Factory);
+                FlushLog();
+
                 // 生产建筑判定与游戏自身一致：建筑的 Type->Factory == 被生产物的 AbstractType
                 FactoryClass* pFactory = nullptr;
                 for (auto const& pBld : pOwner->Buildings) {

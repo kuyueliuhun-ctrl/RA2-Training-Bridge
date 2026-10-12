@@ -168,7 +168,13 @@ opcode：`1=move(格坐标 p1,p2)` `2=attack(p1=目标实体 id)` `3=stop` `4=de
 - `deploy`：`TryToDeploy()`（失败再兜底 `Deploy()`）→ MCV 成功展开为**建造厂**（`owned_buildings 0→1`，实体表出现建筑）。
 - 命令分派修正：无执行者实体的命令（produce）必须**在实体查找之前**处理，否则会被 "实体不存在" 拦下（`err=1`）。
 
-**当前阻塞（已定位，未解决）**：`produce` 走到工厂判定时返回 `err=9`。诊断日志（`produce-miss`）显示：
+**生产阻塞：最新进展（2026-10-13）**
+用游戏自己的查找函数 `ObjectTypeClass::FindFactory(false, true, true, pOwner)` 验证：它**能**找到建造厂，但现场是
+`FactoryPlants = 0`、`FactoryClass::Array.Count = 0`、`BuildingClass::Factory = NULL` —— 即原版**根本还没为这座建造厂创建 FactoryClass 对象**。
+对照实验（`AIPlayers=1`）里，日志捕捉到 `factories: array=0 → array=1`：**原版是"某房第一次请求生产时"才创建工厂对象**（AI 走的就是这条路）。
+→ 结论：我们的 `produce` 不该自己去拼工厂，而应调用游戏自己的入口 `HouseClass::BeginProduction`（Phobos 在 0x4FA520 / 0x4FA612 有 hook，函数体在此附近），由它完成"建工厂 + 登记 FactoryPlants + 排产"。下一步：反汇编该函数确定参数签名后接入。
+
+**更早的阻塞记录（已被上面取代）**：`produce` 走到工厂判定时返回 `err=9`。诊断日志（`produce-miss`）显示：
 建造厂 `Type->Factory=7`（= `AbstractType::BuildingType`）与目标 `whatami=7`、`naval=0` **完全匹配**，但该建筑的 **`BuildingClass::Factory` 指针为 NULL** —— 即原版在我方路径下尚未为该生产建筑建立 `FactoryClass` 实例（正常游戏流程里由建造完成/侧栏排产触发）。
 下一步可选：(a) 等待建造完成状态后再试（已验证 13 游戏秒仍为空）；(b) 查找侧栏点击进生产时调用的入口函数；(c) 自行 `GameCreate<FactoryClass>` + `HouseClass::SetPrimaryFactory`（需确认构造参数）。
 
