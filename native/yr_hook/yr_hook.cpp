@@ -265,6 +265,28 @@ void* EntityPtrFor(long id)
 }
 
 static int g_humanHouses = 1;   // 运行期值（配置区在文件后方，避免移动定义）
+static int g_headless = 0;
+static bool g_headlessApplied = false;
+
+// 无画面：隐藏游戏主窗口（窗口类名 = AppMutex GUID 字符串），后续每帧保持"聚焦"，
+// 避免游戏因失焦而暂停；窗口本身保留（DDraw/输入仍需要它）。
+void ApplyHeadless()
+{
+    if (g_headlessApplied)
+        return;
+    HWND h = FindWindowA("29e3bb2a-2f36-11d3-a72c-0090272fa661", nullptr);
+    if (!h)
+        h = FindWindowA(nullptr, "Yuri's Revenge");
+    if (h) {
+        ShowWindow(h, SW_HIDE);
+        LogFmt("headless: window hidden (hwnd=0x%08X)", (unsigned)(uintptr_t)h);
+    } else {
+        LogFmt("headless: game window not found (will retry)");
+        return;
+    }
+    g_headlessApplied = true;
+    FlushLog();
+}
 
 // 类型目录落盘（hash kind name），供训练侧做 hash<->名称 对照
 void WriteCatalogFile()
@@ -322,6 +344,11 @@ void WriteObs()
         g_obs->defeated = me->Defeated ? 1 : 0;
     }
     g_obs->houses = HouseClass::Array.Count;
+
+    if (g_headless) {
+        ApplyHeadless();
+        Game::IsFocused = true;      // 无画面时强制保持聚焦，防止失焦暂停
+    }
 
     // 多受控玩家：把非被动房的前 HumanHouses 个设为人类控制并关掉其战略 AI。
     // 开局后前若干帧反复执行（房屋创建有延迟），幂等。
@@ -667,6 +694,7 @@ struct SpawnConfig
     int   Side = 0;
     int   SpawnLocations = -2;
     int   HumanHouses = 1;   // 本进程内由我们控制的玩家房数（>=2 时把其余非被动房也设为人类控制）
+    int   Headless = 0;      // 1 = 无画面：隐藏游戏窗口 + 保持"聚焦"状态（逻辑照常推进）
 };
 
 SpawnConfig g_cfg;
@@ -706,6 +734,9 @@ void LoadSpawnConfig()
         g_cfg.Side          = ini->ReadInteger(S, "Side", g_cfg.Side);
         g_cfg.HumanHouses   = ini->ReadInteger(S, "HumanHouses", g_cfg.HumanHouses);
         g_humanHouses       = g_cfg.HumanHouses;
+        g_cfg.Headless      = ini->ReadInteger(S, "Headless", g_cfg.Headless);
+        g_headless          = g_cfg.Headless;
+        LogFmt("config: Headless=%d HumanHouses=%d", g_cfg.Headless, g_cfg.HumanHouses);
         char buf[256] = "";
         ini->ReadString(S, "Name", "", buf, sizeof(buf));
         if (buf[0])

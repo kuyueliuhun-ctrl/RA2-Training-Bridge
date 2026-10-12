@@ -172,6 +172,24 @@ opcode：`1=move(格坐标 p1,p2)` `2=attack(p1=目标实体 id)` `3=stop` `4=de
 建造厂 `Type->Factory=7`（= `AbstractType::BuildingType`）与目标 `whatami=7`、`naval=0` **完全匹配**，但该建筑的 **`BuildingClass::Factory` 指针为 NULL** —— 即原版在我方路径下尚未为该生产建筑建立 `FactoryClass` 实例（正常游戏流程里由建造完成/侧栏排产触发）。
 下一步可选：(a) 等待建造完成状态后再试（已验证 13 游戏秒仍为空）；(b) 查找侧栏点击进生产时调用的入口函数；(c) 自行 `GameCreate<FactoryClass>` + `HouseClass::SetPrimaryFactory`（需确认构造参数）。
 
+## 第 4 日（进行中）：无画面运行（headless）
+
+配置：`SPAWN.INI [Settings] Headless=1`；启动参数加 `-noaudio`（游戏自带开关，关闭音频）。
+
+实现（DLL 内）：
+1. 隐藏游戏主窗口：窗口类名就是那条 AppMutex GUID 字符串 `29e3bb2a-…`，`FindWindowA(className, nullptr)` → `ShowWindow(SW_HIDE)`（找不到则下一帧重试）。
+2. 每帧强制 `Game::IsFocused = true`（0xA8ED80），避免隐藏后因失焦而暂停。
+
+**实测（2026-10-13）**
+- `MainWindowHandle=0`、窗口标题为空 → **无可见窗口**；进程 `Responding=True`。
+- 对局逻辑持续运行：帧号 17k+ 持续推进，实体表 151 条，房屋 3 个。
+- **隐藏窗口下命令与观测照常**：命令单位 141 从 (74,118) 移动到 (79,120)，精确抵达、`cmd_err=0`。
+
+**未完成（下一轮继续）**：真正的"跳过绘制"。仅隐藏窗口**不降低 CPU**（自走 2.19–2.44 s/3 s ≈ 0.73 核/实例），说明绘制调用仍在执行。
+难点与候选路径：`TacticalClass::Render`（0x6D3D10）是**虚函数**（无 `E8 rel32` 直接调用点），直接在函数入口打 `ret` 需先确定其栈清理约定（`ret N`）；或改为在主循环里跳过虚调用序列；或退一步先砍显示提交（`DSurface::Blit_Clip` 0x4BB1FE，生态已验证的做法）。注意 plan.md 的提醒：**跳过绘制前要确认绘制流程里没有夹带动画推进/对象更新/随机数**。
+
+**踩坑记录（共享内存布局必须单一来源）**：本轮发现 Python 侧把 `obs_house_count` 排在了类型数组之前，而 DLL 里它在 `types[512]` 之后——导致探针读到的"房屋数"其实是类型哈希。教训：`ObsBlock`/`CtrlBlock` 的字段顺序只能用一处定义（目前以 DLL 为准 + 工具同步），任何字段调整都要同时改 `tools/yr_observe.py`、`tools/yr_cmd.py` 并做一次往返验证；magic/version 是唯一的自检手段。
+
 ## 观测到的启动时序（实例可用性判据）
 
 示例（inst01，800x600 窗口化）：进程创建 → 主菜单可渲染约需 **25–30 s**（此前窗口客户区为全黑，属正常加载阶段，不是故障）。

@@ -23,7 +23,7 @@ MAGIC = 0x4F724152
 HEADER = ["magic", "version", "seq", "frame", "match_id", "seed", "in_match", "player_index",
           "money", "power_output", "power_drain", "owned_units", "owned_buildings",
           "owned_infantry", "owned_aircraft", "owned_navy", "defeated", "houses", "entity_count",
-          "type_count", "obs_house_count"]
+          "type_count"]
 TYPE = ["hash", "kind"]
 MAX_TYPE = 512
 HOUSE = ["index", "is_human", "money", "power_output", "power_drain", "units", "buildings",
@@ -31,8 +31,8 @@ HOUSE = ["index", "is_human", "money", "power_output", "power_drain", "units", "
 MAX_HOUSE = 8
 ENT = ["id", "whatami", "type_hash", "house", "x", "y", "z", "health", "mission", "is_building", "target_id"]
 MAX_ENT = 200
-FMT = ("<II" + "l" * (len(HEADER) - 2) + "l" * (MAX_TYPE * len(TYPE))
-       + "l" * (MAX_HOUSE * len(HOUSE)) + "l" * (MAX_ENT * len(ENT)))
+FMT = ("<II" + "l" * (len(HEADER) - 2) + "l" * (MAX_TYPE * len(TYPE)) + "l"
+       + "l" * (MAX_HOUSE * len(HOUSE)) + "l" * (MAX_ENT * len(ENT)))   # …, types[512], obs_house_count, houses[8], entities[200]
 SIZE = struct.calcsize(FMT)
 FILE_MAP_ALL_ACCESS = 0xF001F
 
@@ -74,8 +74,11 @@ def snapshot(p, tries=200):
     types = [dict(zip(TYPE, b[tbase + i * len(TYPE): tbase + (i + 1) * len(TYPE)]))
              for i in range(min(hdr["type_count"], MAX_TYPE))]
     hbase = tbase + MAX_TYPE * len(TYPE)
+    hcount = b[hbase]
+    hbase += 1
+    hdr["obs_house_count"] = hcount
     houses = []
-    for i in range(min(hdr["obs_house_count"], MAX_HOUSE)):
+    for i in range(min(hcount, MAX_HOUSE)):
         off = hbase + i * len(HOUSE)
         houses.append(dict(zip(HOUSE, b[off:off + len(HOUSE)])))
     ebase = hbase + MAX_HOUSE * len(HOUSE)
