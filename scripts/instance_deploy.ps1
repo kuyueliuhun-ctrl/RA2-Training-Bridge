@@ -9,7 +9,10 @@ param(
   [Parameter(Mandatory)][string]$InstanceDir,
   [int]$Color = 5,
   [int]$Side = 0,
-  [string]$Scenario = 'spawnmap.ini',
+  [string]$Scenario = 'Barrel.mmx',
+  [int]$UnitCount = 10,
+  [int]$AIPlayers = 1,
+  [int]$AIDifficulty = 0,
   [string]$MapSource = 'E:\Mental Omega\spawnmap.ini',
   [string]$SpawnTemplate = 'configs\spawn.default.ini',
   [string]$SyringeExe = '.local\third_party\syringex\Release\Syringe.exe',
@@ -37,7 +40,10 @@ $out = foreach ($line in $tpl) {
   if ($line -match '^\s*Scenario\s*=') { 'Scenario=' + $Scenario }
   elseif ($line -match '^\s*Color\s*=') { 'Color=' + $Color }
   elseif ($line -match '^\s*Side\s*=')  { 'Side=' + $Side }
+  elseif ($line -match '^\s*UnitCount\s*=') { 'UnitCount=' + $UnitCount }
+  elseif ($line -match '^\s*AIPlayers\s*=') { 'AIPlayers=' + $AIPlayers }
+  elseif ($line -match '^\s*AIDifficulty\s*=') { 'AIDifficulty=' + $AIDifficulty }
   else { $line }
 }
 Set-Content -Path (Join-Path $dir 'SPAWN.INI') -Value $out -Encoding ASCII
-[pscustomobject]@{ Instance=$dir; Scenario=$Scenario; Color=$Color; Side=$Side; Syringe=(Test-Path (Join-Path $dir 'Syringe.exe')); Hook=(Test-Path (Join-Path $dir 'yr_hook.dll')) } | Format-List
+[pscustomobject]@{ Instance=$dir; Scenario=$Scenario; Color=$Color; Side=$Side; UnitCount=$UnitCount; AIPlayers=$AIPlayers; AIDifficulty=$AIDifficulty; Syringe=(Test-Path (Join-Path $dir 'Syringe.exe')); Hook=(Test-Path (Join-Path $dir 'yr_hook.dll')) } | Format-List

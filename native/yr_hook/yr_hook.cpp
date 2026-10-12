@@ -34,6 +34,73 @@
 
 namespace {
 
+void LogFmt(char const* fmt, ...);   // 前向声明：EnsureCtrl 早于其定义使用
+
+// ---- 控制块（每实例一份命名共享内存；训练侧读写，无需逐帧文件 IO）--------------------
+struct CtrlBlock
+{
+    unsigned int magic;         // 'RArC'
+    unsigned int version;       // 2
+    volatile long paused;       // 1 = 暂停（跳过帧体）
+    volatile long steps;        // 还需执行的帧数
+    volatile long framesRan;    // 已执行帧数（帧尾自增）
+    volatile long currentFrame; // 帧尾采样到的游戏帧号(0xA8ED84)
+    volatile long unused;
+    volatile long matchId;      // 局身份：开局时生成，重开后更换（旧标识失效）
+    volatile long seed;         // Game::Seed(0xA8ED94) 当前值
+    volatile long startFrame;   // 本局开始时的帧号（帧边界基准）
+    volatile long inMatch;      // 1 = 已通过 StartScenario 进入对局
+};
+static const unsigned int kCtrlMagic = 0x43724152u;  // "RArC"
+CtrlBlock* g_ctrl = nullptr;
+char g_ctrlName[128] = {0};
+
+unsigned int Fnv1a(char const* s)
+{
+    unsigned int h = 2166136261u;
+    for (; *s; ++s) {
+        char c = *s;
+        if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+        if (c == '/') c = 92;
+        h ^= (unsigned char)c;
+        h *= 16777619u;
+    }
+    return h;
+}
+
+void EnsureCtrl()
+{
+    if (g_ctrl)
+        return;
+    char dir[MAX_PATH]{};
+    GetModuleFileNameA(nullptr, dir, MAX_PATH);
+    for (int i = (int)lstrlenA(dir) - 1; i >= 0; --i) {
+        if (dir[i] == 92) { dir[i] = 0; break; }
+    }
+    unsigned int h = Fnv1a(dir);
+    if (g_ctrlName[0])
+        _snprintf_s(g_ctrlName, sizeof(g_ctrlName), _TRUNCATE, "Local\\%s", g_ctrlName);
+    else
+        _snprintf_s(g_ctrlName, sizeof(g_ctrlName), _TRUNCATE, "Local\\RA_r_ctrl_%08X", h);
+    HANDLE hm = CreateFileMappingA(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, sizeof(CtrlBlock), g_ctrlName);
+    if (!hm) {
+        LogFmt("ctrl: CreateFileMapping('%s') failed err=%lu", g_ctrlName, GetLastError());
+        return;
+    }
+    void* p = MapViewOfFile(hm, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(CtrlBlock));
+    if (!p) {
+        LogFmt("ctrl: MapViewOfFile failed err=%lu", GetLastError());
+        return;
+    }
+    g_ctrl = reinterpret_cast<CtrlBlock*>(p);
+    if (g_ctrl->magic != kCtrlMagic) {
+        memset(g_ctrl, 0, sizeof(CtrlBlock));
+        g_ctrl->magic = kCtrlMagic;
+        g_ctrl->version = 2;
+    }
+    LogFmt("ctrl: shared memory '%s' ready (paused=%ld steps=%ld)", g_ctrlName, g_ctrl->paused, g_ctrl->steps);
+}
+
 char g_log[8192];
 unsigned int g_logLen = 0;
 
@@ -282,6 +349,16 @@ bool StartSkirmish(const char* scenarioName)
     LogFmt("spawn: calling StartScenario('%s', briefing=0, campaignIndex=-1), PlayerCount=%d", scenarioName, Game::PlayerCount);
     FlushLog();
     const bool ok = ScenarioClass::StartScenario(scenarioName, false, -1);
+    if (ok && g_ctrl) {
+        // 局身份：每次开局重新生成；旧局标识对训练侧立即失效
+        unsigned long m = GetTickCount() ^ (unsigned long)GetCurrentProcessId() ^ (unsigned long)(g_ctrl->currentFrame << 7);
+        m = m * 2654435761u + 12345u;
+        g_ctrl->matchId = (long)(m & 0x7FFFFFFF);
+        g_ctrl->seed = Game::Seed;
+        g_ctrl->startFrame = *reinterpret_cast<volatile long*>(0xA8ED84u);
+        g_ctrl->inMatch = 1;
+        LogFmt("spawn: match identity: id=%ld seed=%ld startFrame=%ld", g_ctrl->matchId, g_ctrl->seed, g_ctrl->startFrame);
+    }
     LogFmt("spawn: StartScenario returned %s", ok ? "TRUE" : "FALSE");
     FlushLog();
     return ok;
@@ -364,6 +441,41 @@ DEFINE_HOOK(0x6BC0D7, YRHook_WinMain_LoadSettings, 0x5)
 {
     LogFmt("milestone: WinMain_LoadSettings reached");
     LoadSpawnConfig();
+    EnsureCtrl();
+    return 0;
+}
+
+// ---- 第 2 日：主循环帧边界（暂停 / 按步推进）------------------------------------------
+// 生态依据：Phobos src/Commands/FrameByFrame.cpp DEFINE_HOOK(0x55D360, MainLoop_FrameStep_Begin, 0x5)
+//   暂停时跳到帧尾 0x55DEDB（跳过帧体）；帧尾三处（0x55D871/0x55DEC1/0x55DED5, size 6）递减步数。
+DEFINE_HOOK(0x55D360, YRHook_FrameStep_Begin, 0x5)
+{
+    if (!g_ctrl)
+        EnsureCtrl();
+    if (g_ctrl) {
+        if (g_ctrl->paused && g_ctrl->steps <= 0) {
+            // 暂停路径：维持消息泵与计时（等价 Phobos FrameStepMainLoop 的 CallBack），
+            // 但不执行帧体；Sleep(1) 避免忙等把一个核跑满（8 实例时尤其重要）。
+            Game::CallBack();
+            Sleep(1);
+            return 0x55DEDB;
+        }
+        g_ctrl->framesRan;   // 保持字段被引用
+    }
+    return 0;
+}
+
+DEFINE_HOOK_AGAIN(0x55D871, YRHook_FrameStep_End, 0x6)
+DEFINE_HOOK_AGAIN(0x55DEC1, YRHook_FrameStep_End, 0x6)
+DEFINE_HOOK(0x55DED5, YRHook_FrameStep_End, 0x6)
+{
+    if (g_ctrl) {
+        if (g_ctrl->steps > 0)
+            g_ctrl->steps--;
+        g_ctrl->framesRan++;
+        g_ctrl->currentFrame = *reinterpret_cast<volatile long*>(0xA8ED84u);
+        g_ctrl->seed = Game::Seed;
+    }
     return 0;
 }
 

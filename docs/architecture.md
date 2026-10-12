@@ -86,6 +86,29 @@ AI 槽位（**只填 `1..AIPlayers`，其余置 -1**，全填 -1 会被当成空
 
 **已知待改进（第 3 日）**：当前对局在数秒内即结束（人类方仅 MCV、AI 已建成 10+ 建筑）——属"对局配置质量"，不是链路问题；涉及出生点选择（`Spawn_AssignHouses` 已就绪但未启用）、地图选择（当前用 CnCNet 生成的 `spawnmap.ini`）、AI 难度与起始单位。
 
+## 第 2 日：帧边界控制（暂停 / 按步推进 / 局身份）
+
+**挂钩点（Phobos `FrameByFrame.cpp` 同款）**
+
+| 用途 | VA | stolen | 行为 |
+|---|---|---|---|
+| 帧起点 | 0x55D360 | 5 | 暂停且无待执行步数时：走暂停路径并 `return 0x55DEDB`（跳到帧尾，跳过帧体） |
+| 帧尾 | 0x55D871 / 0x55DEC1 / 0x55DED5 | 6 | 帧完成：`steps--`、`framesRan++`、采样帧号与种子 |
+
+暂停路径**必须**包含 `Game::CallBack() + Sleep(1)`（等价 Phobos `FrameStepMainLoop`）：否则主循环变成忙等，实测 3 s 内单核跑满（CPU 2.27 s → 修复后 0.14 s）。
+
+**控制通道**：每实例一块命名共享内存 `Local\RA_r_ctrl_<dirhash>`（`CreateFileMapping`，44 字节，magic `RArC`）。
+字段：`paused / steps / frames_ran / current_frame / match_id / seed / start_frame / in_match`。
+训练侧用 `tools/yr_control.py --instance <dir> {status|pause|resume|step --frames N --wait}` 读写；**不做逐帧文件 IO**，也不暴露内存地址。
+
+**实测（2026-10-13，第 2 日）**
+- 暂停 6 s：`frames_ran` 与 `current_frame` **完全不动**（0xA8ED84 = `Unsorted::CurrentFrame`，每完成一帧自增 1）。
+- `step(1)`/`step(4)`/`step(8)`：`frames_ran_delta` 与 `current_frame_delta` 分别为 1/4/8，逐次精确。
+- 自由运行帧率：窗口化 800×600 下约 250–1000 帧/秒（随渲染负载变化；逻辑节奏不由此计数器决定）。
+- 局身份：每次开局生成新的 `match_id` 并采样 `Game::Seed`；实测重开后 `match_id`(403005812→1395740919) 与 `seed` 都变化 → 旧标识自动失效。
+
+**已知限制**：暂停期间不跑消息泵（帧体被跳过），窗口 `Responding=False`。对"无画面训练"无影响；第 4 日做无画面改造时一并处理（保留隐藏窗口与必要消息处理）。
+
 ## 观测到的启动时序（实例可用性判据）
 
 示例（inst01，800x600 窗口化）：进程创建 → 主菜单可渲染约需 **25–30 s**（此前窗口客户区为全黑，属正常加载阶段，不是故障）。
