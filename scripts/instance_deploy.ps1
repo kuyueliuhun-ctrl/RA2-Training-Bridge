@@ -1,0 +1,43 @@
+<#
+.SYNOPSIS
+  把一个实例目录装配成“可直进场景”的运行目录：SyringeEx + yr_hook.dll + 地图 + SPAWN.INI。
+.USAGE
+  pwsh scripts/instance_deploy.ps1 -InstanceDir .local/instances/inst01 [-Color 5] [-Side 0] [-Scenario spawnmap.ini]
+#>
+[CmdletBinding()]
+param(
+  [Parameter(Mandatory)][string]$InstanceDir,
+  [int]$Color = 5,
+  [int]$Side = 0,
+  [string]$Scenario = 'spawnmap.ini',
+  [string]$MapSource = 'E:\Mental Omega\spawnmap.ini',
+  [string]$SpawnTemplate = 'configs\spawn.default.ini',
+  [string]$SyringeExe = '.local\third_party\syringex\Release\Syringe.exe',
+  [string]$HookDll = 'native\yr_hook\build\yr_hook.dll'
+)
+$ErrorActionPreference = 'Stop'
+$repo = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+$dir = (Resolve-Path -LiteralPath $InstanceDir).Path
+
+foreach ($p in @($SyringeExe, $HookDll)) {
+  $full = Join-Path $repo $p
+  if (-not (Test-Path $full)) { throw "缺少 $p（先构建：pwsh native/yr_hook/build.ps1；SyringeEx 见 docs/architecture.md）" }
+}
+Copy-Item (Join-Path $repo $SyringeExe) (Join-Path $dir 'Syringe.exe') -Force
+Copy-Item (Join-Path $repo $HookDll) (Join-Path $dir 'yr_hook.dll') -Force
+
+# 地图：本地文件（SPAWN.INI 里的 Scenario 名必须与落地文件名一致）
+if ($MapSource -and (Test-Path $MapSource)) {
+  if ($Scenario -notmatch '\.') { Copy-Item $MapSource (Join-Path $dir $Scenario) -Force }
+}
+
+# SPAWN.INI：模板 + 本实例覆盖
+$tpl = Get-Content (Join-Path $repo $SpawnTemplate) -Encoding UTF8
+$out = foreach ($line in $tpl) {
+  if ($line -match '^\s*Scenario\s*=') { 'Scenario=' + $Scenario }
+  elseif ($line -match '^\s*Color\s*=') { 'Color=' + $Color }
+  elseif ($line -match '^\s*Side\s*=')  { 'Side=' + $Side }
+  else { $line }
+}
+Set-Content -Path (Join-Path $dir 'SPAWN.INI') -Value $out -Encoding ASCII
+[pscustomobject]@{ Instance=$dir; Scenario=$Scenario; Color=$Color; Side=$Side; Syringe=(Test-Path (Join-Path $dir 'Syringe.exe')); Hook=(Test-Path (Join-Path $dir 'yr_hook.dll')) } | Format-List

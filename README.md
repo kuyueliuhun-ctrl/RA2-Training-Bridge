@@ -12,7 +12,8 @@
 | 不经启动器直接运行原版 exe | ✅ | CopyProtect 三处补丁，见 `configs/gamemd_1001.json` |
 | 跳过单实例守卫 | ✅ | AppMutex 跳转补丁（`0x6BBE56` → `0x6BBEE3`） |
 | **两个真实实例同一桌面会话并存** | ✅ | 2026-10-13 00:24，pid 9672(inst01) + 7912(inst02) 同时存活、均进入主菜单并正常渲染；内存补丁逐字节复核；截图 `.local/evidence/inst01.png`、`inst02.png`；按登记表安全停止 |
-| 按配置直接进入场景（spawn.ini） | ⏳ | 下一步：注入自研钩子 DLL |
+| 按配置直接进入场景（SPAWN.INI） | ✅ | 自研 `native/yr_hook` 钩子 DLL：改跳 Main_Game 两处开局调用点 → `ScenarioClass::StartScenario`；两实例均返回 TRUE 并进入对局（证据 `.local/evidence/inst01_match.png`、`inst02_match.png`） |
+| 32 位钩子注入链（SyringeEx 自建） | ✅ | 自源码构建 `Syringe.exe`（v145 工具集）→ `.syhks00` 钩子安装 + `.syexe00` 宿主校验；`yr_hook.dll` 版本门拒绝非 1.001 |
 | 无画面运行 / 按步推进（第 4–5 日） | ⏳ | 逐帧挂钩点候选 `0x55DDA0`（MainLoop_AfterRender） |
 
 ## 快速开始

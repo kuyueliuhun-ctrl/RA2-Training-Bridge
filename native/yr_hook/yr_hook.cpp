@@ -1,0 +1,385 @@
+// yr_hook.dll —— 原版《尤里的复仇》1.001 改造钩子（32 位，Syringe/SyringeEx 注入）
+//
+// 功能：
+//   v1  脱离启动器直接运行（CopyProtect）+ 多实例（跳过机器级 AppMutex）
+//   v2  按配置直接进入遭遇战：工作目录下存在 SPAWN.INI 时，把 Main_Game 的两处开局调用点
+//       改跳到本 DLL 的 Spawn_StartGame，按 SPAWN.INI 设置对局状态后调用原版
+//       ScenarioClass::StartScenario，跳过主菜单交互。
+//
+// 依据（本地取证，见 .local/analysis/spawn_minimal_plan.md 与 _src/yrpp-spawner-main）：
+//   Main_Game 调用点 0x48CDD3 / 0x48CFAA（VA），原调用目标 0x52D9A0（菜单循环）；
+//   一次性闸门：首次返回真进入循环体，第二次返回假结束循环（否则死循环）；
+//   离线单机：只注册 1 个玩家节点 -> PlayerCount==1 -> GameMode=Skirmish，不 InitNetwork。
+#define SYR_VER 2
+// 注意：不要定义 WIN32_LEAN_AND_MEAN —— YRpp 依赖 <windows.h> 提供的 byte 类型（rpcndr.h）。
+#include <windows.h>
+#include <stdio.h>
+#include <string.h>
+#include <stdarg.h>
+#include "Syringe.h"
+#include "patches.generated.h"
+
+// ---- YRpp（原版类型与地址声明）---------------------------------------------------------
+#include <Unsorted.h>
+#include <CCINIClass.h>
+#include <SessionClass.h>
+#include <GameModeOptionsClass.h>
+#include <GameOptionsClass.h>
+#include <ScenarioClass.h>
+#include <RulesClass.h>
+#include <HouseClass.h>
+#include <MPGameModeClass.h>
+#include <WWMouseClass.h>
+#include <Memory.h>
+
+namespace {
+
+char g_log[8192];
+unsigned int g_logLen = 0;
+
+void LogFmt(char const* fmt, ...)
+{
+    if (g_logLen >= sizeof(g_log) - 2)
+        return;
+    va_list ap;
+    va_start(ap, fmt);
+    int n = _vsnprintf_s(g_log + g_logLen, sizeof(g_log) - g_logLen, _TRUNCATE, fmt, ap);
+    va_end(ap);
+    if (n > 0)
+        g_logLen += (unsigned int)n;
+    if (g_logLen < sizeof(g_log) - 2) {
+        g_log[g_logLen++] = 13;
+        g_log[g_logLen++] = 10;
+    }
+    OutputDebugStringA(fmt);
+}
+
+void FlushLog()
+{
+    char path[MAX_PATH]{};
+    if (!GetModuleFileNameA(nullptr, path, MAX_PATH))
+        return;
+    for (int i = (int)lstrlenA(path) - 1; i >= 0; --i) {
+        if (path[i] == 92) { path[i + 1] = 0; break; }
+    }
+    lstrcatA(path, "yr_hook.log");
+    HANDLE h = CreateFileA(path, GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE)
+        return;
+    DWORD written = 0;
+    WriteFile(h, g_log, g_logLen, &written, nullptr);
+    CloseHandle(h);
+}
+
+bool WriteVerified(RawPatchEntry const& p, char const* stage)
+{
+    unsigned char* target = reinterpret_cast<unsigned char*>(p.addr);
+    if (memcmp(target, p.expect, p.expectLen) != 0) {
+        LogFmt("%s: signature MISMATCH at 0x%08X (expect 0x%02X, got 0x%02X)", stage, p.addr, p.expect[0], target[0]);
+        return false;
+    }
+    DWORD old = 0;
+    if (!VirtualProtect(target, p.replaceLen, PAGE_EXECUTE_READWRITE, &old)) {
+        LogFmt("%s: VirtualProtect failed at 0x%08X (err %lu)", stage, p.addr, GetLastError());
+        return false;
+    }
+    memcpy(target, p.replace, p.replaceLen);
+    VirtualProtect(target, p.replaceLen, old, &old);
+    FlushInstructionCache(GetCurrentProcess(), target, p.replaceLen);
+    LogFmt("%s: patched %-32s @0x%08X -> %u bytes", stage, p.name, p.addr, p.replaceLen);
+    return true;
+}
+
+// 用 5 字节 call rel32（E8）把某个 VA 处的调用改跳到自己人；写入前校验原字节。
+bool PatchCallRel32(unsigned int va, void const* fn, unsigned char const* expect)
+{
+    unsigned char* target = reinterpret_cast<unsigned char*>(va);
+    if (memcmp(target, expect, 5) != 0) {
+        LogFmt("patch CALL 0x%08X: signature MISMATCH (expect %02X %02X %02X %02X %02X, got %02X %02X %02X %02X %02X)",
+               va, expect[0], expect[1], expect[2], expect[3], expect[4],
+               target[0], target[1], target[2], target[3], target[4]);
+        return false;
+    }
+    unsigned char code[5];
+    code[0] = 0xE8;
+    int rel = (int)((unsigned int)fn - (va + 5));
+    memcpy(code + 1, &rel, 4);
+    DWORD old = 0;
+    if (!VirtualProtect(target, 5, PAGE_EXECUTE_READWRITE, &old)) {
+        LogFmt("patch CALL 0x%08X: VirtualProtect failed (err %lu)", va, GetLastError());
+        return false;
+    }
+    memcpy(target, code, 5);
+    VirtualProtect(target, 5, old, &old);
+    FlushInstructionCache(GetCurrentProcess(), target, 5);
+    LogFmt("patch CALL 0x%08X -> 0x%08X (rel=%d)", va, (unsigned int)fn, rel);
+    return true;
+}
+
+// ---- 配置（SPAWN.INI，CnCNet 客户端兼容键名）------------------------------------------
+struct SpawnConfig
+{
+    bool  Enabled = false;
+    char  Scenario[260] = "spawnmap.ini";
+    int   GameMode = 1;
+    int   Credits = 10000;
+    int   UnitCount = 0;
+    int   GameSpeed = 0;
+    int   Seed = 0;
+    int   TechLevel = 10;
+    int   AIPlayers = 1;
+    int   AIDifficulty = 1;
+    bool  Bases = true;
+    bool  SuperWeapons = true;
+    bool  Crates = false;
+    bool  ShortGame = false;
+    bool  BridgeDestroy = true;
+    bool  BuildOffAlly = false;
+    bool  MultiEngineer = false;
+    bool  FogOfWar = false;
+    bool  MCVRedeploy = true;
+    wchar_t Name[20] = L"Player";
+    int   Color = 5;
+    int   Side = 0;
+    int   SpawnLocations = -2;
+};
+
+SpawnConfig g_cfg;
+bool g_installed = false;
+bool g_started = false;
+char g_scenarioNameBuf[0x200];
+
+// CCINIClass 由游戏自己的文件系统解析相对路径（工作目录 = 实例目录）
+void LoadSpawnConfig()
+{
+    CCINIClass* ini = CCINIClass::LoadINIFile("SPAWN.INI");
+    if (!ini) {
+        LogFmt("spawn: no SPAWN.INI in game directory -> normal menu flow");
+        return;
+    }
+    const char* S = "Settings";
+    if (ini->GetSection(S)) {
+        ini->ReadString(S, "Scenario", g_cfg.Scenario, g_cfg.Scenario, sizeof(g_cfg.Scenario));
+        g_cfg.GameMode      = ini->ReadInteger(S, "GameMode", g_cfg.GameMode);
+        g_cfg.Credits       = ini->ReadInteger(S, "Credits", g_cfg.Credits);
+        g_cfg.UnitCount     = ini->ReadInteger(S, "UnitCount", g_cfg.UnitCount);
+        g_cfg.GameSpeed     = ini->ReadInteger(S, "GameSpeed", g_cfg.GameSpeed);
+        g_cfg.Seed          = ini->ReadInteger(S, "Seed", g_cfg.Seed);
+        g_cfg.TechLevel     = ini->ReadInteger(S, "TechLevel", g_cfg.TechLevel);
+        g_cfg.AIPlayers     = ini->ReadInteger(S, "AIPlayers", g_cfg.AIPlayers);
+        g_cfg.AIDifficulty  = ini->ReadInteger(S, "AIDifficulty", g_cfg.AIDifficulty);
+        g_cfg.Bases         = ini->ReadBool(S, "Bases", g_cfg.Bases);
+        g_cfg.SuperWeapons  = ini->ReadBool(S, "Superweapons", g_cfg.SuperWeapons);
+        g_cfg.Crates        = ini->ReadBool(S, "Crates", g_cfg.Crates);
+        g_cfg.ShortGame     = ini->ReadBool(S, "ShortGame", g_cfg.ShortGame);
+        g_cfg.BridgeDestroy = ini->ReadBool(S, "BridgeDestroy", g_cfg.BridgeDestroy);
+        g_cfg.BuildOffAlly  = ini->ReadBool(S, "BuildOffAlly", g_cfg.BuildOffAlly);
+        g_cfg.MultiEngineer = ini->ReadBool(S, "MultiEngineer", g_cfg.MultiEngineer);
+        g_cfg.FogOfWar      = ini->ReadBool(S, "FogOfWar", g_cfg.FogOfWar);
+        g_cfg.MCVRedeploy   = ini->ReadBool(S, "MCVRedeploy", g_cfg.MCVRedeploy);
+        g_cfg.Color         = ini->ReadInteger(S, "Color", g_cfg.Color);
+        g_cfg.Side          = ini->ReadInteger(S, "Side", g_cfg.Side);
+        char buf[256] = "";
+        ini->ReadString(S, "Name", "", buf, sizeof(buf));
+        if (buf[0])
+            MultiByteToWideChar(CP_UTF8, 0, buf, -1, g_cfg.Name, 20);
+        g_cfg.Enabled = true;
+    }
+    ini->ReadInteger("Multi1", "SpawnLocations", g_cfg.SpawnLocations);
+    CCINIClass::UnloadINIFile(ini);
+    LogFmt("spawn: SPAWN.INI loaded: Scenario=%s Side=%d Color=%d Credits=%d AIPlayers=%d AIDifficulty=%d GameSpeed=%d Seeds=%d",
+           g_cfg.Scenario, g_cfg.Side, g_cfg.Color, g_cfg.Credits, g_cfg.AIPlayers, g_cfg.AIDifficulty, g_cfg.GameSpeed, g_cfg.Seed);
+}
+
+void LoadSidesStuff()
+{
+    RulesClass* rules = RulesClass::Instance;
+    CCINIClass* ini = CCINIClass::INI_Rules;
+    rules->Read_Countries(ini);
+    rules->Read_Sides(ini);
+    for (auto const& pItem : HouseTypeClass::Array)
+        pItem->LoadFromINI(ini);
+}
+
+bool StartSkirmish(const char* scenarioName)
+{
+    if (!scenarioName || scenarioName[0] == 0)
+        return false;
+
+    auto pSession = &SessionClass::Instance;
+    auto pOptions = &GameModeOptionsClass::Instance;
+    auto pGameOpts = &GameOptionsClass::Instance;
+
+    // [1] 场景名（Game::ScenarioName 在 YRpp 里声明为 char* const，直接取地址写入）
+    char*& scenarioNamePtr = *reinterpret_cast<char**>(0xA8B8E0u);
+    if (!scenarioNamePtr) {
+        scenarioNamePtr = g_scenarioNameBuf;
+        LogFmt("spawn: Game::ScenarioName was null -> using own 0x200 buffer");
+    }
+    strcpy_s(scenarioNamePtr, 0x200, scenarioName);
+    pSession->ReadScenarioDescriptions();
+
+    // [2] MP 模式对象
+    pSession->MPGameMode = MPGameModeClass::Get(g_cfg.GameMode);
+    if (!pSession->MPGameMode)
+        pSession->MPGameMode = MPGameModeClass::Get(1);
+
+    // [3] 规则选项
+    pOptions->MPModeIndex       = g_cfg.GameMode;
+    pOptions->Bases             = g_cfg.Bases;
+    pOptions->Money             = g_cfg.Credits;
+    pOptions->BridgeDestruction = g_cfg.BridgeDestroy;
+    pOptions->Crates            = g_cfg.Crates;
+    pOptions->ShortGame         = g_cfg.ShortGame;
+    pOptions->SWAllowed         = g_cfg.SuperWeapons;
+    pOptions->BuildOffAlly      = g_cfg.BuildOffAlly;
+    pOptions->GameSpeed         = g_cfg.GameSpeed;
+    pOptions->MultiEngineer     = g_cfg.MultiEngineer;
+    pOptions->UnitCount         = g_cfg.UnitCount;
+    pOptions->AIPlayers         = g_cfg.AIPlayers;
+    pOptions->AIDifficulty      = g_cfg.AIDifficulty;
+    pOptions->AlliesAllowed     = false;
+    pOptions->HarvesterTruce    = false;
+    pOptions->FogOfWar          = g_cfg.FogOfWar;
+    pOptions->MCVRedeploy       = g_cfg.MCVRedeploy;
+
+    // [4] 全局
+    Game::Seed        = g_cfg.Seed;
+    Game::TechLevel   = g_cfg.TechLevel;
+    Game::PlayerColor = g_cfg.Color;
+    pGameOpts->GameSpeed = g_cfg.GameSpeed;
+
+    // [5] AI 槽位：按 AIPlayers 数量填充（槽位 0 归人类玩家），其余显式置 -1。
+    //     全填 -1 会被当成"空槽位"直接进游戏；填多了会出现多余的 AI 房。
+    for (int i = 0; i < 8; ++i) {
+        const bool ai = (i >= 1 && i <= g_cfg.AIPlayers);
+        pOptions->AISlots.Difficulties[i] = ai ? g_cfg.AIDifficulty : -1;
+        pOptions->AISlots.Countries[i]    = ai ? 0 : -1;
+        pOptions->AISlots.Colors[i]       = ai ? i : -1;
+        pOptions->AISlots.Allies[i]       = -1;
+    }
+
+    // [6] 玩家节点（离线单机只注册 1 个 -> PlayerCount==1 -> Skirmish 分支）
+    NodeNameType* node = GameCreate<NodeNameType>();
+    if (!node) {
+        LogFmt("spawn: GameCreate<NodeNameType> failed");
+        return false;
+    }
+    NodeNameType::Array.AddItem(node);
+    wcscpy_s(node->Name, g_cfg.Name);
+    node->Country = g_cfg.Side;
+    node->Color   = g_cfg.Color;
+    node->Time    = -1;
+    Game::PlayerCount = NodeNameType::Array.Count;
+
+    // [7] 随机种子（原流程在 0x52E619 也会调用）
+    Game::InitRandom();
+
+    // [8] GameMode = Skirmish（PlayerCount==1 且非战役）
+    pSession->GameMode = GameMode::Skirmish;
+
+    // [9] 真正开局
+    LogFmt("spawn: calling StartScenario('%s', briefing=0, campaignIndex=-1), PlayerCount=%d", scenarioName, Game::PlayerCount);
+    FlushLog();
+    const bool ok = ScenarioClass::StartScenario(scenarioName, false, -1);
+    LogFmt("spawn: StartScenario returned %s", ok ? "TRUE" : "FALSE");
+    FlushLog();
+    return ok;
+}
+
+} // namespace
+
+// ---- 起始房屋（可选：SPAWN.INI 指定出生点时使用）---------------------------------------
+extern "C" __declspec(dllexport) void __cdecl Spawn_AssignHouses(void)
+{
+    ScenarioClass::AssignHouses();
+    const int count = HouseClass::Array.Count < 8 ? HouseClass::Array.Count : 8;
+    for (int i = 0; i < count; ++i) {
+        HouseClass* h = HouseClass::Array.GetItem(i);
+        if (!h || !h->Type || h->Type->MultiplayPassive)
+            continue;
+        h->StartingPoint = (g_cfg.SpawnLocations < 0) ? -2 : g_cfg.SpawnLocations;
+    }
+    LogFmt("spawn: AssignHouses override ran (houses=%d)", count);
+}
+
+// ---- 替换 Main_Game 的开局调用点 -------------------------------------------------------
+extern "C" __declspec(dllexport) bool __cdecl Spawn_StartGame(void)
+{
+    if (g_started)
+        return false;          // 第二次调用 -> 结束菜单循环
+
+    g_started = true;
+    LogFmt("spawn: StartGame invoked (first call)");
+    FlushLog();
+    Game::IsActive = true;
+    Game::InitUIStuff();
+    FlushLog();
+    LoadSidesStuff();
+    LogFmt("spawn: LoadSidesStuff done");
+    FlushLog();
+
+    const bool ok = StartSkirmish(g_cfg.Scenario);
+    LogFmt("spawn: StartGame finished, StartScenario -> %s", ok ? "TRUE" : "FALSE");
+    WWMouseClass::PrepareScreen();
+    FlushLog();
+    return ok;
+}
+
+// ---- 宿主声明 -------------------------------------------------------------------------
+declhost(gamemd, kGameCrc32)
+
+extern "C" __declspec(dllexport) HRESULT __cdecl SyringeHandshake(SyringeHandshakeInfo* pInfo)
+{
+    if (!pInfo)
+        return E_POINTER;
+    if (pInfo->exeFilesize != kGameFileSize || pInfo->exeCRC != kGameCrc32 || pInfo->exeTimestamp != kGameTimestamp) {
+        if (pInfo->Message && pInfo->cchMessage > 0)
+            _snprintf_s(pInfo->Message, pInfo->cchMessage, _TRUNCATE,
+                        "not the expected YR 1.001 build (size=%u crc=%08X ts=%08X)",
+                        pInfo->exeFilesize, pInfo->exeCRC, pInfo->exeTimestamp);
+        return S_FALSE;
+    }
+    LogFmt("handshake OK: size=%u crc=%08X ts=%08X", (unsigned)pInfo->exeFilesize, (unsigned)pInfo->exeCRC, (unsigned)pInfo->exeTimestamp);
+    LogFmt("SyringeEx features: ESP=%d ZF=%d Reladdr=%d", (int)SyringeFeatures::ESPModification,
+           (int)SyringeFeatures::ZFPreservation, (int)SyringeFeatures::ReladdrInstructionFixup);
+    return S_OK;
+}
+
+// ---- 入口点：打基础补丁 ----------------------------------------------------------------
+DEFINE_HOOK(0x7CD810, YRHook_ExeRun, 0x9)
+{
+    LogFmt("ExeRun: applying %u raw patches", kRawPatchCount);
+    bool allOk = true;
+    for (unsigned int i = 0; i < kRawPatchCount; ++i) {
+        if (!WriteVerified(kRawPatches[i], "ExeRun"))
+            allOk = false;
+    }
+    LogFmt("ExeRun: patches %s", allOk ? "APPLIED" : "INCOMPLETE");
+    return 0;
+}
+
+// ---- 设置加载点：读 SPAWN.INI ----------------------------------------------------------
+DEFINE_HOOK(0x6BC0D7, YRHook_WinMain_LoadSettings, 0x5)
+{
+    LogFmt("milestone: WinMain_LoadSettings reached");
+    LoadSpawnConfig();
+    return 0;
+}
+
+// ---- CD/NoCD 决策点：此时安装开局调用点补丁（必须早于 Main_Game 的 InitGame）------------
+DEFINE_HOOK(0x6BD7CB, YRHook_WinMain_InstallSpawn, 0x5)
+{
+    LogFmt("milestone: WinMain_NoCDDecision reached (install point for spawn patches)");
+    if (g_cfg.Enabled && !g_installed) {
+        g_installed = true;
+        // 原字节：E8 ?? ?? ?? ??（call 0x52D9A0）
+        static const unsigned char expectA[5] = { 0xE8, 0xC8, 0x0B, 0x0A, 0x00 };   // 0x48CDD3
+        static const unsigned char expectB[5] = { 0xE8, 0xF1, 0x09, 0x0A, 0x00 };   // 0x48CFAA
+        const bool a = PatchCallRel32(0x48CDD3u, (void*)&Spawn_StartGame, expectA);
+        const bool b = PatchCallRel32(0x48CFAAu, (void*)&Spawn_StartGame, expectB);
+        LogFmt("spawn: call-site patches: 0x48CDD3=%s 0x48CFAA=%s", a ? "ok" : "FAIL", b ? "ok" : "FAIL");
+    }
+    FlushLog();
+    return 0;
+}

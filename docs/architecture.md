@@ -71,6 +71,21 @@ E:\RA2YR                     原版安装：只读，永不被修改
 - 实例目录、日志、证据截图都落在 `.local/`；每次实验后按 PID 清理并复核。
 - 本机同时存在两套游戏栈：`E:\RA2YR`（原版 1.001 副本，本项目对象）与 `E:\Mental Omega`（用户自用，Ares+Phobos+Syringe，注册表 InstallPath 指向它）。二者互不影响，但注册表 `Westwood\Yuri's Revenge` 只与启动器有关。
 
+## 直进场景（SPAWN.INI）实现
+
+链路：`Syringe.exe gamemd.exe -i=yr_hook.dll --handshakes --detach` → SyringeEx 在入口点写 INT3 自举 LoadLibrary → `yr_hook.dll` 声明钩子（`.syhks00`）→
+`WinMain_LoadSettings(0x6BC0D7)` 读工作目录的 `SPAWN.INI` → `WinMain_NoCDDecision(0x6BD7CB)` 安装 E8 调用点补丁（0x48CDD3 / 0x48CFAA → `Spawn_StartGame`）→
+Main_Game 首次调用进入 `Spawn_StartGame` → 设置对局状态 → `ScenarioClass::StartScenario(name, 0, -1)`（VA 0x683AB0）→ 第二次调用返回假结束菜单循环。
+
+**状态设置顺序（`StartSkirmish`）**：ScenarioName → ReadScenarioDescriptions → MPGameMode → GameModeOptions（Money/Bases/AISlots…）→ Game::Seed/TechLevel/PlayerColor →
+AI 槽位（**只填 `1..AIPlayers`，其余置 -1**，全填 -1 会被当成空槽位）→ 注册 1 个 `NodeNameType`（PlayerCount==1 → GameMode=Skirmish）→ `Game::InitRandom()` → `GameMode = Skirmish` → `StartScenario`。
+
+**实测踩到的两个坑（已修）**：
+1. `Game::ScenarioName`（0xA8B8E0）在 YRpp 中是 `char* const`，且**原流程尚未初始化时为空**——直接 `strcpy_s` 会写 0 地址。现在首次为空时改用自己的 0x200 静态缓冲（日志会打印 "was null -> using own 0x200 buffer"）。
+2. 编译 YRpp 头时**不能定义 `WIN32_LEAN_AND_MEAN`**（YRpp 依赖 `<windows.h>` 带来的 `byte` 类型），且必须加 `/utf-8`（源码含中文注释，codepage 936 下会把行尾字节误当转义，产生诡异的行号漂移错误）。
+
+**已知待改进（第 3 日）**：当前对局在数秒内即结束（人类方仅 MCV、AI 已建成 10+ 建筑）——属"对局配置质量"，不是链路问题；涉及出生点选择（`Spawn_AssignHouses` 已就绪但未启用）、地图选择（当前用 CnCNet 生成的 `spawnmap.ini`）、AI 难度与起始单位。
+
 ## 观测到的启动时序（实例可用性判据）
 
 示例（inst01，800x600 窗口化）：进程创建 → 主菜单可渲染约需 **25–30 s**（此前窗口客户区为全黑，属正常加载阶段，不是故障）。

@@ -42,5 +42,11 @@
       "expect_prefix": "B8 02 00 00 00 C3",
       "note": "本副本已被预先打为 no-CD"
     }
-  ]
+  ],
+  "identity": {
+    "size": 4813072,
+    "crc32": "0x54CC0A13",
+    "timestamp": "0x3BDF544E",
+    "checksum": "0x4A6EAB"
+  }
 }

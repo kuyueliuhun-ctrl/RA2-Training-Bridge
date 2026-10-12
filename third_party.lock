@@ -18,7 +18,10 @@ commit      = 535056d3
 license     = GPL-3.0
 used_for    = 注入机制（CreateProcess(SUSPENDED|DEBUG_ONLY_THIS_PROCESS) + 入口点 INT3 + LoadLibrary 自举）、
               .syhks00 / .syexe00 元数据格式
-local_tool  = .local/tools/Syringe.exe（来自本机 E:\Mental Omega，SHA256 ECADD925D0C9B65B0D748B12BC827046E30E27DAA0A8AE230D61DE5FEA3EF5CC）
+local_tool  = .local/tools/Syringe.exe（来自本机 E:\Mental Omega 的 "Syringe 0.7.3.0 mo"，仅支持旧式 .inj，不识别 .syhks00，已弃用）
+own_build   = .local/third_party/syringex/Release/Syringe.exe —— 本仓库自行构建（MSBuild、Configuration=Release、Platform=Win32、PlatformToolset=v145，
+              项目默认 v143 未安装故重定向；Zydis 依赖随源码树 external/ 一起编译）
+build_cmd   = MSBuild.exe Syringe.sln /p:Configuration=Release /p:Platform=Win32 /p:PlatformToolset=v145
 
 [yrpp]
 repo        = https://github.com/Phobos-developers/YRpp
@@ -26,6 +29,12 @@ commit      = b22f1860
 license     = GPL-3.0
 used_for    = 32 位钩子 DLL 的头文件、DEFINE_HOOK/GET/GET_STACK 宏、1.001 类型与地址声明
 build_note  = 纯头文件 + 单 TU StaticInits.cpp；MSVC 32 位 /MT、/GS-、/GR-、std:c++20、-D SYR_VER=2
+
+[yr_hook（本项目自研，非第三方）]
+path        = native/yr_hook/yr_hook.cpp + patches.generated.h（由 tools/gen_patches.py 从 configs/gamemd_1001.json 生成）
+build       = pwsh native/yr_hook/build.ps1（MSVC x86 + /utf-8 + /MT + std:c++20 + -D SYR_VER=2 + YRpp 头）
+inject      = .local/third_party/syringex/Release/Syringe.exe <game exe> -i=yr_hook.dll --handshakes --detach
+notes       = 钩子元数据写入 .syhks00；宿主校验 .syexe00 + SyringeHandshake（大小/CRC/时间戳不符即拒绝挂钩）
 
 [phobos]
 repo        = https://github.com/Phobos-developers/Phobos
