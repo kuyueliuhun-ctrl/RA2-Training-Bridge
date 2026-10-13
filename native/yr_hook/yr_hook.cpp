@@ -43,6 +43,50 @@
 #include <CellClass.h>
 #include <Memory.h>
 
+// ---- 窗口控制：启动阶段隐藏、进局显示（只按本进程 PID 找窗口，不依赖窗口标题）------------
+namespace { void LogFmt(char const* fmt, ...); }
+namespace {
+struct FindWndCtx { DWORD pid; HWND titled; HWND any; };
+BOOL CALLBACK FindWndProc(HWND h, LPARAM lp)
+{
+    FindWndCtx* c = reinterpret_cast<FindWndCtx*>(lp);
+    DWORD pid = 0;
+    GetWindowThreadProcessId(h, &pid);
+    if (pid != c->pid || GetWindow(h, GW_OWNER) != nullptr)
+        return TRUE;
+    if (!c->any)
+        c->any = h;
+    wchar_t title[64] = { 0 };
+    if (!c->titled && GetWindowTextW(h, title, 63) > 0)
+        c->titled = h;
+    return TRUE;
+}
+HWND FindOwnWindow()
+{
+    FindWndCtx c; c.pid = GetCurrentProcessId(); c.titled = nullptr; c.any = nullptr;
+    EnumWindows(&FindWndProc, reinterpret_cast<LPARAM>(&c));
+    return c.titled ? c.titled : c.any;
+}
+}
+
+static void SetOwnWindowVisible(bool visible, char const* why)
+{
+    HWND h = FindOwnWindow();
+    if (!h)
+        return;
+    if (visible) {
+        ShowWindow(h, SW_SHOW);
+        SetForegroundWindow(h);
+    } else {
+        ShowWindow(h, SW_HIDE);
+    }
+    LogFmt("window: %s (%s)", visible ? "shown" : "hidden", why);
+}
+
+// 跳过整个函数体用的裸桩：调用约定必须与被跳过的函数一致（各自清栈字节数）
+extern "C" __declspec(naked) void Stub_Ret0() { __asm { ret } }
+extern "C" __declspec(naked) void Stub_Ret4() { __asm { ret 4 } }
+
 namespace {
 
 void LogFmt(char const* fmt, ...);   // 前向声明：EnsureCtrl 早于其定义使用
@@ -280,6 +324,12 @@ static int g_fixedSeed = 0;          // >0 = 固定种子（确定性实验）�
 static int g_probeBeginProd = 0;     // 1 = 记录 BeginProduction 的实参（学习生产语义，不改变行为）
 static int g_skipIntroBranch = 0;    // 1 = InitIntro 分支跳过（0x52CB50 -> 0x52CB6E）：去掉 Intro/EA_WWLOGO
 static int g_skipLogoLoad = 0;       // 1 = InitGame 的 logo+载入画面跳过（0x52C5E0 -> 0x52C5F8）
+static int g_skipLoadingScreen = 1;  // 1 = 不绘制"遭遇战载入画面"（LoadProgressManager::Draw 直接返回）
+static int g_muteBeforeMatch = 1;    // 1 = 进局前静音：VocClass::VoicesEnabled=0 且 ThemeClass::ScoresPresen=0，进局恢复
+static int g_hideUntilMatch = 1;     // 1 = 进局前隐藏游戏窗口（载入画面/地图预览一概看不见），进局立即显示
+static bool g_windowShown = false;   // 进局后只显示一次
+static bool g_windowHidden = false;  // 启动阶段只隐藏一次（避免每帧刷日志）
+static unsigned char g_voicesOrig = 1, g_scoresOrig = 1;  // 进局恢复用的原值
 
 // 训练用可选补丁：入口处校验原字节后写入 E9 rel32（与生态 Apply_LJMP 等价）
 bool PatchJump5(unsigned int va, unsigned int target, unsigned char const* expect, char const* name)
@@ -993,6 +1043,9 @@ void LoadSpawnConfig()
         g_probeBeginProd    = ini->ReadInteger(S, "ProbeBeginProd", 0);
         g_skipIntroBranch   = ini->ReadInteger(S, "SkipIntro", 0);
         g_skipLogoLoad      = ini->ReadInteger(S, "SkipLogoLoad", 0);
+        g_skipLoadingScreen = ini->ReadInteger(S, "SkipLoadingScreen", 1);
+        g_muteBeforeMatch   = ini->ReadInteger(S, "MuteBeforeMatch", 1);
+        g_hideUntilMatch    = ini->ReadInteger(S, "HideUntilMatch", 1);
         g_obsFilter         = ini->ReadInteger(S, "ObsFilter", 0);
         LogFmt("config: Headless=%d HumanHouses=%d ObsFilter=%d", g_cfg.Headless, g_cfg.HumanHouses, g_obsFilter);
         char buf[256] = "";
@@ -1110,6 +1163,8 @@ bool StartSkirmish(const char* scenarioName)
     // [9] 真正开局
     LogFmt("spawn: calling StartScenario('%s', briefing=0, campaignIndex=-1), PlayerCount=%d", scenarioName, Game::PlayerCount);
     FlushLog();
+    if (g_cfg.Headless || g_hideUntilMatch)
+        SetOwnWindowVisible(false, "before StartScenario");   // 载入阶段全程不可见
     const bool ok = ScenarioClass::StartScenario(scenarioName, false, -1);
     if (ok && g_ctrl) {
         // 局身份：每次开局重新生成；旧局标识对训练侧立即失效
@@ -1124,6 +1179,12 @@ bool StartSkirmish(const char* scenarioName)
         g_ctrl->cmd_done = 0;
         g_ctrl->cmd_err = 0;
         memset(g_ctrl->cmds, 0, sizeof(g_ctrl->cmds));
+        // 进局：恢复音频总开关（开局前静音到此结束；用户在 INI/选项里的设置原样生效）
+        if (g_muteBeforeMatch) {
+            *reinterpret_cast<volatile unsigned char*>(0x8464ACu) = g_voicesOrig;
+            *reinterpret_cast<volatile unsigned char*>(0xA8EC74u) = g_scoresOrig;
+            LogFmt("audio: restored after match start (voices=%d scores=%d)", (int)g_voicesOrig, (int)g_scoresOrig);
+        }
         LogFmt("spawn: match identity: id=%ld seed=%ld startFrame=%ld (cmd ring reset)", g_ctrl->matchId, g_ctrl->seed, g_ctrl->startFrame);
     }
     LogFmt("spawn: StartScenario returned %s", ok ? "TRUE" : "FALSE");
@@ -1291,6 +1352,33 @@ DEFINE_HOOK(0x4CA1A0, YRHook_CompletedProduction_Probe, 0x5)
     return 0;
 }
 
+// ---- 载入画面：不绘制 ----------------------------------------------------------------
+// LoadProgressManager::Draw (0x552D60)：__thiscall 无参（唯一调用点 0x687588 之后没有 add esp），
+// 入口 5 字节恰好是一条指令（B8 58 12 00 00 = mov eax,0x1258），故 5 字节 hook 安全。
+// 跳过后窗口不再显示"載入中…/进度条/单位简介/地图预览"那张图，直接进入对局画面。
+DEFINE_HOOK(0x552D60, YRHook_LoadScreenDraw, 0x5)
+{
+    if (g_skipLoadingScreen)
+        return (DWORD)(uintptr_t)&Stub_Ret0;   // 直接回到调用者，什么都不画
+    return 0;
+}
+
+// ---- 音乐兜底：进局前不让 ThemeClass 播/排队 -------------------------------------------
+// 正常情况下靠 ThemeClass::ScoresPresen=0 已足够；这里再挡一层，防止有路径绕过该开关。
+// 两个入口(0x720BB0 Play / 0x720B20 Queue)都是 __thiscall 1 参 -> ret 4。
+DEFINE_HOOK(0x720BB0, YRHook_ThemePlay_Mute, 0x5)
+{
+    if (g_muteBeforeMatch && !(g_ctrl && g_ctrl->inMatch))
+        return (DWORD)(uintptr_t)&Stub_Ret4;
+    return 0;
+}
+DEFINE_HOOK(0x720B20, YRHook_ThemeQueue_Mute, 0x5)
+{
+    if (g_muteBeforeMatch && !(g_ctrl && g_ctrl->inMatch))
+        return (DWORD)(uintptr_t)&Stub_Ret4;
+    return 0;
+}
+
 // ---- 设置加载点：读 SPAWN.INI ----------------------------------------------------------
 DEFINE_HOOK(0x6BC0D7, YRHook_WinMain_LoadSettings, 0x5)
 {
@@ -1332,6 +1420,16 @@ DEFINE_HOOK(0x55DED5, YRHook_FrameStep_End, 0x6)
         g_ctrl->currentFrame = *reinterpret_cast<volatile long*>(0xA8ED84u);
         g_ctrl->seed = Game::Seed;
     }
+    // 启动阶段（进局前）保持窗口隐藏，进局那一刻显示一次；Headless 则始终隐藏
+    if (!g_cfg.Headless && g_hideUntilMatch) {
+        const bool inMatch = (g_ctrl && g_ctrl->inMatch != 0);
+        if (!inMatch) {
+            if (!g_windowHidden) { g_windowHidden = true; SetOwnWindowVisible(false, "pre-match"); }
+        } else if (!g_windowShown) {
+            g_windowShown = true;
+            SetOwnWindowVisible(true, "match start");
+        }
+    }
     WriteObs();   // 帧边界快照
     return 0;
 }
@@ -1350,6 +1448,23 @@ DEFINE_HOOK(0x6BD7CB, YRHook_WinMain_InstallSpawn, 0x5)
         static const unsigned char expectLogo[5] = { 0x8B, 0xD5, 0xB9, 0x20, 0x5F };   // mov edx,ebp; mov ecx,0x825F20
         PatchJump5(0x52C5E0u, 0x52C5F8u, expectLogo, "SkipLogoLoad(InitGame)");
     }
+    // 进局前静音：两个原版总开关置 0，原值留到进局时恢复
+    //   VocClass::VoicesEnabled (0x8464AC) —— 音效/语音总开关
+    //   ThemeClass::ScoresPresen (0xA8EC74) —— 音乐总开关
+    if (g_muteBeforeMatch) {
+        g_voicesOrig = *reinterpret_cast<volatile unsigned char*>(0x8464ACu);
+        g_scoresOrig = *reinterpret_cast<volatile unsigned char*>(0xA8EC74u);
+        *reinterpret_cast<volatile unsigned char*>(0x8464ACu) = 0;
+        *reinterpret_cast<volatile unsigned char*>(0xA8EC74u) = 0;
+        LogFmt("audio: muted before match (orig voices=%d scores=%d)", (int)g_voicesOrig, (int)g_scoresOrig);
+    }
+
+    // 启动阶段先藏起来：载入画面/地图预览/进度条一概看不见（进局时在帧尾显示）
+    if (g_cfg.Headless || g_hideUntilMatch) {
+        SetOwnWindowVisible(false, "install");
+        g_windowHidden = true;
+    }
+
     if (g_cfg.Enabled && !g_installed) {
         g_installed = true;
         // 原字节：E8 ?? ?? ?? ??（call 0x52D9A0）

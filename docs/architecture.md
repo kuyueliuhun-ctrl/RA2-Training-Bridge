@@ -78,6 +78,22 @@ plan 第 2 节写的是“每实例独立的 Windows 命名管道 + 长度前缀
 
 plan 点名的两个风险（撕裂、串局）都已消除，差异只在传输载体；若日后要跨机器或严格照 plan 的管道协议，同一份字段定义可原样搬进管道帧。
 
+## 启动阶段：把载入画面和声音也去掉（2026-10-13，用户反馈驱动）
+
+去掉开场动画后，启动时仍能看到**遭遇战载入画面**（载入图 + 进度条 + 阵营旗 + "Player1" + 地图预览），并伴有音效。三处各自的处理：
+
+| 目标 | 手段 | 地址/依据 |
+|---|---|---|
+| 载入画面本体（标题栏/载入图/简介/进度条） | 入口直接返回，不绘制 | `LoadProgressManager::Draw` **0x552D60**（__thiscall 无参，唯一调用点 0x687588 之后无 `add esp`；入口 5 字节恰为一条指令 `B8 58 12 00 00`） |
+| 载入阶段的地图预览/玩家行等其余绘制 | **进局前隐藏窗口**，进局那一刻显示并置前 | 按本进程 PID `EnumWindows` 找窗口；隐藏点：安装点、`StartScenario` 前、进局前的每一帧；显示点：`inMatch` 变 1 的帧尾 |
+| 启动阶段声音 | 两个原版总开关置 0，进局恢复原值 | `VocClass::VoicesEnabled` **0x8464AC**、`ThemeClass::ScoresPresen` **0xA8EC74**；另在 `ThemeClass::Play`(0x720BB0)/`Queue`(0x720B20) 上加兜底 hook（跳过后 `ret 4`） |
+
+配置项（`SPAWN.INI [Settings]`，默认全开）：`SkipLoadingScreen=1`、`MuteBeforeMatch=1`、`HideUntilMatch=1`。
+
+实测（可见窗口、保留绘制、不关音频）：t=1–2 s 窗口 `visible=False`（载入画面完全不可见），进局瞬间 `window: shown (match start)` 且画面直接是对局；日志同时给出 `audio: muted before match` → `audio: restored after match start`。副作用之一：跳过载入画面绘制后，进局更快（同一配置下 ~5 s → ~3 s）。
+
+注意：**隐藏的窗口仍会被 `PrintWindow` 抓到内容**，所以验证"看不见"必须查 `IsWindowVisible`（`tools/window_state.ps1`），不能只看截图。
+
 ## 运行与清理约定
 
 - **只按登记表终止进程，且终止前校验映像路径**：`tools/yr_launch.py` 把每次启动的 `{instance,pid,exe}` 写入 `.local/state/instances.json`；

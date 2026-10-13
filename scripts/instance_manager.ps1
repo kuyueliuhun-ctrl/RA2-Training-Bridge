@@ -6,7 +6,7 @@
   pwsh scripts/instance_manager.ps1 -Action rebuild -Instance inst05
 #>
 param(
-  [ValidateSet('status','rebuild','stop','start')][string]$Action = 'status',
+  [ValidateSet('status','rebuild','stop','start','play')][string]$Action = 'status',
   [string]$Instance = '',
   [string[]]$Names = @('inst01','inst02','inst03','inst04','inst05','inst06','inst07','inst08'),
   [int]$SettleSeconds = 16
@@ -39,6 +39,12 @@ switch ($Action) {
   }
   'stop' { StopOne $Instance; Write-Output ('stopped ' + $Instance) }
   'start' { StartOne $Instance; Write-Output ('started ' + $Instance) }
+  'play' {
+    # 可见窗口 + 开启绘制 + 一个 AI 对手：给人玩的一局（启动阶段无载入画面、无声音）
+    & pwsh -NoProfile -File (Join-Path $root 'scripts\instance_deploy.ps1') -InstanceDir (Join-Path $root ('.local\instances\' + $Instance)) -Color 5 -Side 2 -Scenario 'Barrel.mmx' -AIPlayers 1 -AIDifficulty 1 -HumanHouses 1 -UnitCount 6 -Headless 0 -SkipRender 0 -Seed 0 -SkipLogoLoad 1 | Out-Null
+    StartOne $Instance
+    Write-Output ('playing ' + $Instance + ' (visible window, render on, 1 AI)')
+  }
   'rebuild' {
     StopOne $Instance
     Start-Sleep -Seconds 2

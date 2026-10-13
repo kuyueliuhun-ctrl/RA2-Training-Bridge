@@ -22,6 +22,9 @@ param(
   [int]$ProbeBeginProd = 0,
   [int]$ShortGame = -1,      # -1 = 保留模板值；0/1 = 覆盖（1 = 拆掉建造厂即结束）
   [int]$ObsFilter = -1,      # -1 = 保留模板值；1 = 观测只给本机玩家可见信息（训练默认口径）
+  [int]$SkipLoadingScreen = -1,  # -1 = 保留模板值；1 = 不绘制遭遇战载入画面
+  [int]$MuteBeforeMatch = -1,    # -1 = 保留模板值；1 = 进局前静音（进局自动恢复）
+  [int]$HideUntilMatch = -1,     # -1 = 保留模板值；1 = 进局前隐藏窗口（进局显示）
   [switch]$KeepMovies,
   [string]$MapSource = 'E:\Mental Omega\spawnmap.ini',
   [string]$SpawnTemplate = 'configs\spawn.default.ini',
@@ -74,7 +77,11 @@ $out = foreach ($line in $tpl) {
   elseif ($line -match '^\s*ProbeBeginProd\s*=') { 'ProbeBeginProd=' + $ProbeBeginProd }
   elseif ($ShortGame -ge 0 -and $line -match '^\s*ShortGame\s*=') { 'ShortGame=' + $ShortGame }
   elseif ($ObsFilter -ge 0 -and $line -match '^\s*ObsFilter\s*=') { 'ObsFilter=' + $ObsFilter }
+  elseif ($SkipLoadingScreen -ge 0 -and $line -match '^\s*SkipLoadingScreen\s*=') { 'SkipLoadingScreen=' + $SkipLoadingScreen }
+  elseif ($MuteBeforeMatch -ge 0 -and $line -match '^\s*MuteBeforeMatch\s*=') { 'MuteBeforeMatch=' + $MuteBeforeMatch }
+  elseif ($HideUntilMatch -ge 0 -and $line -match '^\s*HideUntilMatch\s*=') { 'HideUntilMatch=' + $HideUntilMatch }
   else { $line }
 }
-Set-Content -Path (Join-Path $dir 'SPAWN.INI') -Value $out -Encoding ASCII
+# 用 UTF-8 无 BOM：保留模板里的中文注释（游戏只解析键值，注释无所谓），避免写成问号
+Set-Content -Path (Join-Path $dir 'SPAWN.INI') -Value $out -Encoding utf8NoBOM
 [pscustomobject]@{ Instance=$dir; Scenario=$Scenario; Color=$Color; Side=$Side; UnitCount=$UnitCount; AIPlayers=$AIPlayers; AIDifficulty=$AIDifficulty; Syringe=(Test-Path (Join-Path $dir 'Syringe.exe')); Hook=(Test-Path (Join-Path $dir 'yr_hook.dll')) } | Format-List
