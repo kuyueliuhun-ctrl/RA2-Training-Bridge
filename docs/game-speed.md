@@ -21,7 +21,7 @@
 
 ## 为什么战役会"钉档"
 
-战役任务不是走 spawn 配置那条路：`SessionClass::Config` 里的 `GameSpeed` 由**客户端的 spawn 配置/选项**决定，战役开局沿用选项里的固定档（用户观察到的"默认定在 4 速"），于是 spawn.ini 里传的 `GameSpeed=` 对战役**不生效**——不是硬上限，而是"没有任何人把用户传的值写进主循环字段"。
+战役任务不是走 spawn 配置那条路：`SessionClass::Config` 里的 `GameSpeed` 由**客户端的 spawn 配置/选项**决定，战役开局把主循环字段写成任务自带的固定档（实测 `SHEART.MAP` 是 **2**），于是 spawn.ini 里传的 `GameSpeed=` 对战役**不生效**——不是硬上限，而是"没有任何人把用户传的值写进主循环字段"。
 
 因此修法是：`ForceGameSpeed=N` 在帧钩子里每帧校正 `0xA8EB60`。日志会记录被谁改回什么值：
 
@@ -31,8 +31,22 @@ speed: GameSpeed was 4 -> forced 0 (write #1)
 
 这条日志同时就是"战役钉档"的直接证据（第一次写时 `was` 的值就是当时的钉档）。
 
-## 验证状态（2026-10-14 00:15）
+## 验证状态：**已通过**（2026-10-14，MO 战役实测）
 
-- 代码与传参链路**已就绪**：DLL 每帧强制 + 部署脚本 `-GameSpeed/-ForceGameSpeed` + 模板键，全部构建通过。
-- **端到端帧率验证未完成**：MO 侧 `cncnet5.dll` 在加载期崩溃（可复现、撤下我们的 DLL 后同样崩、与配置无关；`iKuuuVPN` 在跑，疑为其网络钩子干扰 CnCNet shim 初始化）；原版实例侧我用裸注入器启动时直进场景没触发（应走 `instance_manager.ps1 -Action play` 的 `StartOne`）。
-- 下一步：环境恢复后跑 `GameSpeed=0` vs `ForceGameSpeed=6` 两组战役对照，确认帧率按档位变化。
+场景：`E:\Mental Omega` 走 `VOLKNET-MO-Launch`；战役 `SHEART.MAP`；`SkipRender=1`（绘制关）；每组采样 15 s、读共享内存 `frame`。
+
+| 配置 | 实测帧率 | 日志证据 |
+|---|---|---|
+| `ForceGameSpeed=-1`（不干预） | 31.4 帧/秒 | —（战役自己钉在 2 档） |
+| `ForceGameSpeed=0` | **196.5 帧/秒**（×6.3） | `speed: GameSpeed was 2 -> forced 0 (write #1)` |
+| `ForceGameSpeed=6` | **10.4 帧/秒** | `speed: GameSpeed was 2 -> forced 6 (write #1)` |
+
+结论：
+1. **战役确实把速度钉在固定档**（这份 `SHEART.MAP` 实测是 **2** 档），不是硬上限——`GameOptionsClass::GameSpeed` 在任务开局被写成 2，之后再没人动它。
+2. **每帧强制覆盖有效**：同一场战役 0 档与 6 档相差 **×18.9**，两端都与既有速度表吻合（6 档 ≈ 10.5）。
+3. 因此"战役速度"现在是**可传参变量**：`ForceGameSpeed=0..6`（`-1` = 不干预，保持游戏自身行为）。
+
+顺带两条环境结论（排查踩坑）：
+- MO 的直进场景**依赖 cncnet5 shim**：我们自己的注入器启动时没人应用 `spawn.ini` 的 `Scenario`（实测 `Scenario ini load failed`，场景名为空），所以 MO 的场景直进无法绕开该 shim。
+- 该 shim 在**代理程序（iKuuuVPN）运行时会在加载期崩**（`0xC0000005`，撤下我们的 DLL、换配置都照样崩）；彻底退出代理后立即恢复。
+
