@@ -54,7 +54,7 @@ py -3 tools/yr_launch.py --instance '.local\instances\inst01'
 - `configs/` —— 集中配置：`gamemd_1001.json`（游戏身份、补丁地址、原始签名与替换字节）
 - `scripts/` —— 实例准备与配置（后续并入 `crates/runner`）
 - `tools/` —— `yr_launch.py`（补丁启动器）、`win_debug_probe.py`（调试探针：模块/异常/API 断点/栈回溯）
-- `docs/` —— `architecture.md`（当前架构与关键机制）、`roadmap.md`（阶段、验收对照与缺口）、`tooling.md`（操作约定与陷阱：布局真源、挂钩边界、对照协议）、`performance.md`（可复算的吞吐与资源报告）
+- `docs/` —— `architecture.md`（当前架构与关键机制）、`roadmap.md`（阶段、验收对照与缺口）、`tooling.md`（操作约定与陷阱：布局真源、挂钩边界、对照协议）、`performance.md`（可复算的吞吐与资源报告）、`mental-omega.md`（MO mod 版的接入现状：exe 兼容性、Ares/Phobos 冲突账、无窗口与多开做法、未完成项）
 - `.local/` —— 不入库：游戏副本、实例目录、分析产物、证据截图、第三方源码副本
 
 ## 约定

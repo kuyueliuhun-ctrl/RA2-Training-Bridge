@@ -67,6 +67,46 @@ HWND FindOwnWindow()
     EnumWindows(&FindWndProc, reinterpret_cast<LPARAM>(&c));
     return c.titled ? c.titled : c.any;
 }
+// 把所有"本进程且当前可见"的顶层窗口藏起来；对话框（#32770）连标题/正文一起记日志，信息不丢
+struct HideCtx { DWORD pid; int hidden; int dialogs; };
+BOOL CALLBACK HideWndProc(HWND h, LPARAM lp)
+{
+    HideCtx* c = reinterpret_cast<HideCtx*>(lp);
+    DWORD pid = 0;
+    GetWindowThreadProcessId(h, &pid);
+    if (pid != c->pid || !IsWindowVisible(h))
+        return TRUE;
+    wchar_t cls[64] = { 0 };
+    GetClassNameW(h, cls, 63);
+    static char lastDialog[256] = { 0 };
+    if (wcscmp(cls, L"#32770") == 0) {
+        // 对话框：把标题与静态文本记下来（ANSI，兼容 MO 的中文 GBK 文本）；同一对话框只记一次
+        char title[256] = { 0 };
+        GetWindowTextA(h, title, 255);
+        if (lstrcmpA(title, lastDialog) != 0) {
+            lstrcpynA(lastDialog, title, sizeof(lastDialog));
+            LogFmt("window: dialog detected: %s", title);
+            HWND child = FindWindowExA(h, nullptr, "Static", nullptr);
+            while (child) {
+                char text[512] = { 0 };
+                GetWindowTextA(child, text, 511);
+                if (text[0])
+                    LogFmt("window: dialog text: %.400s", text);
+                child = FindWindowExA(h, child, "Static", nullptr);
+            }
+        }
+        c->dialogs++;
+    }
+    ShowWindow(h, SW_HIDE);
+    c->hidden++;
+    return TRUE;
+}
+int HideAllOwnWindows()
+{
+    HideCtx c; c.pid = GetCurrentProcessId(); c.hidden = 0; c.dialogs = 0;
+    EnumWindows(&HideWndProc, reinterpret_cast<LPARAM>(&c));
+    return c.hidden;
+}
 }
 
 static void SetOwnWindowVisible(bool visible, char const* why)
@@ -328,7 +368,8 @@ static int g_skipLoadingScreen = 1;  // 1 = 不绘制"遭遇战载入画面"（L
 static int g_muteBeforeMatch = 1;    // 1 = 进局前静音：VocClass::VoicesEnabled=0 且 ThemeClass::ScoresPresen=0，进局恢复
 static int g_hideUntilMatch = 1;     // 1 = 进局前隐藏游戏窗口（载入画面/地图预览一概看不见），进局立即显示
 static bool g_windowShown = false;   // 进局后只显示一次
-static bool g_windowHidden = false;  // 启动阶段只隐藏一次（避免每帧刷日志）
+static bool g_windowHidden = false;  // 启动阶段隐藏一次后置位（日志只打一次）
+static int g_hideTick = 0;           // 进局前的复查节流计数
 static unsigned char g_voicesOrig = 1, g_scoresOrig = 1;  // 进局恢复用的原值
 
 // 训练用可选补丁：入口处校验原字节后写入 E9 rel32（与生态 Apply_LJMP 等价）
@@ -887,11 +928,15 @@ void ProcessCommands()
 
 char g_log[32768];
 unsigned int g_logLen = 0;
+CRITICAL_SECTION g_logLock;
+volatile long g_logLockInit = 0;
+void EnsureLogLock() { if (InterlockedCompareExchange(&g_logLockInit, 1, 0) == 0) InitializeCriticalSection(&g_logLock); }
 
 void LogFmt(char const* fmt, ...)
 {
-    if (g_logLen >= sizeof(g_log) - 2)
-        return;
+    EnsureLogLock();
+    EnterCriticalSection(&g_logLock);
+    if (g_logLen >= sizeof(g_log) - 2) { LeaveCriticalSection(&g_logLock); return; }
     va_list ap;
     va_start(ap, fmt);
     int n = _vsnprintf_s(g_log + g_logLen, sizeof(g_log) - g_logLen, _TRUNCATE, fmt, ap);
@@ -902,24 +947,30 @@ void LogFmt(char const* fmt, ...)
         g_log[g_logLen++] = 13;
         g_log[g_logLen++] = 10;
     }
+    LeaveCriticalSection(&g_logLock);
     OutputDebugStringA(fmt);
 }
 
 void FlushLog()
 {
+    EnsureLogLock();
+    // 注意：本函数每条路径都必须释放锁——早先的版本在早返回时漏释放，
+    // 导致第一次刷盘之后所有后续 LogFmt 全部死锁（含窗口清扫线程），日志静默丢失。
+    EnterCriticalSection(&g_logLock);
     char path[MAX_PATH]{};
-    if (!GetModuleFileNameA(nullptr, path, MAX_PATH))
-        return;
-    for (int i = (int)lstrlenA(path) - 1; i >= 0; --i) {
-        if (path[i] == 92) { path[i + 1] = 0; break; }
+    if (GetModuleFileNameA(nullptr, path, MAX_PATH)) {
+        for (int i = (int)lstrlenA(path) - 1; i >= 0; --i) {
+            if (path[i] == 92) { path[i + 1] = 0; break; }
+        }
+        lstrcatA(path, "yr_hook.log");
+        HANDLE h = CreateFileA(path, GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h != INVALID_HANDLE_VALUE) {
+            DWORD written = 0;
+            WriteFile(h, g_log, g_logLen, &written, nullptr);
+            CloseHandle(h);
+        }
     }
-    lstrcatA(path, "yr_hook.log");
-    HANDLE h = CreateFileA(path, GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (h == INVALID_HANDLE_VALUE)
-        return;
-    DWORD written = 0;
-    WriteFile(h, g_log, g_logLen, &written, nullptr);
-    CloseHandle(h);
+    LeaveCriticalSection(&g_logLock);
 }
 
 bool WriteVerified(RawPatchEntry const& p, char const* stage)
@@ -1392,6 +1443,32 @@ DEFINE_HOOK(0x6BC0D7, YRHook_WinMain_LoadSettings, 0x5)
 // ---- 第 2 日：主循环帧边界（暂停 / 按步推进）------------------------------------------
 // 生态依据：Phobos src/Commands/FrameByFrame.cpp DEFINE_HOOK(0x55D360, MainLoop_FrameStep_Begin, 0x5)
 //   暂停时跳到帧尾 0x55DEDB（跳过帧体）；帧尾三处（0x55D871/0x55DEC1/0x55DED5, size 6）递减步数。
+// ---- 窗口清扫线程 ----------------------------------------------------------------
+// 为什么需要线程：游戏一旦停在模态对话框（例如 MO 的"无法启始，请重新安装。"），主循环钩子根本不执行，
+// 靠帧钩子无法保持"无窗口"。这里用 400ms 的后台清扫兜底：进局前（或 Headless）持续隐藏本进程所有可见窗口。
+static volatile long g_sweepStarted = 0;
+DWORD WINAPI WindowSweepThread(LPVOID)
+{
+    LogFmt("window: sweep thread running (headless=%d hideUntilMatch=%d)", g_cfg.Headless, g_hideUntilMatch);
+    int sweeps = 0, hideTotal = 0;
+    for (;;) {
+        Sleep(400);
+        const bool inMatch = (g_ctrl && g_ctrl->inMatch != 0);
+        if (g_cfg.Headless || (g_hideUntilMatch && !inMatch)) {
+            const int n = HideAllOwnWindows();
+            hideTotal += n;
+            if (++sweeps <= 5 || n > 0 || (sweeps % 25) == 0) {
+                LogFmt("window: sweep #%d hid=%d total=%d", sweeps, n, hideTotal);
+                FlushLog();   // 线程自己刷盘：主线程可能卡在模态对话框里，不会再调 FlushLog
+            }
+        } else if (g_hideUntilMatch && inMatch && !g_windowShown) {
+            g_windowShown = true;
+            SetOwnWindowVisible(true, "match start (sweep)");
+        }
+    }
+    return 0;
+}
+
 DEFINE_HOOK(0x55D360, YRHook_FrameStep_Begin, 0x5)
 {
     if (!g_ctrl)
@@ -1420,11 +1497,16 @@ DEFINE_HOOK(0x55DED5, YRHook_FrameStep_End, 0x6)
         g_ctrl->currentFrame = *reinterpret_cast<volatile long*>(0xA8ED84u);
         g_ctrl->seed = Game::Seed;
     }
-    // 启动阶段（进局前）保持窗口隐藏，进局那一刻显示一次；Headless 则始终隐藏
+    // 启动阶段（进局前）保持窗口隐藏：不只隐藏一次——游戏自己（或错误对话框）会重新显示窗口，
+    // 这里周期性复查并把任何可见窗口重新藏起来；Headless 则始终隐藏。
     if (!g_cfg.Headless && g_hideUntilMatch) {
         const bool inMatch = (g_ctrl && g_ctrl->inMatch != 0);
         if (!inMatch) {
-            if (!g_windowHidden) { g_windowHidden = true; SetOwnWindowVisible(false, "pre-match"); }
+            if (++g_hideTick >= 16 || !g_windowHidden) {   // 每 16 帧复查一次，避免每帧枚举窗口
+                g_hideTick = 0;
+                const int n = HideAllOwnWindows();
+                if (n > 0 && !g_windowHidden) { g_windowHidden = true; LogFmt("window: hidden (pre-match sweep, %d)", n); }
+            }
         } else if (!g_windowShown) {
             g_windowShown = true;
             SetOwnWindowVisible(true, "match start");
@@ -1459,10 +1541,14 @@ DEFINE_HOOK(0x6BD7CB, YRHook_WinMain_InstallSpawn, 0x5)
         LogFmt("audio: muted before match (orig voices=%d scores=%d)", (int)g_voicesOrig, (int)g_scoresOrig);
     }
 
-    // 启动阶段先藏起来：载入画面/地图预览/进度条一概看不见（进局时在帧尾显示）
+    // 启动阶段先藏起来：载入画面/地图预览/进度条一概看不见（进局时再显示）
     if (g_cfg.Headless || g_hideUntilMatch) {
         SetOwnWindowVisible(false, "install");
         g_windowHidden = true;
+    }
+    if (InterlockedCompareExchange(&g_sweepStarted, 1, 0) == 0) {
+        HANDLE th = CreateThread(nullptr, 0, &WindowSweepThread, nullptr, 0, nullptr);
+        if (th) { CloseHandle(th); LogFmt("window: sweep thread started"); }
     }
 
     if (g_cfg.Enabled && !g_installed) {

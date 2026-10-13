@@ -30,6 +30,16 @@
 | 训练观测不泄露未探索区域、敌方隐藏单位、敌方私有经济 | `SPAWN.INI [Settings] ObsFilter=1` ⇒ obs `version=4`：非本机玩家实体仅在 `TechnoClass::DiscoveredByCurrentPlayer` 时上报；非本机房资金/电力/计数一律 `-1`（`defeated` 仍公开） | **已验证**：`version=4`、`house money=[(0,10000),(1,-1),(2,-1)]`、实体总数 154→145（隐藏项不再上报） |
 | 一实例崩溃/超时后其余继续；管理器能单独重建故障实例 | `scripts/fault_injection.ps1`：三实例在跑 → 按路径强杀其一 → 验证其余帧号继续推进 → `scripts/instance_manager.ps1 -Action rebuild` 单独重建 | **已验证**：杀掉 inst12 后 inst10/inst11 帧号 11→2071、116→2174 继续推进；重建后的 inst12 以新 `match_id`（1924861970）重新进局 |
 
+## Mental Omega（mod 版）接入状态（2026-10-13）
+
+| 目标 | 结果 |
+|---|---|
+| MO 的 exe 是否兼容我们的挂钩 | **兼容**：MO 的 `gamemd.exe` 与原版 `.text/.rdata/.data` **逐字节相同**（只差 8 个 PE 头字节 + 尾部填充） |
+| MO 能否加载我们的 DLL | **可以**：Ares 3.0 + Phobos 0.4.0.2 + `yr_hook` 三方共存（见 docs/mental-omega.md 的注入命令与冲突账） |
+| 无窗口 | **达成**：进局前隐藏本进程所有可见窗口（含 MO 的模态对话框），后台 400 ms 清扫线程；实测双实例所有窗口 `visible=False` |
+| 多实例 | **达成**：mo01/mo02 同时运行（各 64 MB，独立共享内存）；关键是我们独有的 AppMutex 补丁（Ares 不管这一处） |
+| 直进对局 | **未达成**：直接启动时 MO 弹"无法启始，请重新安装。"并停在那里；原因区间已定位（客户端会额外写入会话/安装前置），候选路线见 docs/mental-omega.md |
+
 ## 待验证/风险
 
 - ~~影子 `gamemd.exe` 进程~~ **已查明**：是用户本机 Mental Omega 栈自身启动的（`Syringe.exe` → `gamemd.exe`，以管理员完整性运行故路径不可读），与本项目实例无关。
