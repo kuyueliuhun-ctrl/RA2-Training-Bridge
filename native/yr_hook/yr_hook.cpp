@@ -185,6 +185,8 @@ struct ObsBlock
     volatile long houses;        // 场上房屋数（调试用；训练默认只给玩家可见信息）
     volatile long entity_count;  // 有效实体数（<= kMaxEntities）
     volatile long type_count;    // 类型目录条目数（catalog）
+    volatile long rng1;          // 局内随机数状态（ScenarioClass::Random.Next1）
+    volatile long rng2;          // 局内随机数状态（ScenarioClass::Random.Next2）
     ObsTypeEntry types[512];     // 类型目录：{hash, kind}（kind 1=建筑 2=载具 3=步兵 4=空军）
     volatile long obs_house_count;
     ObsHouse obs_houses[8];      // 逐房经济（受控玩家可多于一房）
@@ -192,6 +194,9 @@ struct ObsBlock
 };
 static const unsigned int kObsMagic = 0x4F724152u;  // "RArO"
 ObsBlock* g_obs = nullptr;
+
+// 观测口径开关（EnsureObs 需要它决定写入的版本号，所以定义放在这里）
+static int g_obsFilter = 0;   // 1 = 只给"本机玩家可见"信息；0 = 全知（调试）
 
 void EnsureObs()
 {
@@ -218,7 +223,8 @@ void EnsureObs()
     if (g_obs->magic != kObsMagic) {
         memset(g_obs, 0, sizeof(ObsBlock));
         g_obs->magic = kObsMagic;
-        g_obs->version = 1;
+        // 3 = 全知（布局 v3，含 rng1/rng2）；4 = 同一布局但已按"本机玩家可见"过滤
+        g_obs->version = g_obsFilter ? 4 : 3;
     }
     LogFmt("obs: shared memory '%s' ready", name);
 }
@@ -475,13 +481,15 @@ void WriteObs()
         o.index = h->ArrayIndex;
         o.is_human = h->IsHumanPlayer ? 1 : 0;
         o.money = h->Balance;
-        o.power_output = h->PowerOutput;
-        o.power_drain = h->PowerDrain;
-        o.units = h->OwnedUnits;
-        o.buildings = h->OwnedBuildings;
-        o.infantry = h->OwnedInfantry;
-        o.aircraft = h->OwnedAircraft;
-        o.defeated = h->Defeated ? 1 : 0;
+        bool const visible = (!g_obsFilter) || (h == HouseClass::CurrentPlayer);
+        o.money = visible ? h->Balance : -1;          // -1 = 未知（不泄露敌方私有经济）
+        o.power_output = visible ? h->PowerOutput : -1;
+        o.power_drain = visible ? h->PowerDrain : -1;
+        o.units = visible ? h->OwnedUnits : -1;
+        o.buildings = visible ? h->OwnedBuildings : -1;
+        o.infantry = visible ? h->OwnedInfantry : -1;
+        o.aircraft = visible ? h->OwnedAircraft : -1;
+        o.defeated = h->Defeated ? 1 : 0;             // 胜负是公开信息
         ++hn;
     }
     g_obs->obs_house_count = hn;
@@ -519,6 +527,9 @@ void WriteObs()
         TechnoClass* pT = arr.GetItem(i);
         if (!pT || pT->InLimbo)
             continue;
+        // 玩家可见口径：非本机玩家的实体只在"已发现"时上报（隐藏单位、未探明区域不泄露）
+        if (g_obsFilter && pT->Owner != HouseClass::CurrentPlayer && !pT->DiscoveredByCurrentPlayer)
+            continue;
         ObsEntity& e = g_obs->entities[n];
         e.id = EntityIdFor(pT);
         if (!e.id)
@@ -536,6 +547,42 @@ void WriteObs()
         ++n;
     }
     g_obs->entity_count = n;
+
+    // 生产监视（ProbeBeginProd=1）：每 60 帧记录本机玩家的生产建筑与它的工厂对象状态。
+    // 注意：先确认 FactoryClass 仍在 FactoryClass::Array 里再解引用（否则可能是已释放指针）。
+    if (g_probeBeginProd && g_ctrl && (g_ctrl->currentFrame % 300) == 0) {
+        HouseClass* me = HouseClass::CurrentPlayer;
+        if (me) {
+            int logged = 0;
+            for (auto const& pB : me->Buildings) {
+                if (!pB || !pB->Type)
+                    continue;
+                FactoryClass* pf = pB->Factory;
+                bool alive = false;
+                for (auto const& q : FactoryClass::Array)
+                    if (q == pf) { alive = true; break; }
+                if (alive && pf)
+                    LogFmt("prod-mon: frame=%ld bld=%s factory=%08X arr=%d plants=%d prog=%d obj=%08X susp=%d q=%d",
+                           (long)g_ctrl->currentFrame, pB->Type->Name, (unsigned)(uintptr_t)pf,
+                           FactoryClass::Array.Count, me->FactoryPlants.Count, pf->GetProgress(),
+                           (unsigned)(uintptr_t)pf->Object, (int)pf->IsSuspended, pf->QueuedObjects.Count);
+                else
+                    LogFmt("prod-mon: frame=%ld bld=%s factory=%08X (DEAD/absent) arr=%d plants=%d",
+                           (long)g_ctrl->currentFrame, pB->Type->Name, (unsigned)(uintptr_t)pf,
+                           FactoryClass::Array.Count, me->FactoryPlants.Count);
+                if (++logged >= 3)
+                    break;
+            }
+            FlushLog();
+        }
+    }
+
+    // 局内随机数状态（用于"绘制开/关不改变模拟"的对照，plan 第 5 节）
+    {
+        auto* scen = ScenarioClass::Instance;
+        g_obs->rng1 = scen ? (long)scen->Random.Next1 : 0;
+        g_obs->rng2 = scen ? (long)scen->Random.Next2 : 0;
+    }
 
     g_obs->seq = g_obs->seq & ~1L;          // 变偶：完成
 }
@@ -598,42 +645,139 @@ void ProcessCommands()
             } else if (!pOwner) {
                 err = 8;                    // 找不到房
             } else {
-                // 先用游戏自己的查找（等价侧栏逻辑），再看其 FactoryClass 是否就绪
-                BuildingClass* pFound = pType->FindFactory(false, true, true, pOwner);
-                LogFmt("produce-probe: FindFactory -> %s (FactoryPlants=%d FactoryArray=%d)",
-                       pFound && pFound->Type ? pFound->Type->Name : "(null)",
-                       pOwner->FactoryPlants.Count, FactoryClass::Array.Count);
-                if (pFound && pFound->Factory)
-                    LogFmt("produce-probe: found building has Factory ptr=%08X", (unsigned)(uintptr_t)pFound->Factory);
-                FlushLog();
-
-                // 生产建筑判定与游戏自身一致：建筑的 Type->Factory == 被生产物的 AbstractType
-                FactoryClass* pFactory = nullptr;
-                for (auto const& pBld : pOwner->Buildings) {
-                    if (pBld && pBld->Type && pBld->Type->Factory == pType->WhatAmI()
-                        && pBld->Type->Naval == pType->Naval && pBld->Factory) {
-                        pFactory = pBld->Factory;
-                        break;
-                    }
-                }
-                if (!pFactory)
-                    pFactory = pOwner->GetPrimaryFactory(pType->WhatAmI(), pType->Naval, BuildCat::DontCare);
-                if (!pFactory) {
-                    LogFmt("produce-miss: house=%d buildings=%d want=(whatami=%d naval=%d) [%s]",
-                           pOwner->ArrayIndex, pOwner->Buildings.Count, (int)pType->WhatAmI(), (int)pType->Naval, pType->Name);
-                    for (auto const& pBld : pOwner->Buildings) {
-                        if (pBld && pBld->Type)
-                            LogFmt("   have: %s factory=%d naval=%d hasFactoryPtr=%d",
-                                   pBld->Type->Name, (int)pBld->Type->Factory, (int)pBld->Type->Naval, pBld->Factory ? 1 : 0);
-                    }
-                    FlushLog();
-                }
-                if (!pFactory) {
-                    err = 9;                // 没有对应生产建筑
-                } else if (!pFactory->DemandProduction(pType, pOwner, false)) {
-                    err = 10;               // 排产被拒（资金/前置/上限）
+                // 按原版顺序（对照 AI 路径反汇编 0x45036C..0x4503C5）：
+                //   找生产建筑 -> 建筑的 FactoryClass 为空则新建并挂到 building->Factory
+                //   -> DemandProduction(type, owner, 0) -> Unsuspend(false) 真正开工
+                BuildingClass* pBld = pType->FindFactory(false, true, true, pOwner);
+                if (!pBld) {
+                    err = 9;                // 没有能生产该类型的建筑（缺建造厂/工厂）
                 } else {
-                    LogFmt("produce: house %d -> %s (hash=%ld)", pOwner->ArrayIndex, pType->Name, c.p1);
+                    FactoryClass* pFactory = pBld->Factory;
+                    LogFmt("produce: A found building %s factory=%08X",
+                           pBld->Type ? pBld->Type->Name : "?", (unsigned)(uintptr_t)pFactory);
+                    FlushLog();
+                    if (!pFactory) {
+                        LogFmt("produce: B calling GameCreate<FactoryClass>");
+                        FlushLog();
+                        pFactory = GameCreate<FactoryClass>();
+                        LogFmt("produce: C created %08X", (unsigned)(uintptr_t)pFactory);
+                        FlushLog();
+                        if (!pFactory) {
+                            err = 11;       // 工厂对象分配失败
+                        } else {
+                            pFactory->Owner = pOwner;
+                            pBld->Factory = pFactory;
+                            LogFmt("produce: D assigned owner+backptr");
+                            FlushLog();
+                        }
+                    }
+                    if (pFactory) {
+                        LogFmt("produce: E calling DemandProduction(type=%s)", pType->Name);
+                        FlushLog();
+                        bool const ok = pFactory->DemandProduction(pType, pOwner, true);
+                        LogFmt("produce: F DemandProduction(queue) -> %d (progress=%d q=%d obj=%08X susp=%d)",
+                               ok ? 1 : 0, pFactory->GetProgress(), pFactory->QueuedObjects.Count,
+                               (unsigned)(uintptr_t)pFactory->Object, (int)pFactory->IsSuspended);
+                        FlushLog();
+                        if (ok) {
+                            // 侧栏点击路径同样会做这两步：登记主工厂 + 通知该房更新队列
+                            pOwner->SetPrimaryFactory(pFactory, pType->WhatAmI(), pType->Naval, BuildCat::DontCare);
+                            pOwner->Update_FactoriesQueues(pType->WhatAmI(), pType->Naval, BuildCat::DontCare);
+                            LogFmt("produce: F2 primary+queues updated (plants=%d)", pOwner->FactoryPlants.Count);
+                            FlushLog();
+                        }
+                        if (!ok) {
+                            err = 10;       // 排产被拒（资金/前置/上限）
+                        } else {
+                            LogFmt("produce: G calling Unsuspend");
+                            FlushLog();
+                            pFactory->Unsuspend(false);
+                            LogFmt("produce: H Unsuspend ok (progress=%d susp=%d)",
+                                   pFactory->GetProgress(), (int)pFactory->IsSuspended);
+                            FlushLog();
+                            LogFmt("produce: house %d -> %s (hash=%ld) factory=%08X",
+                                   pOwner->ArrayIndex, pType->Name, c.p1, (unsigned)(uintptr_t)pFactory);
+                        }
+                    }
+                }
+                FlushLog();
+            }
+            g_ctrl->cmd_err = err;
+            g_ctrl->cmd_done++;
+            continue;
+        }
+        // 无执行者实体的命令（place）：把已生产完成、等待落地的建筑放到地图上
+        // entity_id = 房号（-1 = 本机玩家），p1/p2 = 目标格坐标（失败时在附近环形搜索）
+        if (c.opcode == 6) {
+            HouseClass* pOwner = (c.entity_id >= 0 && c.entity_id < HouseClass::Array.Count)
+                                     ? HouseClass::Array.GetItem((int)c.entity_id)
+                                     : HouseClass::CurrentPlayer;
+            BuildingClass* pReady = nullptr;
+            FactoryClass* pPlaceFactory = nullptr;
+            if (pOwner) {
+                // ① 本房工厂里"正在生产/已就绪"的建筑对象（原版排产后对象即刻创建、处于 limbo）
+                for (auto const& pF : FactoryClass::Array) {
+                    if (!pF || pF->Owner != pOwner || !pF->Object)
+                        continue;
+                    if (pF->Object->WhatAmI() != AbstractType::Building)
+                        continue;
+                    LogFmt("place-scan: factory %08X obj=%s limbo=%d prog=%d",
+                           (unsigned)(uintptr_t)pF, pF->Object->GetType() ? pF->Object->GetType()->Name : "?",
+                           pF->Object->InLimbo ? 1 : 0, pF->GetProgress());
+                    if (!pReady) {
+                        pReady = reinterpret_cast<BuildingClass*>(pF->Object);
+                        pPlaceFactory = pF;
+                    }
+                }
+                // ② 该房建筑表里"尚未真正落地"的建筑
+                if (!pReady) {
+                    for (auto const& pB : pOwner->Buildings) {
+                        if (!pB || !pB->Type)
+                            continue;
+                        if (!pB->ActuallyPlacedOnMap) {
+                            LogFmt("place-scan: house-building %s actuallyPlaced=0 limbo=%d",
+                                   pB->Type->Name, pB->InLimbo ? 1 : 0);
+                            pReady = pB;
+                            break;
+                        }
+                    }
+                }
+                FlushLog();
+            }
+            if (!pOwner) {
+                err = 8;
+            } else if (!pReady) {
+                err = 12;                   // 没有等待放置的建筑
+            } else {
+                int placed = 0;
+                short const bx = (short)c.p1, by = (short)c.p2;
+                for (int r = 0; r <= 6 && !placed; ++r) {
+                    for (int dy = -r; dy <= r && !placed; ++dy) {
+                        for (int dx = -r; dx <= r && !placed; ++dx) {
+                            if (r > 0 && (dx < 0 ? -dx : dx) != r && (dy < 0 ? -dy : dy) != r)
+                                continue;
+                            CellStruct cs{ (short)(bx + dx), (short)(by + dy) };
+                            if (pReady->Type && !pReady->Type->CanPlaceHere(&cs, pOwner))
+                                continue;
+                            CoordStruct crd = CellClass::Cell2Coord(cs);
+                            if (pReady->Unlimbo(crd, static_cast<DirType>(0))) {
+                                placed = 1;
+                                // 落地后把工厂从"生产中"状态释放：原版会在侧栏流程里做这件事，
+                                // 不做的话完成时会被生产管理逻辑当成未登记产物清掉（钱也会退回来）。
+                                if (pPlaceFactory) {
+                                    pPlaceFactory->Object = nullptr;
+                                    pPlaceFactory->IsSuspended = true;
+                                }
+                                LogFmt("place: %s -> cell (%d,%d) coords=(%d,%d,%d)",
+                                       pReady->Type ? pReady->Type->Name : "?", (int)cs.X, (int)cs.Y, crd.X, crd.Y, crd.Z);
+                                FlushLog();
+                            }
+                        }
+                    }
+                }
+                if (!placed) {
+                    err = 13;               // 目标附近找不到可落地的格子
+                    LogFmt("place-miss: %s around (%d,%d)", pReady->Type ? pReady->Type->Name : "?", (int)bx, (int)by);
                     FlushLog();
                 }
             }
@@ -641,6 +785,7 @@ void ProcessCommands()
             g_ctrl->cmd_done++;
             continue;
         }
+
         TechnoClass* pT = reinterpret_cast<TechnoClass*>(EntityPtrFor(c.entity_id));
         if (!pT || !StillInGame(pT)) {
             err = 1;                        // 实体不存在/已消失（训练侧应视为命令失败）
@@ -848,7 +993,8 @@ void LoadSpawnConfig()
         g_probeBeginProd    = ini->ReadInteger(S, "ProbeBeginProd", 0);
         g_skipIntroBranch   = ini->ReadInteger(S, "SkipIntro", 0);
         g_skipLogoLoad      = ini->ReadInteger(S, "SkipLogoLoad", 0);
-        LogFmt("config: Headless=%d HumanHouses=%d", g_cfg.Headless, g_cfg.HumanHouses);
+        g_obsFilter         = ini->ReadInteger(S, "ObsFilter", 0);
+        LogFmt("config: Headless=%d HumanHouses=%d ObsFilter=%d", g_cfg.Headless, g_cfg.HumanHouses, g_obsFilter);
         char buf[256] = "";
         ini->ReadString(S, "Name", "", buf, sizeof(buf));
         if (buf[0])
@@ -929,18 +1075,25 @@ bool StartSkirmish(const char* scenarioName)
         pOptions->AISlots.Allies[i]       = -1;
     }
 
-    // [6] 玩家节点（离线单机只注册 1 个 -> PlayerCount==1 -> Skirmish 分支）
-    NodeNameType* node = GameCreate<NodeNameType>();
-    if (!node) {
-        LogFmt("spawn: GameCreate<NodeNameType> failed");
-        return false;
+    // [6] 玩家节点：按 HumanHouses 注册 N 个（原版只给"玩家节点"发 MCV/起始单位，
+    //     所以双受控玩家必须注册两个节点）。HumanHouses<2 时保持既有单机行为。
+    int const nodeCount = (g_cfg.HumanHouses >= 2) ? g_cfg.HumanHouses : 1;
+    for (int i = 0; i < nodeCount; ++i) {
+        NodeNameType* node = GameCreate<NodeNameType>();
+        if (!node) {
+            LogFmt("spawn: GameCreate<NodeNameType> failed (i=%d)", i);
+            return false;
+        }
+        NodeNameType::Array.AddItem(node);
+        wchar_t nm[24] = {0};
+        _snwprintf_s(nm, _TRUNCATE, L"%s%d", g_cfg.Name, i + 1);
+        wcscpy_s(node->Name, nm);
+        node->Country = (i == 0) ? g_cfg.Side : (g_cfg.Side + 1);
+        node->Color   = (g_cfg.Color + i) & 7;
+        node->Time    = -1;
     }
-    NodeNameType::Array.AddItem(node);
-    wcscpy_s(node->Name, g_cfg.Name);
-    node->Country = g_cfg.Side;
-    node->Color   = g_cfg.Color;
-    node->Time    = -1;
     Game::PlayerCount = NodeNameType::Array.Count;
+    LogFmt("spawn: registered %d player node(s) -> PlayerCount=%d", nodeCount, (int)NodeNameType::Array.Count);
 
     // [7] 随机种子：固定种子时不调用 Game::InitRandom（它会把 Game::Seed 换成时钟值），
     //     改由 0x5C489C 钩子在场景初始化那一刻强制播种。
@@ -966,7 +1119,12 @@ bool StartSkirmish(const char* scenarioName)
         g_ctrl->seed = Game::Seed;
         g_ctrl->startFrame = *reinterpret_cast<volatile long*>(0xA8ED84u);
         g_ctrl->inMatch = 1;
-        LogFmt("spawn: match identity: id=%ld seed=%ld startFrame=%ld", g_ctrl->matchId, g_ctrl->seed, g_ctrl->startFrame);
+        // 新局开始：命令环清零（共享内存跨进程存活，旧命令绝不能在新局里重放）
+        g_ctrl->cmd_write = 0;
+        g_ctrl->cmd_done = 0;
+        g_ctrl->cmd_err = 0;
+        memset(g_ctrl->cmds, 0, sizeof(g_ctrl->cmds));
+        LogFmt("spawn: match identity: id=%ld seed=%ld startFrame=%ld (cmd ring reset)", g_ctrl->matchId, g_ctrl->seed, g_ctrl->startFrame);
     }
     LogFmt("spawn: StartScenario returned %s", ok ? "TRUE" : "FALSE");
     FlushLog();
@@ -1073,6 +1231,63 @@ DEFINE_HOOK(0x5C489C, YRHook_ScenarioInitRandom, 0x5)
         FlushLog();
         return 0x5C48A1;   // 跳过原 call Game::InitRandom
     }
+    return 0;
+}
+
+// ---- 确定性播种（正解）：改 Randomizer 构造函数的种子实参 -----------------------------
+// 背景：早先钉在 0x5C489C 的"跳过 Game::InitRandom"只在个别路径触发（直进场景实测不触发），
+// 因此局内随机数仍由游戏按时钟播种：同配置两次运行在帧 2 就分叉（随机数状态即不同）。
+// 构造函数 0x65C6D0 从栈上取种子（反汇编：`mov ebp,[esp+0x28]` = 入口处 [esp+4]），
+// 在入口改写这个实参即可覆盖所有播种点（含 ScenarioClass::Random 与 Randomizer::Global）。
+DEFINE_HOOK(0x65C6D0, YRHook_RandomizerCtor, 0x5)
+{
+    if (g_fixedSeed > 0) {
+        DWORD orig = R->Stack<DWORD>(0x4);
+        R->Stack<DWORD>(0x4, (DWORD)g_fixedSeed);
+        LogFmt("seed: Randomizer ctor this=%08X arg=%u -> forced %d (caller %08X)",
+               (unsigned)R->ECX(), (unsigned)orig, g_fixedSeed, (unsigned)R->Stack<DWORD>(0x0));
+        FlushLog();
+    }
+    return 0;
+}
+
+// ---- 生产语义学习（第 3 日遗留）：谁创建 FactoryClass、谁排产、何时完成 -------------------
+// 只记录，不改变行为（ProbeBeginProd=1 打开）。早先猜的 0x4FA350 从未被调用，
+// 因此改为从已知地址（YRpp FactoryClass）反查真实调用链。
+DEFINE_HOOK(0x4C98B0, YRHook_FactoryCtor_Probe, 0x5)
+{
+    if (!g_probeBeginProd)
+        return 0;
+    LogFmt("factory-ctor: this=%08X caller=%08X", (unsigned)R->ECX(), (unsigned)R->Stack<DWORD>(0x0));
+    return 0;
+}
+
+DEFINE_HOOK(0x4C9C70, YRHook_DemandProduction_Probe, 0x5)
+{
+    if (!g_probeBeginProd)
+        return 0;
+    GET_STACK(DWORD, pType, 0x4);
+    GET_STACK(DWORD, pOwner, 0x8);
+    GET_STACK(DWORD, shouldQueue, 0xC);
+    LogFmt("demand-prod: this=%08X pType=%08X pOwner=%08X queue=%u caller=%08X",
+           (unsigned)R->ECX(), (unsigned)pType, (unsigned)pOwner, (unsigned)shouldQueue, (unsigned)R->Stack<DWORD>(0x0));
+    return 0;
+}
+
+// 注意 size=6：该函数前 3 条指令共 6 字节（83 EC 0C / 56 / 8B F1），用 5 会劈开 `8B F1` 导致调用即崩。
+DEFINE_HOOK(0x4C9FF0, YRHook_AbandonProduction_Probe, 0x6)
+{
+    if (!g_probeBeginProd)
+        return 0;
+    LogFmt("abandon-prod: this=%08X caller=%08X", (unsigned)R->ECX(), (unsigned)R->Stack<DWORD>(0x0));
+    return 0;
+}
+
+DEFINE_HOOK(0x4CA1A0, YRHook_CompletedProduction_Probe, 0x5)
+{
+    if (!g_probeBeginProd)
+        return 0;
+    LogFmt("completed-prod: this=%08X caller=%08X", (unsigned)R->ECX(), (unsigned)R->Stack<DWORD>(0x0));
     return 0;
 }
 

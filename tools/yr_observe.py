@@ -23,7 +23,7 @@ MAGIC = 0x4F724152
 HEADER = ["magic", "version", "seq", "frame", "match_id", "seed", "in_match", "player_index",
           "money", "power_output", "power_drain", "owned_units", "owned_buildings",
           "owned_infantry", "owned_aircraft", "owned_navy", "defeated", "houses", "entity_count",
-          "type_count"]
+          "type_count", "rng1", "rng2"]
 TYPE = ["hash", "kind"]
 MAX_TYPE = 512
 HOUSE = ["index", "is_human", "money", "power_output", "power_drain", "units", "buildings",

@@ -174,20 +174,54 @@ opcode：`1=move(格坐标 p1,p2)` `2=attack(p1=目标实体 id)` `3=stop` `4=de
 对照实验（`AIPlayers=1`）里，日志捕捉到 `factories: array=0 → array=1`：**原版是"某房第一次请求生产时"才创建工厂对象**（AI 走的就是这条路）。
 → 结论：我们的 `produce` 不该自己去拼工厂，而应调用游戏自己的入口 `HouseClass::BeginProduction`，由它完成"建工厂 + 登记 FactoryPlants + 排产"。
 
-**`HouseClass::BeginProduction` 静态分析结论（2026-10-13）**
+**生产路径：原版真实顺序（2026-10-13 反汇编 + 运行时取证，已取代早先对 0x4FA350 的猜测）**
 
-> 已就位：`SPAWN.INI [Settings] ProbeBeginProd=1` 会在每次原版调用时打印 4 个实参（`BeginProduction: this=… a1=… a2=… a3=… a4=…`）。
-> 用途：先让 **AI 自己造建筑**触发真实调用，取到合法参数样本后再把 `produce` 命令改走这条原版路径——不猜参数硬调。
+否证：`ProbeBeginProd=1` + `AIPlayers=1` 跑 120 s，`0x4FA350` **一次都没被调用**（日志无一行）——它不是生产入口。
+改法：从 YRpp 已知地址自下而上查调用者。三个只读探针（`FactoryClass` 构造 0x4C98B0、`DemandProduction` 0x4C9C70、`CompletedProduction` 0x4CA1A0）
+记录的调用者集中在**同一个函数**（0x4501B4 / 0x450381 / 0x45039F），反汇编该段得到原版顺序：
 
-| 项 | 值 |
-|---|---|
-| 入口 | **0x4FA350**（Phobos 的 0x4FA520 hook 点在这个函数体内，是某个分支之后） |
-| 调用约定 | `__thiscall`：`this` 在 ECX（`mov edi, ecx`），**4 个栈参数**（函数内多处 `ret 0x10`） |
-| Prologue | `83 EC 14 53 55 8B 6C 24 24 56 57 8B F9` → arg1=`[esp+0x24]`→ebp，arg2=`[esp+0x28]`→ebx |
-| 现有调用点 | 2 处：0x4C7130、0x4CA60A |
-| 调用点参数形态（0x4C7130） | `push 0; setne cl; push ecx; push edx; push eax; mov ecx,edi; call` → `(eax, edx, bool, 0)` |
+```asm
+; esi = 生产建筑（BuildingClass*）, edi = 要生产的类型, ebx = 0
+0045036C  push 0x74                ; sizeof(FactoryClass)
+0045036E  call 0x7C8E17            ; 分配
+0045037C  call 0x4C98B0            ; FactoryClass 构造（我们探针看到 caller=0x450381）
+00450387  mov  [esi+0x524], eax    ; 存进"建筑的" Factory 字段（YRpp BuildingClass::Factory）
+00450395  push ebx                 ; shouldQueue = false
+00450396  push [esi+0x21C]         ; pOwner = building->Owner
+00450397  push edi                 ; pType
+0045039A  call 0x4C9C70            ; FactoryClass::DemandProduction(pType, owner, false)
+004503AD  call 0x4CA160            ; 取费用
+004503B9  call 0x4FF540            ; 房扣费（ecx = owner）
+004503C5  call 0x4C9EA0            ; FactoryClass::Unsuspend(false) —— 真正开工
+```
 
-**下一步（安全学习路径）**：hook 0x4FA350 打印 4 个实参，先观察**由 AI 触发的真实调用**（开 `AIPlayers=1` 让电脑自己造建筑）取到合法的参数样本，再依样调用；不要去猜参数硬调，避免破坏游戏状态。
+**生产/放置已打通（2026-10-13 实测，含证据）**
+
+`produce`（opcode 5）+ `place`（opcode 6）走通原版路径，单实例、`Barrel.mmx`、`Seed=4242`：
+
+| 阶段 | 命令 | 日志/观测证据 |
+|---|---|---|
+| 展开 | `deploy`(opcode 4, MCV) | `buildings 0→1`，实体 146 = Allied Construction Yard |
+| 排产 | `produce`(opcode 5, `Allied Power Plant`) | `produce: new FactoryClass … on Allied Construction Yard`；`DemandProduction(queue) -> 1`；`obj=…`（建筑实例即刻创建、处于 limbo） |
+| 推进 | `step(300)` | `prog=21`（建筑产线固定 54 步） |
+| 放置 | `place`(opcode 6, 目标格) | `place: Allied Power Plant -> cell (79,122)`；`buildings 1→2`；实体 147 hp=750 |
+| 稳定 | `step(300)` 后再看 | `buildings=2 money=9355 power=200/0` —— **钱按造价扣 645、电力 +200，建筑不被清掉** |
+
+关键点：**放置必须在工厂存活时做**（生产完成约在 54 步），落地后立刻把工厂从"生产中"状态释放
+（`pF->Object = nullptr; pF->IsSuspended = true;`）——原版是在侧栏流程里做这件事；不做的话完成时产物会被生产管理逻辑清掉、钱也退回来（实测 `buildings 2→1 money 10000`）。
+
+其余实测结论：
+- `place` 的目标格用环形搜索 + `BuildingTypeClass::CanPlaceHere` 校验，避开占地冲突（`CanPlaceHere` 地址 `0x464AC0`）。
+- 单元产线（兵营/兵工厂）同样按此顺序，但**不需要放置**（单位直接出现在建筑出口）。
+- `FactoryClass::Array` 是全局工厂表；`BuildingClass::Factory`（偏移 0x524）是"这座建筑的工厂"。
+- 命令环在开局时清零（共享内存跨进程存活，旧命令不得在新局重放）。
+
+**挂钩约定（踩过坑）**：`DEFINE_HOOK` 的 size **必须正好落在指令边界**上——覆盖的前 N 字节若劈开一条指令，该函数一被调用就崩（实例：`0x4C9FF0` 前三条指令共 6 字节，用 5 会劈开 `8B F1`；改成 6 即正常）。
+加挂钩前先用反汇编确认边界（`.local/tools/xd.py <VA> <len>`）。
+
+**要点**：原版并不调用某个"BeginProduction"入口；它是**在第一次排产时就地新建 `FactoryClass` 并挂到 `BuildingClass::Factory`**，
+再 `DemandProduction` + `Unsuspend`。因此 `produce` 命令按同一顺序实现（`GameCreate<FactoryClass>` → 设 `Owner` → 写 `pBld->Factory` → 补 `FactoryPlants` → `DemandProduction` → `Unsuspend`），
+不再用 `GetPrimaryFactory` 去猜（那条路必然找不到工厂，因为对象此前根本不存在）。
 
 **更早的阻塞记录（已被上面取代）**：`produce` 走到工厂判定时返回 `err=9`。诊断日志（`produce-miss`）显示：
 建造厂 `Type->Factory=7`（= `AbstractType::BuildingType`）与目标 `whatami=7`、`naval=0` **完全匹配**，但该建筑的 **`BuildingClass::Factory` 指针为 NULL** —— 即原版在我方路径下尚未为该生产建筑建立 `FactoryClass` 实例（正常游戏流程里由建造完成/侧栏排产触发）。
@@ -278,14 +312,47 @@ opcode：`1=move(格坐标 p1,p2)` `2=attack(p1=目标实体 id)` `3=stop` `4=de
 两条后续路线：(a) 在游戏重新播种之后（`StartScenario` 返回后）再写 `Game::Seed` 并重调 `Game::InitRandom()`，把播种点钉死；(b) 找到游戏重新播种的调用点并 hook 它。
 在此之前，绘制开/关的一致性只能靠"桩函数只做 ret、函数体完全不执行"这一结构事实来论证。
 
-**固定种子已达成（2026-10-13 实测）**：`SkipRender=1 + Seed=4242` 连续两次单实例运行的**初始实体位置完全一致**
-（`1:h1:(42,84) 2:h1:(102,86) 3:h1:(106,82) 4:h1:(67,47) 5:h1:(82,47)`），观测块里的 `seed` 也稳定为 **4242**（此前是每次不同的时钟值）。
-做法：固定种子时**跳过 `Game::InitRandom()`**（它会把 `Game::Seed` 换成时钟值）+ 在场景初始化点（0x5C489C）兜底强制播种。
-→ 确定性拿到手，**绘制开/关的逐帧对照现在可以做了**（下一轮补）。
+**固定种子：两次修正，第一次的证据不成立（2026-10-13）**
 
-**计划原本要求**：计划要求"同地图/种子/命令序列下，绘制开与关的逐帧关键状态一致"。
-本轮两次对照**未能成立**，原因已查明是**我这边没把种子真正写进 `[Settings]`**（追加行落到了别的段，日志里 `Seeds=0`），
-且两次运行的出生点不同（可能来自未固定的初始随机）。已修正：种子进入 `configs/spawn.default.ini` 模板 + `instance_deploy.ps1 -Seed N`，下轮用固定种子重跑对照。
+第一版结论（"两次运行初始位置一致 ⇒ 确定性到手"）**是误判**：出生点来自地图的 `[Multi1] SpawnLocations`，与随机数无关。
+按步推进协议（开局前冻结、逐帧 step 到同一对局帧）暴露真相：**同配置两次运行在帧 2 随机数状态就不同**
+（`rng=(70,173)` vs `(102,205)`；实体数/编号/坐标则完全一致），且日志里**没有** `seed: forced ...` 那行。
+→ 钉在 `0x5C489C` 的"跳过 `Game::InitRandom`"钩子**从未触发**（直进场景路径不经过它），局内随机数一直由游戏按时钟播种。
+
+**现用做法（覆盖所有播种点）**：钩 `Randomizer` 构造函数入口 **`0x65C6D0`**（size 5），把**栈上的种子实参**改成 `Seed`。
+反汇编依据：构造函数用 `mov ebp,[esp+0x28]` 从栈上取种子，即函数入口处的 `[esp+4]`（`__thiscall`，1 个栈参数）——
+因此在入口用 `R->Stack<DWORD>(0x4, seed)` 改写即可，且对 `ScenarioClass::Random` 与 `Randomizer::Global` 同样生效
+（后者在我们读到配置之前就已构造，`g_fixedSeed=0` 时不受影响）。
+
+**绘制开/关对照协议（固定下来，2026-10-13）**
+
+1. 探针必须**先于游戏启动**：否则暂停帧随模式差 3 倍（实测 `SkipRender=0` 停在第 13831 帧、`SkipRender=1` 停在第 42017 帧），检查点全被跳过。
+2. 控制块一出现就 `paused=1, steps=0`，用 `step` 推进到**同一对局帧**。`0xA8ED84`（`Unsorted::CurrentFrame`）在开局前恒为 0，
+   所以帧号就是**对局帧号**；早期用"同一绝对帧"做的比对因此无效（绝对帧相同 ≠ 对局帧相同）。
+3. 每个检查点比较**关键状态**（资金、三类单位计数、全部实体的 id/类型/房号/lepton 坐标/血量/目标）与**随机数状态**（`rng1`/`rng2`，见下文观测块 v3）。
+4. 必须有**同模式对照**（同一模式跑两次）：只有同模式两次也逐帧一致，跨模式差异才能归因于"跳过绘制"。
+
+**绘制开/关对照结论（2026-10-13，通过）**
+
+协议：探针先行 → 开局前冻结 → 逐帧 step 到同一对局帧 → 比较关键状态 + 随机数状态；含同模式对照。
+
+| 运行 | 帧 1 | 帧 2 | 帧 30 | 帧 1000 | 帧 20000 | 命令序列后 (+900 帧) |
+|---|---|---|---|---|---|---|
+| `SkipRender=0` | `56c40777…` | `e9843e00…` | `22af8296…` | `b41410de…` | `e4c72c82…` | `0cd981ea…` rng=(84,187) |
+| `SkipRender=1` | `56c40777…` | `e9843e00…` | `22af8296…` | `b41410de…` | `e4c72c82…` | `0cd981ea…` rng=(84,187) |
+| `SkipRender=1`（同模式复跑） | 同上 | 同上 | 同上 | 同上 | 同上 | — |
+
+随机数状态亦逐帧一致（帧 2 `(102,205)`、帧 20 000 `(100,203)`）；命令为"移动实体 141 (74,118)→(79,120)"，`cmd_err=0`。
+→ **同地图、同种子、同命令序列下，绘制开/关的关键状态与随机数状态逐帧一致**，计划第 4/5 日的这一验收项成立。
+
+**观测口径：全知 vs 玩家可见（2026-10-13）**
+
+同一个布局有两个口径，用 `version` 区分：**3 = 全知**（调试/对照），**4 = 玩家可见**（训练默认口径，`SPAWN.INI [Settings] ObsFilter=1`）。
+过滤规则：非本机玩家的实体只在 `TechnoClass::DiscoveredByCurrentPlayer` 为真时上报（隐藏单位、未探明区域不外泄）；
+非本机房的资金/电力/各类计数一律给 `-1`（未知），只有 `defeated` 是公开信息。
+
+**观测块 v3（2026-10-13）**：新增 `rng1`/`rng2`（`ScenarioClass::Random.Next1/Next2`，YRpp `Randomizer` 偏移 218+4/218+8）；
+布局任何变更都要**同时**改 `native/yr_hook/yr_hook.cpp`（`ObsBlock`）、`tools/yr_observe.py`（`HEADER`）、`.local/tools/render_compare.py`（`OHDR`），并递增 `version` 供训练侧自检。
 
 ## 开场动画与"意外全屏"的规避（用户反馈驱动，2026-10-13）
 

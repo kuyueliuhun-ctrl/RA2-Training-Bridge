@@ -9,7 +9,8 @@ param(
   [int]$Minutes = 20,
   [int]$StaggerSeconds = 10,
   [string]$Log = '.local\evidence\soak8.log',
-  [string[]]$Names = @('inst01','inst02','inst03','inst04','inst05','inst06','inst07','inst08')
+  [string[]]$Names = @('inst01','inst02','inst03','inst04','inst05','inst06','inst07','inst08'),
+  [switch]$CommandProbe = $true
 )
 $ErrorActionPreference = 'Continue'
 $repo = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
@@ -47,6 +48,7 @@ foreach ($n in $Names) {
 }
 
 $deadline = (Get-Date).AddMinutes($Minutes)
+$round = 0
 while ((Get-Date) -lt $deadline) {
   Start-Sleep -Seconds 60
   $alive = 0; $inmatch = 0; $ws = 0; $frames = @(); $matches = @()
@@ -65,6 +67,18 @@ while ((Get-Date) -lt $deadline) {
   $fmin = ($frames | Measure-Object -Minimum).Minimum
   $fmax = ($frames | Measure-Object -Maximum).Maximum
   Say (("alive=" + $alive + "/" + $Names.Count) + " inmatch=" + $inmatch + " distinct_matches=" + $distinct + " ws_total_MB=" + $ws + " frames=" + $fmin + ".." + $fmax)
+  $round++
+  if ($CommandProbe -and ($round % 5) -eq 0) {
+    # 命令隔离探针：逐实例暂停->下令->按步->验证位移->恢复（每 5 轮一次）
+    foreach ($n in $Names) {
+      $d = (Resolve-Path ('.local\instances\' + $n)).Path
+      $exe = Join-Path $d 'gamemd.exe'
+      $g = Get-CimInstance Win32_Process -Filter "Name='gamemd.exe'" -ErrorAction SilentlyContinue | Where-Object { $_.ExecutablePath -eq $exe } | Select-Object -First 1
+      if (-not $g) { continue }
+      $out = (& py -3 '.local\tools\soak_cmd.py' ('.local\instances\' + $n) 2>&1 | Out-String).Trim()
+      Say ('cmd-probe ' + $n + ': ' + $out)
+    }
+  }
 }
 
 Say "=== soak end, cleaning up ==="

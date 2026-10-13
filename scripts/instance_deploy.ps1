@@ -19,6 +19,9 @@ param(
   [int]$Seed = 0,
   [int]$SkipIntro = 0,
   [int]$SkipLogoLoad = 0,
+  [int]$ProbeBeginProd = 0,
+  [int]$ShortGame = -1,      # -1 = 保留模板值；0/1 = 覆盖（1 = 拆掉建造厂即结束）
+  [int]$ObsFilter = -1,      # -1 = 保留模板值；1 = 观测只给本机玩家可见信息（训练默认口径）
   [switch]$KeepMovies,
   [string]$MapSource = 'E:\Mental Omega\spawnmap.ini',
   [string]$SpawnTemplate = 'configs\spawn.default.ini',
@@ -68,6 +71,9 @@ $out = foreach ($line in $tpl) {
   elseif ($line -match '^\s*Seed\s*=') { 'Seed=' + $Seed }
   elseif ($line -match '^\s*SkipIntro\s*=') { 'SkipIntro=' + $SkipIntro }
   elseif ($line -match '^\s*SkipLogoLoad\s*=') { 'SkipLogoLoad=' + $SkipLogoLoad }
+  elseif ($line -match '^\s*ProbeBeginProd\s*=') { 'ProbeBeginProd=' + $ProbeBeginProd }
+  elseif ($ShortGame -ge 0 -and $line -match '^\s*ShortGame\s*=') { 'ShortGame=' + $ShortGame }
+  elseif ($ObsFilter -ge 0 -and $line -match '^\s*ObsFilter\s*=') { 'ObsFilter=' + $ObsFilter }
   else { $line }
 }
 Set-Content -Path (Join-Path $dir 'SPAWN.INI') -Value $out -Encoding ASCII
