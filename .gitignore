@@ -16,3 +16,5 @@ __pycache__/
 # 日志与临时文件
 *.log
 *.tmp
+# Ghidra 分析工程（体积大，不入库）
+ghidra_proj/
