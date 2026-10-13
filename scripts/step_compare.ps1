@@ -7,8 +7,8 @@ $exe  = Join-Path $inst 'gamemd.exe'
 $log  = Join-Path $root '.local\logs\render_compare.log'
 New-Item -ItemType Directory -Force -Path (Split-Path -Parent $log) | Out-Null
 function Say($m) { $line = ('[{0}] {1}' -f (Get-Date -Format 'HH:mm:ss'), $m); $line | Tee-Object -FilePath $log -Append | Out-Null; Write-Host $line }
-$busy = Get-CimInstance Win32_Process -Filter "Name='gamemd.exe'" -ErrorAction SilentlyContinue
-if ($busy) { Say 'ABORT: gamemd already running'; exit 0 }
+$busy = Get-CimInstance Win32_Process -Filter "Name='gamemd.exe'" -ErrorAction SilentlyContinue | Where-Object { $_.ExecutablePath -eq $exe }
+if ($busy) { Say 'ABORT: this instance already running'; exit 0 }
 $run = 0
 foreach ($mode in $Modes.Split(',')) {
   $run++

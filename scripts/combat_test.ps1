@@ -6,8 +6,8 @@ $inst = Join-Path $root ('.local\instances\' + $Instance)
 $exe  = Join-Path $inst 'gamemd.exe'
 $logf = Join-Path $root '.local\logs\combat_test.log'
 function Say($m) { $line = ('[{0}] {1}' -f (Get-Date -Format 'HH:mm:ss'), $m); Write-Host $line; Add-Content -Path $logf -Value $line }
-$busy = Get-CimInstance Win32_Process -Filter "Name='gamemd.exe'" -ErrorAction SilentlyContinue
-if ($busy) { Say 'ABORT: gamemd already running'; exit 0 }
+$busy = Get-CimInstance Win32_Process -Filter "Name='gamemd.exe'" -ErrorAction SilentlyContinue | Where-Object { $_.ExecutablePath -eq $exe }
+if ($busy) { Say 'ABORT: this instance already running'; exit 0 }
 & pwsh -NoProfile -File (Join-Path $root 'scripts\instance_deploy.ps1') -InstanceDir $inst -Color 7 -Side 2 -Scenario 'Barrel.mmx' -AIPlayers 0 -HumanHouses 2 -UnitCount 6 -Headless 1 -SkipRender 1 -Seed 4242 -SkipLogoLoad 1 -ShortGame 1 | Out-Null
 $pyOut = Join-Path $root '.local\logs\combat_test.py.txt'
 $env:PYTHONUNBUFFERED = '1'

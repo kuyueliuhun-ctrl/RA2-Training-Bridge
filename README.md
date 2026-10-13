@@ -16,9 +16,11 @@
 | 32 位钩子注入链（SyringeEx 自建） | ✅ | 自源码构建 `Syringe.exe`（v145 工具集）→ `.syhks00` 钩子安装 + `.syexe00` 宿主校验；`yr_hook.dll` 版本门拒绝非 1.001 |
 | **帧边界观测快照** | ✅ | `Local\RA_r_obs_<hash>` seqlock 快照：frame/match_id/seed/资金/电力/单位与建筑计数/败北；暂停时零写入，step 后帧号精确对齐；两实例互不串局 |
 | **按步推进（暂停 / step 1·4·8）** | ✅ | 帧起点 0x55D360 + 帧尾 0x55D871/0x55DEC1/0x55DED5 钩子；控制通道 `Local\RA_r_ctrl_<hash>` 共享内存 + `tools/yr_control.py`；实测 step 精确、暂停零增长、CPU 0.14 s/3 s |
-| **实体观测 + 下令（第 3 日）** | 🚧 | 实体表（id/类型/坐标/血量/目标，200 条）+ 命令环（move/attack/stop/deploy）+ **同进程双受控玩家**（`HumanHouses=2`）；实测：移动精确到位、攻击掉血、两受控玩家各自独立受控并交火、MCV 展开为建造厂；工具 `yr_observe.py` / `yr_cmd.py`；待做：生产（已定位 `FactoryClass` 为空）/放置/维修/出售/特殊能力 |
-| **八实例并行（第 5 日）** | 🚧 | 冒烟实测 **8/8 进对局、8 个互异 match_id**（零串局），合计 1.33 GB 内存 / 0.81 核；待做：1 小时稳定性、100 次重开、双智能体闭环、绘制对照 |
-| **无画面运行（第 4 日）** | 🚧 | `Headless=1` + `-noaudio`：隐藏窗口、强制保持聚焦；实测无可见窗口且对局逻辑与命令照常。**待做**：跳过绘制调用本身（虚函数，需先定栈清理约定） |
+| **实体观测 + 下令（第 3 日）** | ✅ | 实体表（id/类型/坐标/血量/目标，200 条）+ 命令环（move/attack/stop/deploy/**produce/place**）+ **同进程双受控玩家**（`HumanHouses=2` 时注册两个玩家节点 ⇒ 两个 MCV + 两座建造厂，各自独立受控并交火）；**生产/放置走通原版路径**：新建 `FactoryClass` → `DemandProduction(queue)` → `Unsuspend` → 落地 `Unlimbo` 并释放工厂；实测电厂落地 `buildings=2 money=9355 power=+200`、兵工厂→坦克出厂 `units 2→3`、6 单位把敌方建造厂打到 hp=12；待做：维修/出售/特殊能力 |
+| **训练闭环（第 5 日）** | ✅ | 双受控玩家（两个 MCV/两座建造厂）：**建造**（电厂落地 `power=+200`）、**生产**（兵工厂→坦克出厂）、**采矿**（矿车往返 `money 9519→13019`）、**攻击→胜负**（对方建造厂 `hp=0` ⇒ `house1 defeated=1`）全部实测通过 |
+| **八实例并行（第 5 日）** | 🚧 | 冒烟 **8/8 进对局、8 个互异 match_id**（零串局）；60 分钟驻留（逐分钟采样 + 每 5 轮命令隔离探针）；**重开循环**（每轮新 match_id + 命令到位）进行中；见 `.local/evidence/` |
+| **无画面运行（第 4 日）** | ✅ | `Headless=1` + `-noaudio`：隐藏窗口、强制保持聚焦；**绘制跳过**：`TacticalClass::Render` 入口改 `ret 12`（单实例 338 → 3193 帧/秒） |
+| **确定性 + 绘制开/关对照（第 4/5 日）** | ✅ | 局内随机数由 `Randomizer` 构造函数钩子钉死（`Seed=4242`）；按步对照：`SkipRender=0/1` 在帧 1/2/5/30/1000/20000 与"移动命令 +900 帧"后**关键状态与随机数哈希完全一致**（同模式复跑亦一致） |
 
 ## 单实例验证入口（推荐日常用）
 
@@ -51,7 +53,7 @@ py -3 tools/yr_launch.py --instance '.local\instances\inst01'
 - `configs/` —— 集中配置：`gamemd_1001.json`（游戏身份、补丁地址、原始签名与替换字节）
 - `scripts/` —— 实例准备与配置（后续并入 `crates/runner`）
 - `tools/` —— `yr_launch.py`（补丁启动器）、`win_debug_probe.py`（调试探针：模块/异常/API 断点/栈回溯）
-- `docs/` —— `architecture.md`（当前架构与关键机制）、`roadmap.md`（阶段、验收与缺口）
+- `docs/` —— `architecture.md`（当前架构与关键机制）、`roadmap.md`（阶段、验收对照与缺口）、`tooling.md`（操作约定与陷阱：布局真源、挂钩边界、对照协议）、`performance.md`（可复算的吞吐与资源报告）
 - `.local/` —— 不入库：游戏副本、实例目录、分析产物、证据截图、第三方源码副本
 
 ## 约定
