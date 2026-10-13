@@ -366,6 +366,8 @@ static int g_skipIntroBranch = 0;    // 1 = InitIntro 分支跳过（0x52CB50 ->
 static int g_skipLogoLoad = 0;       // 1 = InitGame 的 logo+载入画面跳过（0x52C5E0 -> 0x52C5F8）
 static int g_skipLoadingScreen = 1;  // 1 = 不绘制"遭遇战载入画面"（LoadProgressManager::Draw 直接返回）
 static int g_muteBeforeMatch = 1;    // 1 = 进局前静音：VocClass::VoicesEnabled=0 且 ThemeClass::ScoresPresen=0，进局恢复
+static int g_muteAll = 0;            // 1 = 全程静音（含对局内）：两个总开关一直为 0，且挡住 ThemeClass 播/排队
+static const char* g_configFile = "SPAWN.INI";  // 实际生效的配置文件名（日志用）
 static int g_hideUntilMatch = 1;     // 1 = 进局前隐藏游戏窗口（载入画面/地图预览一概看不见），进局立即显示
 static bool g_windowShown = false;   // 进局后只显示一次
 static bool g_windowHidden = false;  // 启动阶段隐藏一次后置位（日志只打一次）
@@ -455,7 +457,9 @@ void ApplyHeadless()
     }, reinterpret_cast<LPARAM>(&ctx));
 
     if (!ctx.best) {
-        LogFmt("headless: own visible top-level window not found yet (will retry)");
+        // 没有可见窗口 = 窗口已经被清扫线程藏好了（常态）。这里不能再刷日志——
+        // 之前每帧一条，几十秒就把日志缓冲冲爆、把关键结论挤掉。
+        g_headlessApplied = true;
         return;
     }
     ShowWindow(ctx.best, SW_HIDE);
@@ -936,7 +940,12 @@ void LogFmt(char const* fmt, ...)
 {
     EnsureLogLock();
     EnterCriticalSection(&g_logLock);
-    if (g_logLen >= sizeof(g_log) - 2) { LeaveCriticalSection(&g_logLock); return; }
+    if (g_logLen >= sizeof(g_log) - 512) {
+        // 滚动：丢掉最旧的一半，保留最近的日志（长跑时早期行曾整段消失，导致关键结论看不到）
+        const unsigned int keep = sizeof(g_log) / 2;
+        memmove(g_log, g_log + (g_logLen - keep), keep);
+        g_logLen = keep;
+    }
     va_list ap;
     va_start(ap, fmt);
     int n = _vsnprintf_s(g_log + g_logLen, sizeof(g_log) - g_logLen, _TRUNCATE, fmt, ap);
@@ -1057,9 +1066,21 @@ char g_scenarioNameBuf[0x200];
 // CCINIClass 由游戏自己的文件系统解析相对路径（工作目录 = 实例目录）
 void LoadSpawnConfig()
 {
-    CCINIClass* ini = CCINIClass::LoadINIFile("SPAWN.INI");
+    // 配置真源：优先 RA_r.ini。
+    // 为什么：Mental Omega（Ares/Syringe 栈）的 spawn 流程会**重写 spawn.ini**（实测：我们写进去的
+    // Headless=1 被覆盖成 0，Scenario/AIPlayers/Seed 也被换成它自己的值），所以 MO 实例必须把我们的键
+    // 放在它不碰的 RA_r.ini 里；原版路径沿用 SPAWN.INI（CnCNet 客户端兼容键名）。
+    CCINIClass* ini = CCINIClass::LoadINIFile("RA_r.ini");
+    if (ini) {
+        g_configFile = "RA_r.ini";
+        LogFmt("config: using RA_r.ini (MO-safe sidecar)");
+    } else {
+        ini = CCINIClass::LoadINIFile("SPAWN.INI");
+        if (ini)
+            g_configFile = "SPAWN.INI";
+    }
     if (!ini) {
-        LogFmt("spawn: no SPAWN.INI in game directory -> normal menu flow");
+        LogFmt("spawn: no RA_r.ini / SPAWN.INI in game directory -> normal menu flow");
         return;
     }
     const char* S = "Settings";
@@ -1096,9 +1117,11 @@ void LoadSpawnConfig()
         g_skipLogoLoad      = ini->ReadInteger(S, "SkipLogoLoad", 0);
         g_skipLoadingScreen = ini->ReadInteger(S, "SkipLoadingScreen", 1);
         g_muteBeforeMatch   = ini->ReadInteger(S, "MuteBeforeMatch", 1);
+        g_muteAll           = ini->ReadInteger(S, "MuteAll", 0);
         g_hideUntilMatch    = ini->ReadInteger(S, "HideUntilMatch", 1);
         g_obsFilter         = ini->ReadInteger(S, "ObsFilter", 0);
-        LogFmt("config: Headless=%d HumanHouses=%d ObsFilter=%d", g_cfg.Headless, g_cfg.HumanHouses, g_obsFilter);
+        LogFmt("config(%s): Headless=%d HideUntilMatch=%d SkipRender=%d SkipLoadingScreen=%d MuteAll=%d MuteBeforeMatch=%d ObsFilter=%d HumanHouses=%d",
+               g_configFile, g_cfg.Headless, g_hideUntilMatch, g_cfg.SkipRender, g_skipLoadingScreen, g_muteAll, g_muteBeforeMatch, g_obsFilter, g_cfg.HumanHouses);
         char buf[256] = "";
         ini->ReadString(S, "Name", "", buf, sizeof(buf));
         if (buf[0])
@@ -1107,7 +1130,8 @@ void LoadSpawnConfig()
     }
     ini->ReadInteger("Multi1", "SpawnLocations", g_cfg.SpawnLocations);
     CCINIClass::UnloadINIFile(ini);
-    LogFmt("spawn: SPAWN.INI loaded: Scenario=%s Side=%d Color=%d Credits=%d AIPlayers=%d AIDifficulty=%d GameSpeed=%d Seeds=%d",
+    LogFmt("spawn: %s loaded: Scenario=%s Side=%d Color=%d Credits=%d AIPlayers=%d AIDifficulty=%d GameSpeed=%d Seeds=%d",
+           g_configFile,
            g_cfg.Scenario, g_cfg.Side, g_cfg.Color, g_cfg.Credits, g_cfg.AIPlayers, g_cfg.AIDifficulty, g_cfg.GameSpeed, g_cfg.Seed);
 }
 
@@ -1230,8 +1254,8 @@ bool StartSkirmish(const char* scenarioName)
         g_ctrl->cmd_done = 0;
         g_ctrl->cmd_err = 0;
         memset(g_ctrl->cmds, 0, sizeof(g_ctrl->cmds));
-        // 进局：恢复音频总开关（开局前静音到此结束；用户在 INI/选项里的设置原样生效）
-        if (g_muteBeforeMatch) {
+        // 进局：恢复音频总开关（MuteAll 时不恢复——该实例要求全程静音）
+        if (g_muteBeforeMatch && !g_muteAll) {
             *reinterpret_cast<volatile unsigned char*>(0x8464ACu) = g_voicesOrig;
             *reinterpret_cast<volatile unsigned char*>(0xA8EC74u) = g_scoresOrig;
             LogFmt("audio: restored after match start (voices=%d scores=%d)", (int)g_voicesOrig, (int)g_scoresOrig);
@@ -1285,18 +1309,29 @@ extern "C" __declspec(dllexport) bool __cdecl Spawn_StartGame(void)
 // ---- 宿主声明 -------------------------------------------------------------------------
 declhost(gamemd, kGameCrc32)
 
+// 允许的宿主身份：同一份代码的两个"发行外壳"。
+//   • 原版 YR 1.001（我们自己的副本基础）：4 813 072 B / CRC 0x54CC0A13
+//   • Mental Omega 的 gamemd.exe：4 816 864 B / CRC 0x1B499086（尾部多 3792 字节填充 + 8 个 PE 头字节）
+// 为什么放行 MO 是安全的：我实测两者 .text/.rdata/.data 三节**逐字节相同**，且每个补丁点/挂钩点写入前
+// 都要按 expect 字节做签名校验——身份不对就只会"跳过并记日志"，绝不会写坏。
+static const unsigned int kGameFileSizeMO = 4816864u;
+static const unsigned int kGameCrc32MO = 0x1B499086u;
+
 extern "C" __declspec(dllexport) HRESULT __cdecl SyringeHandshake(SyringeHandshakeInfo* pInfo)
 {
     if (!pInfo)
         return E_POINTER;
-    if (pInfo->exeFilesize != kGameFileSize || pInfo->exeCRC != kGameCrc32 || pInfo->exeTimestamp != kGameTimestamp) {
+    const bool stockOk = (pInfo->exeFilesize == kGameFileSize && pInfo->exeCRC == kGameCrc32);
+    const bool moOk = (pInfo->exeFilesize == kGameFileSizeMO && pInfo->exeCRC == kGameCrc32MO);
+    if ((!stockOk && !moOk) || pInfo->exeTimestamp != kGameTimestamp) {
         if (pInfo->Message && pInfo->cchMessage > 0)
             _snprintf_s(pInfo->Message, pInfo->cchMessage, _TRUNCATE,
                         "not the expected YR 1.001 build (size=%u crc=%08X ts=%08X)",
                         pInfo->exeFilesize, pInfo->exeCRC, pInfo->exeTimestamp);
         return S_FALSE;
     }
-    LogFmt("handshake OK: size=%u crc=%08X ts=%08X", (unsigned)pInfo->exeFilesize, (unsigned)pInfo->exeCRC, (unsigned)pInfo->exeTimestamp);
+    LogFmt("handshake OK (%s): size=%u crc=%08X ts=%08X", moOk ? "Mental Omega" : "stock YR 1.001",
+           (unsigned)pInfo->exeFilesize, (unsigned)pInfo->exeCRC, (unsigned)pInfo->exeTimestamp);
     LogFmt("SyringeEx features: ESP=%d ZF=%d Reladdr=%d", (int)SyringeFeatures::ESPModification,
            (int)SyringeFeatures::ZFPreservation, (int)SyringeFeatures::ReladdrInstructionFixup);
     return S_OK;
@@ -1419,13 +1454,13 @@ DEFINE_HOOK(0x552D60, YRHook_LoadScreenDraw, 0x5)
 // 两个入口(0x720BB0 Play / 0x720B20 Queue)都是 __thiscall 1 参 -> ret 4。
 DEFINE_HOOK(0x720BB0, YRHook_ThemePlay_Mute, 0x5)
 {
-    if (g_muteBeforeMatch && !(g_ctrl && g_ctrl->inMatch))
+    if (g_muteAll || (g_muteBeforeMatch && !(g_ctrl && g_ctrl->inMatch)))
         return (DWORD)(uintptr_t)&Stub_Ret4;
     return 0;
 }
 DEFINE_HOOK(0x720B20, YRHook_ThemeQueue_Mute, 0x5)
 {
-    if (g_muteBeforeMatch && !(g_ctrl && g_ctrl->inMatch))
+    if (g_muteAll || (g_muteBeforeMatch && !(g_ctrl && g_ctrl->inMatch)))
         return (DWORD)(uintptr_t)&Stub_Ret4;
     return 0;
 }
@@ -1533,12 +1568,13 @@ DEFINE_HOOK(0x6BD7CB, YRHook_WinMain_InstallSpawn, 0x5)
     // 进局前静音：两个原版总开关置 0，原值留到进局时恢复
     //   VocClass::VoicesEnabled (0x8464AC) —— 音效/语音总开关
     //   ThemeClass::ScoresPresen (0xA8EC74) —— 音乐总开关
-    if (g_muteBeforeMatch) {
+    if (g_muteBeforeMatch || g_muteAll) {
         g_voicesOrig = *reinterpret_cast<volatile unsigned char*>(0x8464ACu);
         g_scoresOrig = *reinterpret_cast<volatile unsigned char*>(0xA8EC74u);
         *reinterpret_cast<volatile unsigned char*>(0x8464ACu) = 0;
         *reinterpret_cast<volatile unsigned char*>(0xA8EC74u) = 0;
-        LogFmt("audio: muted before match (orig voices=%d scores=%d)", (int)g_voicesOrig, (int)g_scoresOrig);
+        LogFmt("audio: muted%s (orig voices=%d scores=%d)", g_muteAll ? " for good (MuteAll)" : " before match",
+               (int)g_voicesOrig, (int)g_scoresOrig);
     }
 
     // 启动阶段先藏起来：载入画面/地图预览/进度条一概看不见（进局时再显示）
