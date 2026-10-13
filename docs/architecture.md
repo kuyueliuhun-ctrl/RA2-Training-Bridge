@@ -1,4 +1,6 @@
-# 当前架构与关键机制（第 1 工作日）
+# 当前架构与关键机制
+
+> 阶段进度、plan 第 5 节的逐项验收对照与缺口见 [roadmap.md](roadmap.md)；操作约定与陷阱见 [tooling.md](tooling.md)；吞吐与资源数字见 [performance.md](performance.md)。
 
 ## 目标与边界
 
@@ -132,7 +134,7 @@ AI 槽位（**只填 `1..AIPlayers`，其余置 -1**，全填 -1 会被当成空
 
 **已知限制**：暂停期间不跑消息泵（帧体被跳过），窗口 `Responding=False`。对"无画面训练"无影响；第 4 日做无画面改造时一并处理（保留隐藏窗口与必要消息处理）。
 
-## 第 3 日（进行中）：实体级观测 + 命令通道
+## 第 3 日：实体级观测 + 命令通道
 
 **实体观测（`ObsBlock` 内嵌实体表，最多 200 条，帧边界重建）**
 
@@ -170,7 +172,7 @@ opcode：`1=move(格坐标 p1,p2)` `2=attack(p1=目标实体 id)` `3=stop` `4=de
 - **两个受控玩家各自独立受控**：房 0 单位 (75,30)→(80,32)、房 1 单位 (74,118)→(79,120)，均**精确抵达**、`cmd_err=0`。
 - **双方交火**：我方 4 车突击房 1 目标，`step` 过程中目标掉血 1000→740；我方编队在对方还击下全灭（自动索敌按设计保留）。
 
-## 运营/生产（第 3 日，进行中）
+## 运营/生产/放置（第 3 日）
 
 **类型目录（catalog）**：每局开始时把建筑/载具/步兵/空军的全部类型导出为 `yr_catalog.txt`（`hash kind name`，561 条），同时在 `ObsBlock.types[512]` 里给出 `{hash, kind}`。训练侧用 FNV-1a(名称) 指代类型（与 DLL 同一算法，含大小写折叠）。注意 `AbstractTypeClass::Name` 在本镜像里是**显示名**（"Allied Power Plant"），不是 INI ID（GAPOWR）。
 
@@ -239,7 +241,7 @@ opcode：`1=move(格坐标 p1,p2)` `2=attack(p1=目标实体 id)` `3=stop` `4=de
 建造厂 `Type->Factory=7`（= `AbstractType::BuildingType`）与目标 `whatami=7`、`naval=0` **完全匹配**，但该建筑的 **`BuildingClass::Factory` 指针为 NULL** —— 即原版在我方路径下尚未为该生产建筑建立 `FactoryClass` 实例（正常游戏流程里由建造完成/侧栏排产触发）。
 下一步可选：(a) 等待建造完成状态后再试（已验证 13 游戏秒仍为空）；(b) 查找侧栏点击进生产时调用的入口函数；(c) 自行 `GameCreate<FactoryClass>` + `HouseClass::SetPrimaryFactory`（需确认构造参数）。
 
-## 第 4 日（进行中）：无画面运行（headless）
+## 第 4 日：无画面运行（headless）
 
 配置：`SPAWN.INI [Settings] Headless=1`；启动参数加 `-noaudio`（游戏自带开关，关闭音频）。
 

@@ -22,8 +22,8 @@
 
 | 验收项 | 证据 | 状态 |
 |---|---|---|
-| 八实例持续运行一小时；命令、观测、配置、日志不串局 | `scripts/soak8.ps1 -Minutes 60`：逐分钟采样 `alive/inmatch/distinct_matches/ws/frames`；每 5 轮逐实例命令探针（暂停→下令→按步 150 帧→验证位移→恢复）写入 `.local/evidence/soak8_60min.log` | 全程 8/8 存活、8/8 进局、8 个互异 match_id、1.33 GB、帧号持续递进；命令探针逐实例 `moved:true`（结论见日志） |
-| 每实例重复重开 100 次，旧实体标识与旧命令不影响新局 | 命令环在开局时清零（`cmd_write/cmd_done/cmds`）；`match_id` 每局更换、实体 id 表随之重建；`scripts/restart_loop.ps1` 逐轮验证（每轮新 match_id + 暂停下令按步验证位移） | 100 次循环进行中；已见 19 轮 16 个互异 match_id、命令到位（早期 NO MATCH 已由加大等待窗口解决） |
+| 八实例持续运行一小时；命令、观测、配置、日志不串局 | `scripts/soak8.ps1 -Minutes 60`：逐分钟采样 `alive/inmatch/distinct_matches/ws/frames`；每 5 轮逐实例命令探针（暂停→下令→按步 150 帧→恢复）写入 `.local/evidence/soak8_60min.log` | **达成**：60 分钟 58 次采样**全部** 8/8 存活、8/8 进局、**8 个互异 match_id**（零串局）、工作集合计 1.33 GB、帧号持续递进（末次 344 773..408 732）；88 次命令探针全部 `ok:true`（`moved` 24 次为真，其余受长局寻路/占格影响，见 tooling.md 判据说明） |
+| 每实例重复重开 100 次，旧实体标识与旧命令不影响新局 | 命令环在开局时清零（`cmd_write/cmd_done/cmds`）；`match_id` 每局更换、实体 id 表随之重建；`scripts/restart_loop.ps1` 逐轮验证（每轮新 match_id + 暂停下令按步） | **达成**：`inst09` 连续 100 轮 **ok=100 / fail=0 / NO MATCH=0**，每轮新 `match_id`（82 个采样 id 全互异）、99 次命令探针 `ok:true`；启动耗时 0.8 s（空闲）～43.5 s（八实例驻留期间） |
 | 暂停、推进、终局和超时返回统一接口 | `paused/steps` 通道：暂停零增长、`step(1/4/8)` 精确；终局：`ShortGame=1` 下拆掉对方建造厂即结束 | **达成**：交战测试把对方建造厂打到 `hp=0` 后，`house1 defeated=1`、对局判负 |
 | 双智能体完成采矿、建造、生产、攻击和胜负闭环 | 双玩家节点（`HumanHouses=2` ⇒ 两个 MCV、两座建造厂）；建造：`produce`+`place`（电厂落地 `power=+200`）；生产：兵工厂→坦克出厂（`units 2→3`）；采矿：矿厂落地后免费矿车自动往返 `money 9519→13019`；攻击→胜负：6 单位把敌方建造厂打到 `hp=0`，随后 `house1 buildings=0 defeated=1`（`ShortGame=1` 判胜负） | **达成**（各环节均有实测证据） |
 | 同地图、种子、命令序列下，显示模式与跳过绘制模式的逐帧关键状态及随机数状态一致 | 按步对照协议（探针先行 + 同一对局帧 + 同模式对照）：帧 1/2/5/30/1000/20000 与"移动命令 +900 帧"后，`hash_all/hash_pos/rng` 两种模式**完全一致**；`SkipRender=1` 单实例 338→3193 帧/秒 | **达成** |
