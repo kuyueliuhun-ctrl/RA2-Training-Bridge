@@ -1082,20 +1082,52 @@ bool g_started = false;
 char g_scenarioNameBuf[0x200];
 
 // CCINIClass 由游戏自己的文件系统解析相对路径（工作目录 = 实例目录）
+// 拼出"本 DLL 所在目录"下的绝对路径（游戏目录 = gamemd.exe 所在目录，也就是本 DLL 所在目录）
+static void BuildOwnDirPath(char* out, size_t n, const char* name)
+{
+    char mod[MAX_PATH] = "";
+    HMODULE self = nullptr;
+    // 按地址取本模块句柄：直接传函数地址当 HMODULE 是错的（只有模块基址才行）
+    if (!GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           reinterpret_cast<LPCSTR>(&BuildOwnDirPath), &self) || !self ||
+        !GetModuleFileNameA(self, mod, MAX_PATH)) {
+        _snprintf_s(out, n, _TRUNCATE, "%s", name);
+        return;
+    }
+    char* slash = strrchr(mod, '\\');
+    if (slash) *(slash + 1) = 0; else mod[0] = 0;
+    _snprintf_s(out, n, _TRUNCATE, "%s%s", mod, name);
+}
+
+// 只认真实存在的文件（见 LoadSpawnConfig 里的说明）
+static bool LocalFileExists(const char* name, char* out, size_t n)
+{
+    BuildOwnDirPath(out, n, name);
+    const DWORD a = GetFileAttributesA(out);
+    return (a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY));
+}
+
 void LoadSpawnConfig()
 {
     // 配置真源：优先 RA_r.ini。
     // 为什么：Mental Omega（Ares/Syringe 栈）的 spawn 流程会**重写 spawn.ini**（实测：我们写进去的
     // Headless=1 被覆盖成 0，Scenario/AIPlayers/Seed 也被换成它自己的值），所以 MO 实例必须把我们的键
     // 放在它不碰的 RA_r.ini 里；原版路径沿用 SPAWN.INI（CnCNet 客户端兼容键名）。
-    CCINIClass* ini = CCINIClass::LoadINIFile("RA_r.ini");
-    if (ini) {
+    // 必须用"模块所在目录"的绝对路径：相对名会被游戏按它自己的安装目录/当前目录解析，
+    // 曾经导致实例读到了别的目录的同名 RA_r.ini（拿错 Scenario，卡在菜单不进局）。
+    // 注意：CCINIClass::LoadINIFile 对不存在的文件会**创建空文件**并返回有效指针，
+    // 所以必须先查存在性——否则没有 RA_r.ini 的实例会被读成空配置（Scenario 空 -> 永不进局）。
+    char raPath[MAX_PATH] = "";
+    char spawnPath[MAX_PATH] = "";
+    CCINIClass* ini = nullptr;
+    if (LocalFileExists("RA_r.ini", raPath, sizeof(raPath))) {
+        ini = CCINIClass::LoadINIFile(raPath);
         g_configFile = "RA_r.ini";
-        LogFmt("config: using RA_r.ini (MO-safe sidecar)");
-    } else {
-        ini = CCINIClass::LoadINIFile("SPAWN.INI");
-        if (ini)
-            g_configFile = "SPAWN.INI";
+        LogFmt("config: using %s", raPath);
+    } else if (LocalFileExists("SPAWN.INI", spawnPath, sizeof(spawnPath))) {
+        ini = CCINIClass::LoadINIFile(spawnPath);
+        g_configFile = "SPAWN.INI";
+        LogFmt("config: using %s", spawnPath);
     }
     if (!ini) {
         LogFmt("spawn: no RA_r.ini / SPAWN.INI in game directory -> normal menu flow");
