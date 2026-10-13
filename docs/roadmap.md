@@ -41,6 +41,7 @@
 | 直进对局 | **不走我们的直进**：MO 的开局由 Ares 的 spawn 流程负责（我们的两处开局调用点补丁在 MO 上被 Ares 改写、签名失配后安全跳过，属预期）。用你们既有的计划任务通道即可进对局 |
 | 无声音 / 无图形（MO） | **达成**：`RA_r.ini` 里 `MuteAll=1`（音效+音乐总开关置 0，不恢复）、`SkipRender=1`（`TacticalClass::Render` → `ret 12`）、`SkipLoadingScreen=1`、`Headless=1`；实测走 `VOLKNET-MO-Launch` 时窗口全隐藏、日志有 `render-stub`/`audio: muted for good`、对局照常推进 |
 | 多实例（MO） | **机制就绪**：任务默认 `MultipleInstances=IgnoreNew` + MO 需提升运行 ⇒ 每实例一个克隆 + 一个任务；`scripts/mo_cluster_prepare.ps1`（克隆、含钩子与配置）与 `scripts/mo_cluster_tasks.ps1`（打印/注册每实例任务，注册需一次提权）已就绪 |
+| 速度实测（MO） | **达成**：遭遇战 `GameSpeed=0` 下关绘制 **1294.7** / 开绘制窗口隐藏 **624.5** / 开绘制窗口可见 **452.3** 帧每秒（×2.07、×2.86），均约 1 核；复现配方见 docs/mental-omega.md §6 |
 
 ## 待验证/风险
 

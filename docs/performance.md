@@ -20,6 +20,20 @@
 
 说明：该速率仍受 cnc-ddraw `maxfps` 与窗口呈现影响；`SkipRender=1` 下逻辑帧推进不受渲染频率影响（见 roadmap 的绘制开/关对照）。
 
+## Mental Omega：跳过绘制的收益（遭遇战，`GameSpeed=0`）
+
+平台同下节（单实例、`E:\Mental Omega`、走 `VOLKNET-MO-Launch`）；地图 `spawnmap.ini`、`AIPlayers=1`、`UnitCount=0`；采样 15–20 s。
+
+| 形态 | 帧率 | CPU | 内存 |
+|---|---|---|---|
+| 关闭绘制（`SkipRender=1`，窗口隐藏） | **1294.7 帧/秒** | 0.99 核 | 369 MB |
+| 开启绘制（`SkipRender=0`，窗口隐藏） | **624.5 帧/秒** | 0.99 核 | 369 MB |
+| 开启绘制 + 窗口可见 | **452.3 帧/秒** | 0.97 核 | 374 MB |
+
+- 关绘制 **×2.07**（隐藏口径）/ **×2.86**（对正常游玩形态）；呈现到真实窗口另花约 28%。
+- 三组都约 1 核 ⇒ 吞吐按"每实例 1 核"规划；Mo 侧的渲染占比比原版小（原版 338→3193 是 9.4×），因为 Ares/Phobos 的逻辑本身就重。
+- 战役模式测不出差别（速度被钉在 4 档，节流盖住渲染开销）——复现配方见 docs/mental-omega.md §6.1。
+
 ## 八实例驻留
 
 输入：`inst01..inst08`，`AIPlayers=0`，`HumanHouses=1`，`UnitCount=6`，`Headless=1`，`SkipRender=1`，种子各不相同；`scripts/soak8.ps1 -Minutes 60`。
