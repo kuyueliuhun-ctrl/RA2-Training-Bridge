@@ -68,6 +68,44 @@ mission: global[3] name="OBJ1" value=1
 mission: EndOfGame=0
 ```
 
+## 实例：`SHEART`（Heartwork，苏联战役第 18 关）
+
+任务身份（`expandmo99.mix` 里的任务表）：`18=SHEART` / `[SHEART] ; 18 - Heartwork` / `Scenario=SHEART.MAP`。
+
+**目标建筑**（用户描述为"摧毁一个离心机"）：
+
+| 项 | 值 |
+|---|---|
+| 内部 ID | **`[NANANA]`**（苏联）／`[FANANA]`（Foehn） |
+| 规则名 | `Name=Soviet Nanocentrifuge` / `Name=Foehn Nanocentrifuge` |
+| 中文显示名 | 纳米离心机（5 字） |
+| 显示名 CSF 键 | `UIName=NAME:NANANA` |
+| 规则位置 | `expandmo99.mix` @0x36A426（`[NANANA]`）、@0x36A681（`[FANANA]`） |
+| 特效 | `AttachEffect.Animation=CENTRIFUGE`（存档里出现 `CENTRIFUGE` 字样的来源） |
+
+**训练信号（已可用，无需挂钩）**：实体目录里带类型哈希，数量由 1 → 0 即目标达成。
+
+```
+907263657   1  Soviet Nanocentrifuge     ← 本关目标建筑
+1257370189  1  Foehn Nanocentrifuge
+```
+
+目录每局写入 `yr_catalog.txt`（本关 512 类实体），观测通道亦可读同一份实体表。
+
+**触发器机制（要精确到"哪个触发器放行胜利"时用）**：YR 的目标＝触发器驱动，相关全局与地址：
+
+| 对象 | 地址 |
+|---|---|
+| `TriggerClass::Array`（实例，含 `OccuredEvents`/`Enabled`） | `0xA8EAE8` |
+| `TriggerTypeClass::Array`（类型，含 `FirstEvent`/`FirstAction` 链表） | `0x8B4178` |
+| `TEventClass::Array` | `0xB0F1A0` |
+| `TActionClass::Array` | `0xB0E658` |
+| `TriggerAction::AllowWin` / `PlayerWin` | `0xF` / `0x1` |
+| `TriggerEvent::DestroyedByAnybody` / `DestroyedByAnything` | `0x7` / `0x30` |
+| `TActionClass::Execute` | `0x6DD8B0` |
+
+本关地图（含 `[Triggers]/[Events]/[Actions]`）在 `expandmo99.mix` 内，`[Triggers]` 段位于 0x2029E8 / 0x92490D 两处。
+
 ## 实测记录（2026-10-14）
 
 `SHEART.MAP`（MO 战役，走 `VOLKNET-MO-Launch`）：`FileName="SHEART.MAP"` ✓、**`Brief` 未设置（ptr=-1）**、全局/局部变量全为 0、`EndOfGame=0`。

@@ -452,6 +452,53 @@ static bool ProbeString(unsigned addr, char* out, int cap)
     }
 }
 
+// 触发器对象 dump：TEventClass::Array(0xB0F1A0) / TActionClass::Array(0xB0E658) 是 DynamicVectorClass<T*>
+// （Items +0, Capacity +4, Count +8）。本关全部事件/动作都在里面，含操作数（TechnoID/Text 等）。
+static void DumpTriggers()
+{
+    // 单独写文件：行数可达数百，走主日志会被滚动冲掉
+    FILE* fp = nullptr;
+    fopen_s(&fp, "yr_triggers.log", "w");
+    if (!fp) { LogFmt("triggers: 无法打开 yr_triggers.log"); return; }
+    struct Vec { unsigned items; int cap; int count; };
+    const struct { unsigned addr; const char* name; } arrays[2] = {
+        { 0xB0F1A0u, "TEventClass" }, { 0xB0E658u, "TActionClass" } };
+    for (int a = 0; a < 2; ++a) {
+        Vec* v = reinterpret_cast<Vec*>(arrays[a].addr);
+        fprintf(fp, "=== %s::Array items=0x%08X cap=%d count=%d\n", arrays[a].name, v->items, v->cap, v->count);
+        fflush(fp);
+        if (!v->items || v->count <= 0 || v->count > 4000)
+            continue;
+        unsigned* items = reinterpret_cast<unsigned*>(v->items);
+        const int lim = (v->count < 400) ? v->count : 400;
+        for (int i = 0; i < lim; ++i) {
+            unsigned p = 0;
+            __try { p = items[i]; } __except (EXCEPTION_EXECUTE_HANDLER) { break; }
+            if (p < 0x10000u)
+                continue;
+            // 前 0x40 字节的十六进制 + 内联字符串（TechnoID/Text/String）
+            char hex[3 * 0x40 + 1] = "";
+            char strs[256] = "";
+            __try {
+                for (int k = 0; k < 0x40; ++k)
+                    _snprintf_s(hex + k * 3, 4, _TRUNCATE, "%02X ", *reinterpret_cast<unsigned char*>(p + k));
+                const char* s = reinterpret_cast<const char*>(p + 0x20);
+                int n = 0;
+                for (int k = 0; k < 0x30 && n < 200; ++k) {
+                    const char c = s[k];
+                    if (c >= 32 && c < 127) { strs[n++] = c; strs[n] = 0; }
+                    else if (n > 0 && strs[n-1] != '|') { strs[n++] = '|'; strs[n] = 0; }
+                }
+            } __except (EXCEPTION_EXECUTE_HANDLER) { continue; }
+            fprintf(fp, "%s[%d] obj=0x%08X hex=%s str=\"%s\"\n", arrays[a].name, i, p, hex, strs);
+        }
+        fflush(fp);
+    }
+    fclose(fp);
+    LogFmt("triggers: 已写入 yr_triggers.log");
+    FlushLog();
+}
+
 static void DumpScenarioStructure()
 {
     unsigned char* sc = *reinterpret_cast<unsigned char**>(kScenarioInstance);
@@ -633,7 +680,7 @@ void WriteObs()
     if (g_dumpScenario) {
         static bool dumped = false;
         // 注意：MO 上我们的开局钩子不触发，inMatch 恒为 0（开局走 Ares），所以按帧号判断
-        if (!dumped && g_ctrl && g_ctrl->currentFrame > 60) { dumped = true; DumpScenarioStructure(); }
+        if (!dumped && g_ctrl && g_ctrl->currentFrame > 60) { dumped = true; DumpScenarioStructure(); if (g_dumpScenario >= 2) DumpTriggers(); }
     }
 
     if (g_headless) {
