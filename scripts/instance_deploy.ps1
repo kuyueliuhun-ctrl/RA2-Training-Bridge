@@ -25,6 +25,8 @@ param(
   [int]$SkipLoadingScreen = -1,  # -1 = 保留模板值；1 = 不绘制遭遇战载入画面
   [int]$MuteBeforeMatch = -1,    # -1 = 保留模板值；1 = 进局前静音（进局自动恢复）
   [int]$HideUntilMatch = -1,     # -1 = 保留模板值；1 = 进局前隐藏窗口（进局显示）
+  [int]$ForceGameSpeed = -1,     # -1 = 关；0..6 = 每帧把 GameOptionsClass::GameSpeed 钉在该档（战役模式钉档用这个）
+  [int]$GameSpeed = -1,          # -1 = 保留模板值；0..6 = 开局写入的 GameSpeed（0 最快）
   [switch]$KeepMovies,
   [string]$MapSource = 'E:\Mental Omega\spawnmap.ini',
   [string]$SpawnTemplate = 'configs\spawn.default.ini',
@@ -80,6 +82,8 @@ $out = foreach ($line in $tpl) {
   elseif ($SkipLoadingScreen -ge 0 -and $line -match '^\s*SkipLoadingScreen\s*=') { 'SkipLoadingScreen=' + $SkipLoadingScreen }
   elseif ($MuteBeforeMatch -ge 0 -and $line -match '^\s*MuteBeforeMatch\s*=') { 'MuteBeforeMatch=' + $MuteBeforeMatch }
   elseif ($HideUntilMatch -ge 0 -and $line -match '^\s*HideUntilMatch\s*=') { 'HideUntilMatch=' + $HideUntilMatch }
+  elseif ($line -match '^\s*ForceGameSpeed\s*=') { 'ForceGameSpeed=' + $ForceGameSpeed }
+  elseif ($GameSpeed -ge 0 -and $line -match '^\s*GameSpeed\s*=') { 'GameSpeed=' + $GameSpeed }
   else { $line }
 }
 # 用 UTF-8 无 BOM：保留模板里的中文注释（游戏只解析键值，注释无所谓），避免写成问号

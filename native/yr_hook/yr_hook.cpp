@@ -360,6 +360,10 @@ void* EntityPtrFor(long id)
 static int g_humanHouses = 1;   // 运行期值（配置区在文件后方，避免移动定义）
 static int g_headless = 0;
 static int g_skipRender = 0;
+// 战役模式速度强制：-1 = 关；0..6 = 每帧把 GameOptionsClass::Instance.GameSpeed(0xA8EB60) 钉在这个档。
+// 背景：战役任务开局会把速度写成固定档（玩家传的 GameSpeed 传参不生效），所以用每帧强制覆盖来夺回控制权。
+static int g_forceGameSpeed = -1;
+static unsigned int g_forceSpeedWrites = 0;   // 实际改写过多少次（日志节流用）
 static int g_fixedSeed = 0;          // >0 = 固定种子（确定性实验）：钉住 Game::Seed 与场景 RNG
 static int g_probeBeginProd = 0;     // 1 = 记录 BeginProduction 的实参（学习生产语义，不改变行为）
 static int g_skipIntroBranch = 0;    // 1 = InitIntro 分支跳过（0x52CB50 -> 0x52CB6E）：去掉 Intro/EA_WWLOGO
@@ -546,6 +550,20 @@ void WriteObs()
     }
     if (g_skipRender)
         InstallRenderStub();
+
+    // 战役速度强制：GameOptionsClass::GameSpeed 是主循环取用的速度字段（0xA8EB60，偏移 0）。
+    // 战役路径会在开局把它写成固定档，且只在开局写一次——所以这里每帧校正，写入即生效。
+    if (g_forceGameSpeed >= 0) {
+        volatile int* spd = reinterpret_cast<volatile int*>(0xA8EB60u);
+        const int cur = *spd;
+        if (cur != g_forceGameSpeed) {
+            ++g_forceSpeedWrites;
+            // 前几次记录"被别人改成了什么"——这就是战役钉档行为的直接证据
+            if (g_forceSpeedWrites <= 4)
+                LogFmt("speed: GameSpeed was %d -> forced %d (write #%u)", cur, g_forceGameSpeed, g_forceSpeedWrites);
+            *spd = g_forceGameSpeed;
+        }
+    }
 
     // 多受控玩家：把非被动房的前 HumanHouses 个设为人类控制并关掉其战略 AI。
     // 开局后前若干帧反复执行（房屋创建有延迟），幂等。
@@ -1111,6 +1129,7 @@ void LoadSpawnConfig()
         g_headless          = g_cfg.Headless;
         g_cfg.SkipRender    = ini->ReadInteger(S, "SkipRender", g_cfg.SkipRender);
         g_skipRender        = g_cfg.SkipRender;
+    g_forceGameSpeed    = ini->ReadInteger(S, "ForceGameSpeed", -1);
         g_fixedSeed         = g_cfg.Seed;   // >0 时启用确定性播种
         g_probeBeginProd    = ini->ReadInteger(S, "ProbeBeginProd", 0);
         g_skipIntroBranch   = ini->ReadInteger(S, "SkipIntro", 0);
