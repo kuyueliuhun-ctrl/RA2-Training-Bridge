@@ -363,6 +363,30 @@ static int g_skipRender = 0;
 // 战役模式速度强制：-1 = 关；0..6 = 每帧把 GameOptionsClass::Instance.GameSpeed(0xA8EB60) 钉在这个档。
 // 背景：战役任务开局会把速度写成固定档（玩家传的 GameSpeed 传参不生效），所以用每帧强制覆盖来夺回控制权。
 static int g_forceGameSpeed = -1;
+static int g_dumpScenario = 0;      // 1 = 开局打印任务信息（简报文本 + 非零全局/局部变量）
+
+// ---- ScenarioClass 布局（已验证：dump 实测 FileName/UIName + 静态引用点 + 头文件锚点三方吻合）----
+//   Instance 指针的地址 = 0xA8B230；以下均为"相对实例指针"的偏移：
+//     +0x125C char FileName[0x104]   任务文件名（实测 "SHEART.MAP"）
+//     +0x13BA char UIName[0x20]      任务显示名 CSF 键（实测 "MAP:TITHEART"）
+//     +0x1434 const char* Intro      开场影片
+//     +0x1438 const char* Brief      ★ 任务简报/目标文本（INI 键 Brief=，静态证实于 0x68A02F）
+//     +0x143C const char* Win        ★ 胜利文本    +0x1440 Lose   +0x1444 Action
+//     +0x1448 PostScore  +0x144C PreMapSelect
+//     +0x1450 wchar_t Briefing[0x400]  宽字符简报缓冲
+//     +0x1C50 char BriefingCSF[0x20]
+//     +0x1C88 Variable GlobalVariables[50]   ★ 全局变量（41 字节/个：char Name[40]; char Value;）
+//     +0x248A Variable LocalVariables[100]   ★ 局部变量
+//     +0x34AA bool VariablesChanged   +0x34AC bool EndOfGame
+static const unsigned kScenarioInstance = 0xA8B230u;
+static const unsigned kOffFileName = 0x125C;
+static const unsigned kOffBrief    = 0x1438;
+static const unsigned kOffWin      = 0x143C;
+static const unsigned kOffLose     = 0x1440;
+static const unsigned kOffGlobals  = 0x1C88;
+static const unsigned kOffLocals   = 0x248A;
+static const unsigned kVarStride   = 41;
+static const unsigned kOffEndOfGame = 0x34AC;
 static unsigned int g_forceSpeedWrites = 0;   // 实际改写过多少次（日志节流用）
 static int g_fixedSeed = 0;          // >0 = 固定种子（确定性实验）：钉住 Game::Seed 与场景 RNG
 static int g_probeBeginProd = 0;     // 1 = 记录 BeginProduction 的实参（学习生产语义，不改变行为）
@@ -410,6 +434,68 @@ bool PatchJump5(unsigned int va, unsigned int target, unsigned char const* expec
 // 因此入口改为 "ret 0xC"（C2 0C 00）即可安全短路整帧战术视图绘制。
 static const unsigned char kRenderPrologue[5] = { 0x81, 0xEC, 0xF4, 0x00, 0x00 };   // sub esp,0xF4
 static const unsigned char kRenderStub5[5] = { 0xC2, 0x0C, 0x00, 0x90, 0x90 };      // ret 12; nop; nop
+
+// 场景结构探查：把 ScenarioClass 实例里的可打印字符串、以及指向字符串的指针连偏移打出来。
+// 已知锚点：Instance 指针在 0xA8B230；struct Variable { char Name[40]; char Value; } = 41 字节；
+// GlobalVariables[50] / LocalVariables[100] 紧随其后；头文件注释给出 VariablesChanged = 0x34AA。
+static bool ProbeString(unsigned addr, char* out, int cap)
+{
+    __try {
+        const unsigned char* p = reinterpret_cast<const unsigned char*>(addr);
+        int n = 0;
+        while (n < cap - 1 && p[n] >= 32 && p[n] < 127) { out[n] = static_cast<char>(p[n]); ++n; }
+        out[n] = 0;
+        return n >= 3;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        out[0] = 0;
+        return false;
+    }
+}
+
+static void DumpScenarioStructure()
+{
+    unsigned char* sc = *reinterpret_cast<unsigned char**>(kScenarioInstance);
+    LogFmt("mission: ScenarioClass::Instance = %p", sc);
+    if (!sc)
+        return;
+    char buf[256];
+    if (ProbeString(reinterpret_cast<unsigned>(sc + kOffFileName), buf, 128))
+        LogFmt("mission: FileName = \"%s\"", buf);
+    // ★ 任务简报/目标文本（INI 键 Brief=）
+    unsigned briefPtr = *reinterpret_cast<unsigned*>(sc + kOffBrief);
+    if (briefPtr && ProbeString(briefPtr, buf, sizeof(buf)))
+        LogFmt("mission: Brief = \"%s\"", buf);
+    else
+        LogFmt("mission: Brief = (空/未设置, ptr=0x%08X)", briefPtr);
+    unsigned winPtr = *reinterpret_cast<unsigned*>(sc + kOffWin);
+    if (winPtr && ProbeString(winPtr, buf, sizeof(buf)))
+        LogFmt("mission: Win = \"%s\"", buf);
+    unsigned losePtr = *reinterpret_cast<unsigned*>(sc + kOffLose);
+    if (losePtr && ProbeString(losePtr, buf, sizeof(buf)))
+        LogFmt("mission: Lose = \"%s\"", buf);
+    // ★ 全局/局部变量：任务脚本（触发器动作 GlobalSet/LocalSet 等）用它们表达目标进度
+    const unsigned arrays[2] = { kOffGlobals, kOffLocals };
+    const int counts[2] = { 50, 100 };
+    const char* names[2] = { "global", "local" };
+    for (int a = 0; a < 2; ++a) {
+        int shown = 0;
+        for (int i = 0; i < counts[a] && shown < 12; ++i) {
+            unsigned char* v = sc + arrays[a] + static_cast<unsigned>(i) * kVarStride;
+            const signed char val = *reinterpret_cast<signed char*>(v + 40);
+            if (val == 0)
+                continue;
+            char nm[41] = "";
+            memcpy(nm, v, 40);
+            nm[40] = 0;
+            LogFmt("mission: %s[%d] name=\"%s\" value=%d", names[a], i, nm, (int)val);
+            ++shown;
+        }
+        if (shown == 0)
+            LogFmt("mission: %s 变量均未置位（本期无脚本目标进度或尚未发生）", names[a]);
+    }
+    LogFmt("mission: EndOfGame=%d", (int)*reinterpret_cast<unsigned char*>(sc + kOffEndOfGame));
+    FlushLog();
+}
 
 void InstallRenderStub()
 {
@@ -542,6 +628,12 @@ void WriteObs()
             LogFmt("factories: array=%ld plants_total=%d houses=%d", fc, plants, HouseClass::Array.Count);
             FlushLog();
         }
+    }
+
+    if (g_dumpScenario) {
+        static bool dumped = false;
+        // 注意：MO 上我们的开局钩子不触发，inMatch 恒为 0（开局走 Ares），所以按帧号判断
+        if (!dumped && g_ctrl && g_ctrl->currentFrame > 60) { dumped = true; DumpScenarioStructure(); }
     }
 
     if (g_headless) {
@@ -1162,6 +1254,7 @@ void LoadSpawnConfig()
         g_cfg.SkipRender    = ini->ReadInteger(S, "SkipRender", g_cfg.SkipRender);
         g_skipRender        = g_cfg.SkipRender;
     g_forceGameSpeed    = ini->ReadInteger(S, "ForceGameSpeed", -1);
+    g_dumpScenario      = ini->ReadInteger(S, "DumpScenario", 0);
         g_fixedSeed         = g_cfg.Seed;   // >0 时启用确定性播种
         g_probeBeginProd    = ini->ReadInteger(S, "ProbeBeginProd", 0);
         g_skipIntroBranch   = ini->ReadInteger(S, "SkipIntro", 0);
