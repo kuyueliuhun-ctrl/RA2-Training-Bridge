@@ -278,6 +278,11 @@ opcode：`1=move(格坐标 p1,p2)` `2=attack(p1=目标实体 id)` `3=stop` `4=de
 两条后续路线：(a) 在游戏重新播种之后（`StartScenario` 返回后）再写 `Game::Seed` 并重调 `Game::InitRandom()`，把播种点钉死；(b) 找到游戏重新播种的调用点并 hook 它。
 在此之前，绘制开/关的一致性只能靠"桩函数只做 ret、函数体完全不执行"这一结构事实来论证。
 
+**固定种子已达成（2026-10-13 实测）**：`SkipRender=1 + Seed=4242` 连续两次单实例运行的**初始实体位置完全一致**
+（`1:h1:(42,84) 2:h1:(102,86) 3:h1:(106,82) 4:h1:(67,47) 5:h1:(82,47)`），观测块里的 `seed` 也稳定为 **4242**（此前是每次不同的时钟值）。
+做法：固定种子时**跳过 `Game::InitRandom()`**（它会把 `Game::Seed` 换成时钟值）+ 在场景初始化点（0x5C489C）兜底强制播种。
+→ 确定性拿到手，**绘制开/关的逐帧对照现在可以做了**（下一轮补）。
+
 **计划原本要求**：计划要求"同地图/种子/命令序列下，绘制开与关的逐帧关键状态一致"。
 本轮两次对照**未能成立**，原因已查明是**我这边没把种子真正写进 `[Settings]`**（追加行落到了别的段，日志里 `Seeds=0`），
 且两次运行的出生点不同（可能来自未固定的初始随机）。已修正：种子进入 `configs/spawn.default.ini` 模板 + `instance_deploy.ps1 -Seed N`，下轮用固定种子重跑对照。
@@ -294,7 +299,12 @@ opcode：`1=move(格坐标 p1,p2)` `2=attack(p1=目标实体 id)` `3=stop` `4=de
    该步骤已进入 `scripts/instance_deploy.ps1`（默认执行，`-KeepMovies` 可关闭）。
 2. **打开 YR 自带的窗口化键**：`RA2MD.INI [Video] Windowed=True` + `NoWindowFrame=True`（CnCNet 安装即如此），与 cnc-ddraw 的 `ddraw.ini [ddraw] windowed=true` 形成双保险。
 3. **已对原版安装实施**（2026-10-13，用户同意）：`E:\RA2YR` 的 movies01/02、movmd03 已置空（分别 340.9 / 290.1 / 375.9 MB 移入 `E:\RA2YR\.movies_backup\`），可 `-Restore` 还原。逻辑与资源读取不受影响，仅去掉视频。
-4. **不要用的做法**：生态给出的"跳过 Intro 分支"补丁 `0x52CB50 → 0x52CB6E`。本机实测**直接导致游戏起不来**（`yr_hook.log` 只留下 `ExeRun: patches APPLIED`，此后无任何 hook 命中）——与调研结论"该地址不是函数入口、只是函数体内一块"一致，已从补丁表移除。
+4. **真正去掉"开机 logo"的补丁（2026-10-13 实测有效，已默认开启）**：用户看到的开屏画面其实是 **EA/WW 的 logo 过场**（静态图，不是影片包里的视频，所以置空影片不掉）。
+   生态做法 `InitGame_SkipLogoAndLoadScreen`：**0x52C5E0 → 0x52C5F8**（`SkipLogoLoad=1`，`SPAWN.INI [Settings]`）。
+   实测：t=4s 抓窗口**不再出现 EA GAMES logo**，直接进入载入画面；进局正常（frame 9.4 万）、固定种子 4242、命令精确执行、跳过绘制生效。
+   注意两个易踩点：(a) 可选补丁必须在**配置读取之后**的安装点（0x6BD7CB）打，不能在 ExeRun；(b) `0x52CB50`（InitIntro 分支）单独打**不会**去掉 logo，实测仍显示 EA logo——真正起作用的是 0x52C5E0。
+
+5. **不要用的做法**：生态给出的"跳过 Intro 分支"补丁 `0x52CB50 → 0x52CB6E`。本机实测**直接导致游戏起不来**（`yr_hook.log` 只留下 `ExeRun: patches APPLIED`，此后无任何 hook 命中）——与调研结论"该地址不是函数入口、只是函数体内一块"一致，已从补丁表移除。
 
 **实测（2026-10-13 02:40）**：影片包置空 + 窗口化键生效后——启动到进局 ~25 s（此前 30–45 s，且会播片）；窗口实测 **654×518**（屏幕 2048×1280）→ **窗口化确认**；`yr_hook.log` 记录 `headless: own window hidden (hwnd=0x002B11AE)`（Headless=1 时进局后自动隐藏）。
 

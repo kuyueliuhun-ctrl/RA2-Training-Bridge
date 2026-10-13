@@ -17,6 +17,8 @@ param(
   [int]$Headless = 0,
   [int]$SkipRender = 0,
   [int]$Seed = 0,
+  [int]$SkipIntro = 0,
+  [int]$SkipLogoLoad = 0,
   [switch]$KeepMovies,
   [string]$MapSource = 'E:\Mental Omega\spawnmap.ini',
   [string]$SpawnTemplate = 'configs\spawn.default.ini',
@@ -64,6 +66,8 @@ $out = foreach ($line in $tpl) {
   elseif ($line -match '^\s*Headless\s*=') { 'Headless=' + $Headless }
   elseif ($line -match '^\s*SkipRender\s*=') { 'SkipRender=' + $SkipRender }
   elseif ($line -match '^\s*Seed\s*=') { 'Seed=' + $Seed }
+  elseif ($line -match '^\s*SkipIntro\s*=') { 'SkipIntro=' + $SkipIntro }
+  elseif ($line -match '^\s*SkipLogoLoad\s*=') { 'SkipLogoLoad=' + $SkipLogoLoad }
   else { $line }
 }
 Set-Content -Path (Join-Path $dir 'SPAWN.INI') -Value $out -Encoding ASCII

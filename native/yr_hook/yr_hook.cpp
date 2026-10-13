@@ -272,6 +272,31 @@ static int g_headless = 0;
 static int g_skipRender = 0;
 static int g_fixedSeed = 0;          // >0 = 固定种子（确定性实验）：钉住 Game::Seed 与场景 RNG
 static int g_probeBeginProd = 0;     // 1 = 记录 BeginProduction 的实参（学习生产语义，不改变行为）
+static int g_skipIntroBranch = 0;    // 1 = InitIntro 分支跳过（0x52CB50 -> 0x52CB6E）：去掉 Intro/EA_WWLOGO
+static int g_skipLogoLoad = 0;       // 1 = InitGame 的 logo+载入画面跳过（0x52C5E0 -> 0x52C5F8）
+
+// 训练用可选补丁：入口处校验原字节后写入 E9 rel32（与生态 Apply_LJMP 等价）
+bool PatchJump5(unsigned int va, unsigned int target, unsigned char const* expect, char const* name)
+{
+    unsigned char* p = reinterpret_cast<unsigned char*>(va);
+    if (memcmp(p, expect, 5) != 0) {
+        LogFmt("%s: signature MISMATCH at 0x%08X (got %02X %02X %02X %02X %02X)",
+               name, va, p[0], p[1], p[2], p[3], p[4]);
+        return false;
+    }
+    unsigned char code[5];
+    code[0] = 0xE9;
+    int rel = (int)(target - (va + 5));
+    memcpy(code + 1, &rel, 4);
+    DWORD old = 0;
+    if (!VirtualProtect(p, 5, PAGE_EXECUTE_READWRITE, &old))
+        return false;
+    memcpy(p, code, 5);
+    VirtualProtect(p, 5, old, &old);
+    FlushInstructionCache(GetCurrentProcess(), p, 5);
+    LogFmt("%s: patched 0x%08X -> 0x%08X", name, va, target);
+    return true;
+}
 
 // ---- 跳过绘制：把 TacticalClass::Render(0x6D3D10) 的 vtable 槽位换成桩函数 -----------------
 // 依据：TacticalClass::Instance 是 0x887324 处的指针；游戏无 BaseReloc，vtable 里存的就是绝对地址。
@@ -821,6 +846,8 @@ void LoadSpawnConfig()
         g_skipRender        = g_cfg.SkipRender;
         g_fixedSeed         = g_cfg.Seed;   // >0 时启用确定性播种
         g_probeBeginProd    = ini->ReadInteger(S, "ProbeBeginProd", 0);
+        g_skipIntroBranch   = ini->ReadInteger(S, "SkipIntro", 0);
+        g_skipLogoLoad      = ini->ReadInteger(S, "SkipLogoLoad", 0);
         LogFmt("config: Headless=%d HumanHouses=%d", g_cfg.Headless, g_cfg.HumanHouses);
         char buf[256] = "";
         ini->ReadString(S, "Name", "", buf, sizeof(buf));
@@ -1098,6 +1125,16 @@ DEFINE_HOOK(0x55DED5, YRHook_FrameStep_End, 0x6)
 DEFINE_HOOK(0x6BD7CB, YRHook_WinMain_InstallSpawn, 0x5)
 {
     LogFmt("milestone: WinMain_NoCDDecision reached (install point for spawn patches)");
+
+    // 可选：开场 logo/Intro 跳过（此处才是配置已读到的时机；两个补丁分开开关便于定位）
+    if (g_skipIntroBranch) {
+        static const unsigned char expectIntro[5] = { 0xF6, 0x05, 0x60, 0xE9, 0xA8 };  // test byte [0xA8E960],4
+        PatchJump5(0x52CB50u, 0x52CB6Eu, expectIntro, "SkipIntro(InitIntro)");
+    }
+    if (g_skipLogoLoad) {
+        static const unsigned char expectLogo[5] = { 0x8B, 0xD5, 0xB9, 0x20, 0x5F };   // mov edx,ebp; mov ecx,0x825F20
+        PatchJump5(0x52C5E0u, 0x52C5F8u, expectLogo, "SkipLogoLoad(InitGame)");
+    }
     if (g_cfg.Enabled && !g_installed) {
         g_installed = true;
         // 原字节：E8 ?? ?? ?? ??（call 0x52D9A0）
