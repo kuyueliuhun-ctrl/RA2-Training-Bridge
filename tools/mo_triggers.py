@@ -275,6 +275,17 @@ def render(path):
     ev = parse_entries(secs, 'Events', EVENT_FIELDS)
     ac = parse_entries(secs, 'Actions', ACTION_FIELDS)
     labels = build_labels(secs)
+    # ---- 目标依赖图：动作记录本身（含无法归属触发器的"孤儿"记录）就是边 -------
+    # 0x35 EnableTrigger / 0x16 ForceTrigger 的第一个参数 = 被激活的触发器
+    enablers, disablers, win_src = {}, {}, set()
+    for src, (entries, tail) in ac.items():
+        for e in entries:
+            if not e or not e[0].isdigit(): continue
+            k = int(e[0]); ps = e[1:]
+            tgt = int(ps[0]) if ps and ps[0].lstrip('-').isdigit() else None
+            if k in (0x35, 0x16) and tgt is not None: enablers.setdefault(tgt, set()).add(src)
+            if k == 0x36 and tgt is not None: disablers.setdefault(tgt, set()).add(src)
+            if k in (0x01, 0x0F): win_src.add(src)
     rep = {'file': os.path.basename(path), 'path': path, 'triggers': [], 'summary': {}}
     for tid in sorted(k for k in trig if isinstance(k, int)):
         parts = [p.strip() for p in trig[tid].split(',')]
@@ -298,6 +309,14 @@ def render(path):
             trail = params.pop() if params and len(params[-1]) <= 3 and not params[-1].isdigit() else None
             t['effects'].append({'kind': k, 'en': en, 'zh': zh, 'params': params, 'trail': trail,
                                  'nl': describe(params, ROLE.get(k), labels)})
+        own_enables = [int(e['params'][0]) for e in t['effects']
+                       if e['kind'] in (0x35, 0x16) and e['params'] and e['params'][0].isdigit()]
+        t['unlocks'] = own_enables
+        t['unlocked_by'] = sorted(enablers.get(tid, []))
+        t['disabled_by'] = sorted(disablers.get(tid, []))
+        t['win_linked'] = tid in win_src or any(e['kind'] in (0x01, 0x0F) for e in t['effects'])
+        t['text_only'] = (not t['conditions']) and (not t['effects'])
+        t['dynamic'] = bool(t['unlocked_by'])
         obj = is_objective(t)
         t['objective'] = obj
         if obj:
@@ -307,7 +326,14 @@ def render(path):
         t['categories'] = [{'zh': z, 'kind': kk}
                            for z, kk in classify({a['kind'] for a in t['effects']}, obj)]
         rep['triggers'].append(t)
+    def name_of(i):
+        v = labels.get(i)
+        return v[0] if v else str(i)
     rep['objectives'] = [{'trigger_id': t['id'], 'name': t['name'], 'phase': t.get('objective_phase', ''),
+                          'dynamic': t['dynamic'], 'text_only': t['text_only'], 'win_linked': t['win_linked'],
+                          'unlocks': [name_of(i) for i in t['unlocks']],
+                          'unlocked_by': [name_of(i) for i in t['unlocked_by']],
+                          'disabled_by': [name_of(i) for i in t['disabled_by']],
                           'phase_zh': t.get('objective_phase_zh', ''),
                           'conditions': [c['zh'] for c in t['conditions']],
                           'effects': [e['zh'] for e in t['effects']],
@@ -340,15 +366,36 @@ def to_markdown(rep):
             for e in t['effects']:
                 o.append('- %s ／ %s%s' % (e['zh'], e['en'], ('  ' + e['nl']) if e['nl'] else ''))
         o.append('')
+    objs = rep.get('objectives', [])
+    if objs:
+        o.append('## 目标流程 / Objective flow')
+        o.append('')
+        for x in objs:
+            bits = []
+            if x['phase']: bits.append('阶段=' + x['phase'])
+            if x['win_linked']: bits.append('通向胜利')
+            if x['text_only']: bits.append('纯文字（无触发器记录）')
+            if x['dynamic']: bits.append('后续激活')
+            line = '- **%s**（#%s）%s' % (x['name'] or '?', x['trigger_id'],
+                                          ('  [' + '，'.join(bits) + ']') if bits else '')
+            o.append(line)
+            if x['unlocked_by']: o.append('    - 解锁自 / unlocked by: ' + '，'.join(x['unlocked_by']))
+            if x['unlocks']: o.append('    - 完成后解锁 / unlocks: ' + '，'.join(x['unlocks']))
+            if x['disabled_by']: o.append('    - 会被禁用 / disabled by: ' + '，'.join(x['disabled_by']))
+        o.append('')
     return chr(10).join(o)
 
 def to_csv_rows(rep):
     rows = [['map', 'trigger_id', 'trigger_name', 'house', 'category', 'objective', 'objective_phase',
+             'objective_kind', 'unlocks', 'unlocked_by',
              'conditions_zh', 'conditions_en', 'effects_zh', 'effects_en']]
     for t in rep['triggers']:
         rows.append([rep['file'], str(t['id']), t['name'], t['house'],
                      '/'.join(x['zh'] for x in t['categories']),
                      ('是' if t['objective'] else ''), t.get('objective_phase', ''),
+                     ('动态' if t['dynamic'] else ('静态' if not t['text_only'] else '纯文字')),
+                     ' | '.join(str(i) for i in t.get('unlocks', [])),
+                     ' | '.join(str(i) for i in t.get('unlocked_by', [])),
                      ' | '.join((c['zh'] + (' ' + c['nl'] if c['nl'] else '')) for c in t['conditions']),
                      ' | '.join(c['en'] for c in t['conditions']),
                      ' | '.join((e['zh'] + (' ' + e['nl'] if e['nl'] else '')) for e in t['effects']),
