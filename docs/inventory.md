@@ -12,6 +12,8 @@
 | `tools/mix_reader.py` | **MIX 归档读取器**：索引自证解析（候选起点×字段序 + 成员互不重叠）、按名/按内容查找、导出（含 deflate 尝试） | ✅ 5 个包可用；3 个加密索引包待解 |
 | `tools/ghidra_scripts/DumpFuncs.java` | **批量反编译脚本**：喂地址 → 输出调用者/被调用者 + 反编译 C 代码 | ✅ 已完成 |
 | `tools/ghidra_scripts/DumpRtti.java` | **RTTI 普查脚本**：962 个类名串 → type_info → COL → vtable 全链扫描（结论：该 exe 结构性 RTTI 已剥离，vtable 链为 0） | 🆕 |
+| `tools/ghidra_scripts/StrXref.java` | **按字符串找引用 + 反编译**：给定子串（如 `SW.FireIntoShroud`）→ 列出所有引用点与所在函数 + 反编译 | 🆕 |
+| `tools/ghidra_scripts/FindDisp.java` | **按结构体位移找使用点**：给定偏移（如 `0x1e3`/`0x480`）→ 扫全程序指令操作数 → 定位字段读写点并反编译 | 🆕 |
 | `tools/pause_latency.py` | **暂停/恢复往返延迟测量**：写控制块 → 轮询 `frames_ran`/`current_frame` 判定“真的停/动”，多轮输出 min/中位/max | 🆕 |
 | `tools/yr_observe.py` | 读游戏共享内存观测块（帧号/实体目录/控制） | 既有 |
 | `tools/yr_control.py` / `yr_cmd.py` / `yr_launch.py` / `yr_stop.py` | 观测块写入、命令投递、启动、停止 | 既有 |
@@ -23,7 +25,7 @@
 
 | 文件 | 内容 |
 |---|---|
-| `yr_hook.cpp`（80 KB） | 注入 DLL 主体。功能键（`RA_r.ini` 的 `[Settings]`）：`Headless`、`HideUntilMatch`、`SkipRender`、`SkipLoadingScreen`、`MuteAll`、**`ForceGameSpeed`**、**`DumpScenario`**、`ObsFilter`、`Seed`、**`PauseEngineMode`**、**`PauseTest`** / `PauseTestHoldMs` |
+| `yr_hook.cpp`（80 KB） | 注入 DLL 主体。功能键（`RA_r.ini` 的 `[Settings]`）：`Headless`、`HideUntilMatch`、`SkipRender`、`SkipLoadingScreen`、`MuteAll`、**`ForceGameSpeed`**、**`DumpScenario`**、`ObsFilter`、`Seed`、**`PauseEngineMode`**、**`PauseTest`** / `PauseTestHoldMs`、**`SwFireTest`** / `SwFireTestFrame`（超武运行时自测） |
 | `patches.generated.h` | 生成式补丁表（含 MO/原版双签名校验） |
 | `build.ps1` | 构建脚本（`CL_EXIT=0` 即成功） |
 
@@ -55,7 +57,7 @@
 | `ghidra-workflow.md` | Ghidra 工作流：路径/命令/坑（工程目录不能以点号开头）、已有产出 | 🆕 |
 | `pause.md` | 引擎暂停：地址与机制、4 个调用点、两种暂停对比、实测耗时（自测 + 训练侧往返 + CPU）与陷阱 | 🆕 |
 | `actions.md` | **动作与非法判定地图**：三层动作（网络事件 47 / 单位任务 32 / UI 命令 45）、判定谓词地址与反编译摘录、限制与下一步 | 🆕 |
-| `illegal-actions.md` | **非法操作清单**：引擎内已定位的 12 类判定（放置/建造/生产/捕获/迷雾目标/…）+ MO 超武扩展位（Ares `SW.FireIntoShroud`、Phobos inhibitor/designator）+ 追加格式 | 🆕 |
+| `illegal-actions.md` | **非法操作清单**：引擎内已定位的 12 类判定（放置/建造/生产/捕获/迷雾目标/…）+ **MO 超武实值已导出（161 类型 / 95 FireIntoShroud / 96 Inhibitors / 58 干扰源对象）+ 层级定案（迷雾拦在光标层，调 `MapClass::IsLocationShrouded`）+ 运行时自测工具 `SwFireTest`** + 追加格式 | 🆕 |
 | `action-catalog.json` | **机读目录**：三层动作全表 + 12 条非法条件 + 8 条 MO 超武开关（给程序/后续自动合并用） | 🆕 |
 | `architecture.md` / `mental-omega.md` / `performance.md` / `roadmap.md` / `tooling.md` | 既有架构/MO 接入/性能/路线/工具总览 | ✏️ 局部更新 |
 
@@ -70,6 +72,10 @@
 | `.local/ghidra_funcs*.txt` | 反编译输出（含触发器装载调用链证据） |
 | `.local/ghidra_rtti.txt` | RTTI 普查结果（962 类名，类名→type_info→COL→vtable 全链为 0：结构性 RTTI 被剥离） |
 | `.local/ghidra_actions.txt` / `ghidra_legality.txt` / `ghidra_place.txt` / `ghidra_event.txt` | 动作层反编译证据：命令初始化 0x52CAD8、`CanBuild` 0x4F7870、`CanCapture` 0x471C90、放置 0x716150、事件填充器 0x4C6650/0x4C66C0/0x4C6970 |
+| `.local/mo_sw/sw_restrictions.json` | **MO 超武限制实值**：161 类型 / 154 受限段（95 `FireIntoShroud`、96 `Inhibitors`、20 `Designators`…）/ 58 个带 `InhibitorRange`、`DesignatorRange` 的对象 |
+| `.local/ares_strxref.txt` / `ares_gate.txt` / `ares_shroudtest.txt` / `ares_exports.txt` | Ares.dll 反编译证据：`SWTypeExt::LoadFromINI` 0x10033370、迷雾闸 0x10033EB0、跳板 0x10026980→`MapClass::IsLocationShrouded`、1377 条导出名 |
+| `.local/ghidra_shroud.txt` / `.local/ghidra_sw_api.txt` | 引擎侧：`MapClass::IsLocationShrouded` 0x586360、`CellClass::IsShrouded` 0x487950、`SuperClass::ClickFire/Launch/CanFire/Grant` |
+| `.local/evidence/swfire_*.log` | 运行时自测日志（原版 inst09 / MO 活目录）；`RA_r.ini.bak` = MO 配置备份 |
 | `ghidra_proj/` | Ghidra 分析工程（program `RA_r:/gamemd.exe`，已 gitignore） |
 
 ## 6. 关键地址表（可复用）
@@ -100,6 +106,10 @@
 | `CellClass::CanThisExistHere`（地基格判定） | `0x47C620` |
 | `CellClass::IsShrouded` / `MapClass::IsLocationShrouded`（迷雾） | `0x487950` / `0x586360` |
 | `CaptureManagerClass::CannotControlAnyMore` | `0x4722A0` |
+| 地图格子指针数组（索引 = y*0x200+x；迷雾位 = cell+0x12C & 8） | `*(void***)0x87F924` |
+| `SuperClass::ShowTimers`（静态向量对象；Items=+4、Count=+0x10） | `0xA83D50` |
+| 本玩家超武清单 `HouseClass::Supers` | `HouseClass+0x254` |
+| Ares：`SWTypeExt::LoadFromINI` / 迷雾闸 / `GetAction` 两处调用者 / `IsLocationShrouded` 跳板 / `SWTypeExt` 哈希表 | `+0x33370` / `+0x33EB0` / `+0x35A40`·`+0x34D00` / `+0x26980` / `+0xC1C54` |
 
 （VA = 文件偏移 + `0x400000`；原版与 MO 的 `.text/.rdata/.data` 逐字节相同，地址通用。）
 
@@ -119,5 +129,5 @@
 4. 触发器参数角色的精修（用已反编译的参数模式 switch + `GetMode` 表）；
 5. **虚表恢复**（该 exe 结构性 RTTI 已剥离）：`.rdata` 扫连续代码指针数组 + `构造函数写 vtable` 的交叉引用聚类 → 解锁 32 个 `Mission_*` / `ClickedEvent` / `ClickedMission` 的逐个反编译；
 6. `MEGAMISSION`(0x4) 的执行/校验入口（层 A → 层 B 的落点）；
-7. **MO 超武非法实值**：导出 MO rules INI 的 `[SuperWeaponTypes]`（Ares `SW.FireIntoShroud` / Phobos `SW.Inhibitors`+`InhibitorRange` 等）→ 补进 `illegal-actions.md` 与 `action-catalog.json`；
+7. **MO 超武非法**：实值已导出（`expandmo99.mix` 明文扫描 → `.local/mo_sw/sw_restrictions.json`；95 个 `FireIntoShroud` / 96 个 `Inhibitors`）；迷雾闸已定案（Ares+0x33EB0 → `MapClass::IsLocationShrouded` 0x586360，拦在光标层）。**剩余**：`Ares+0x57C70` 传正确 key 完成「雾格 vs 明格」Action 对照（现为哈希查找、索引无效返回空）、手动开火路径的干扰主闸、MO 进对局的干扰区实测（需提权会话）；
 8. 虚函数（`ObjectClass::CanBeSold/CanBeRepaired`、`TechnoClass::CanDeploySlashUnload`、手动开火主闸）逐个定位。

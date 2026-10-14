@@ -472,6 +472,203 @@ static void EngineUnpause(char const* why)
 }
 
 
+
+// ---- 超级武器实测（SwFireTest，2026-10-14）-----------------------------------------------
+// 目的：实测「MO/Ares 的超级武器非法条件」在运行时落在哪一层（迷雾格 / 干扰区）。
+// 证据链（反编译见 docs/illegal-actions.md、docs/actions.md）：
+//   * SuperClass 字段：Type=+0x28、Owner=+0x2C、IsCharged=+0x6F、OnHold=+0x70；
+//     CanFire(0x6CC360) 直接读 +0x6F；ClickFire(0x6CB920, __thiscall(this,isPlayer,cell)) -> Launch(0x6CC390)；
+//     cell 是 4 字节打包 CellStruct（X 低 16 位、Y 高 16 位，见 Launch 反编译的 CONCAT22）。
+//   * SuperWeaponTypeClass+0xB4 = Action（0x6CB920 与 Ares!FUN_10033eb0 都按它分派）。
+//   * 迷雾：格子指针数组 = *(void***)0x87F924（指令 8B 15 24 F9 87 00 / 8B 04 82），
+//     索引 = y*0x200 + x；MapClass::IsLocationShrouded(0x586360) 判定 = (cell[0x12C] & 8) != 0。
+//     Ares 的 SW.FireIntoShroud 闸（Ares!FUN_10033eb0，被 SuperWeaponTypeClass_GetAction 与
+//     RadarClass_GetMouseAction_CustomSWAction 调用）在该标志为 0 时调用的正是 0x586360。
+//   * 房子的 SW 列表：本函数用「Owner(+0x2C)==本玩家」自校验，在 HouseClass 里扫出 Supers 向量。
+static int  g_swFireTest = 0;         // 1 = 进局后跑一次超武实测
+static int  g_swFireTestFrame = 600;  // 触发帧（进局后 framesRan）
+static bool g_swFireTestDone = false;
+
+static unsigned char* SwCellAt(int x, int y)
+{
+    if (x < 0 || y < 0 || x >= 512 || y >= 512) return 0;
+    void** cells = *reinterpret_cast<void***>(0x87F924u);
+    if (!cells) return 0;
+    return reinterpret_cast<unsigned char*>(cells[y * 512 + x]);
+}
+
+static int SwShroudBit(int x, int y)   // 1 = 该格处于黑雾（不可见），0 = 可见，-1 = 取不到
+{
+    unsigned char* c = SwCellAt(x, y);
+    return c ? ((c[0x12C] & 8) != 0) : -1;
+}
+
+static bool SwPtrPlausible(void* p)
+{
+    unsigned int v = reinterpret_cast<unsigned int>(p);
+    if (v < 0x00100000u || v >= 0xC0000000u) return false;
+    if (IsBadReadPtr(p, 4)) return false;
+    unsigned int vt = *reinterpret_cast<unsigned int*>(p);
+    return vt >= 0x00400000u && vt < 0x10000000u;   // vtable 在 .rdata/.data 区
+}
+
+// 在 HouseClass 里扫出 Supers 向量（DynamicVectorClass<SuperClass*>）：
+//   {void** Items; long Capacity; long IsAllocated?; long Count; ...} —— 用 Owner==me 自校验，避免误判。
+// 布局依据（SuperClass::Grant 0x6CB560 反编译 + SuperClass::ShowTimers 静态向量 0xA83D50）：
+//   DynamicVectorClass 的成员顺序 = { void* vtable; void** Items; long Capacity; long GrowthStep; long Count; }
+//   即 vtable@+0、Items@+4、Capacity@+8、Count@+0x10；同一实例化类型的 vtable 相同 → 用它精确匹配房子里的 Supers。
+static long SwFindSupers(void* me, void** out, long maxOut)
+{
+    if (!me) return 0;
+    unsigned char* h = reinterpret_cast<unsigned char*>(me);
+    void* vecVt = *reinterpret_cast<void**>(0xA83D50u);
+    if (!vecVt) return 0;
+    long found = 0;
+    for (unsigned int off = 0x100; off < 0x3000 && found == 0; off += 4)
+    {
+        if (IsBadReadPtr(h + off, 0x18)) continue;
+        if (*reinterpret_cast<void**>(h + off) != vecVt) continue;
+        void** items = *reinterpret_cast<void***>(h + off + 4);
+        long count = *reinterpret_cast<long*>(h + off + 0x10);
+        if (count < 0 || count > 64) continue;
+        if (count > 0 && (!items || IsBadReadPtr(items, 4))) continue;
+        LogFmt("swtest: supers vector candidate at house+0x%X items=%p count=%ld", off, (void*)items, count);
+        for (long i = 0; i < count && i < maxOut; ++i)
+        {
+            if (!items || IsBadReadPtr(items + i, 4)) continue;
+            void* sw = items[i];
+            if (!SwPtrPlausible(sw)) continue;
+            if (me && *reinterpret_cast<void**>(reinterpret_cast<unsigned char*>(sw) + 0x2C) != me) continue;
+            out[found++] = sw;
+        }
+    }
+    return found;
+}
+
+static void SwFireTestTick()
+{
+    if (!g_swFireTest || g_swFireTestDone) return;
+    if (!g_ctrl) return;
+    if (g_ctrl->framesRan < g_swFireTestFrame) return;   // 不进对局也跑（主菜单壳地图同样有格子/Ares 闸）
+    g_swFireTestDone = true;
+
+    LogFmt("swtest: ===== start at frame %ld (inMatch=%d) =====", g_ctrl->framesRan, (int)g_ctrl->inMatch);
+    LogFmt("swtest: modules gamemd=%p Ares=%p Phobos=%p",
+           (void*)GetModuleHandleA("gamemd.exe"), (void*)GetModuleHandleA("Ares.dll"),
+           (void*)GetModuleHandleA("Phobos.dll"));
+
+    // 1) 迷雾判定（引擎侧原语）：找一个被雾遮的格子和一个可见格子
+    int shX = -1, shY = -1, visX = -1, visY = -1;
+    int sampled = 0, nShrouded = 0, nVisible = 0;
+    for (int gy = 1; gy < 512; gy += 16)
+    {
+        for (int gx = 1; gx < 512; gx += 16)
+        {
+            int bit = SwShroudBit(gx, gy);
+            if (bit < 0) continue;          // 地图外的格子（指针为空）
+            ++sampled;
+            if (bit == 1) { ++nShrouded; if (shX < 0) { shX = gx; shY = gy; } }
+            else          { ++nVisible;  if (visX < 0) { visX = gx; visY = gy; } }
+        }
+    }
+    LogFmt("swtest: shroud lattice sampled=%d shrouded=%d visible=%d ; sample shrouded=(%d,%d) visible=(%d,%d)",
+           sampled, nShrouded, nVisible, shX, shY, visX, visY);
+
+    // 2) 本玩家的超级武器清单
+    HouseClass* me = HouseClass::CurrentPlayer;
+    void* supers[16] = { 0 };
+    long n = me ? SwFindSupers(me, supers, 16) : 0;
+    LogFmt("swtest: player=%p supers_found=%ld", (void*)me, n);
+    for (long i = 0; i < n; ++i)
+    {
+        unsigned char* sw = reinterpret_cast<unsigned char*>(supers[i]);
+        unsigned char* type = *reinterpret_cast<unsigned char**>(sw + 0x28);
+        int action = type ? *reinterpret_cast<int*>(type + 0xB4) : -1;
+        int charged = sw[0x6F] ? 1 : 0;
+        int onHold = sw[0x70] ? 1 : 0;
+        char canfire = reinterpret_cast<char(__thiscall*)(void*)>(0x6CC360u)(sw);
+        LogFmt("swtest: sw[%ld] ptr=%p type=%p action=%d charged=%d onhold=%d canfire=%d",
+               i, supers[i], type, action, charged, onHold, (int)canfire);
+    }
+
+    // 2b) 直接调用 Ares 的目标闸（不需要拥有超武）：
+    //     FUN_10057c70(SWTypeExt 表@Ares+0xC1C54, 类型索引) -> SWTypeExt*；FUN_10033eb0(ext, cell) -> Action
+    //     （两者都是 Ares!SW.FireIntoShroud 闸的组成部分；空/可见格的返回值差 = 闸门真的按迷雾拦了下来）
+    {
+        unsigned char* ares = reinterpret_cast<unsigned char*>(GetModuleHandleA("Ares.dll"));
+        if (ares && shX >= 0 && visX >= 0)
+        {
+            // 调用约定按 Ares!FUN_10057c70 的入口字节定：83 EC 08 / 53 / 8B 5C 24 10（哈希入参在栈）
+            //   ⇒ 表地址走 ECX（__thiscall），索引在栈；当成 __cdecl 传两个栈参会崩。
+            typedef void* (__thiscall *FetchExt_t)(void*, unsigned int);
+            typedef char  (__thiscall *Gate_t)(void*, int);
+            FetchExt_t fetch = reinterpret_cast<FetchExt_t>(ares + 0x57C70u);
+            Gate_t      gate  = reinterpret_cast<Gate_t>(ares + 0x33EB0u);
+            void* table = ares + 0xC1C54u;
+            int packedSh  = (shX & 0xFFFF) | ((shY & 0xFFFF) << 16);
+            int packedVis = (visX & 0xFFFF) | ((visY & 0xFFFF) << 16);
+            LogFmt("swtest: ares-gate enter (ares=%p fetch=%p gate=%p table=%p)", (void*)ares, (void*)fetch, (void*)gate, table);
+            int tested = 0, diff = 0;
+            for (unsigned int idx = 0; idx < 24; ++idx)   // 只取前若干个（Ares 的取 ext 无越界检查，越界会直接崩）
+            {
+                void* ext = fetch(table, idx);
+                if (!ext || IsBadReadPtr(ext, 8)) continue;
+                void* type = *reinterpret_cast<void**>(ext);
+                if (!SwPtrPlausible(type)) continue;
+                int act = *reinterpret_cast<int*>(reinterpret_cast<unsigned char*>(type) + 0xB4);
+                if (act < 0 || act > 64) continue;                 // 索引越界/无效类型：跳过，避免 Ares 处理表越界
+                ++tested;
+                char aSh  = gate(ext, packedSh);
+                char aVis = gate(ext, packedVis);
+                if (tested <= 8)
+                    LogFmt("swtest: ares-gate swtype[%u] action=%d shroudedCell->0x%02X visibleCell->0x%02X", idx, act, (unsigned char)aSh, (unsigned char)aVis);
+                if (aSh != aVis)
+                {
+                    ++diff;
+                    if (diff <= 12)
+                        LogFmt("swtest: ares-gate swtype[%u] shroudedCell(%d,%d)->0x%02X  visibleCell(%d,%d)->0x%02X",
+                               idx, shX, shY, (unsigned char)aSh, visX, visY, (unsigned char)aVis);
+                }
+            }
+            LogFmt("swtest: ares-gate tested=%d types, %d differ (shrouded vs visible)", tested, diff);
+        }
+        else
+        {
+            LogFmt("swtest: ares-gate skipped (Ares=%p shroudCell=%d,%d visibleCell=%d,%d)",
+                   (void*)ares, shX, shY, visX, visY);
+        }
+    }
+
+    // 3) 对已充能的超武做一次「迷雾格 vs 可见格」的 ClickFire 对照
+    if (n > 0 && shX >= 0 && visX >= 0 && g_ctrl->inMatch)
+    {
+        for (long i = 0; i < n; ++i)
+        {
+            unsigned char* sw = reinterpret_cast<unsigned char*>(supers[i]);
+            char canfire = reinterpret_cast<char(__thiscall*)(void*)>(0x6CC360u)(sw);
+            if (!sw[0x6F] || !canfire) continue;
+            const int cells[2][2] = { { shX, shY }, { visX, visY } };
+            for (int k = 0; k < 2; ++k)
+            {
+                int packed = (cells[k][0] & 0xFFFF) | ((cells[k][1] & 0xFFFF) << 16);
+                int charged_before = sw[0x6F] ? 1 : 0;
+                int r = reinterpret_cast<int(__thiscall*)(void*, int, int)>(0x6CB920u)(sw, 1, packed);
+                int charged_after = sw[0x6F] ? 1 : 0;
+                LogFmt("swtest: sw[%ld] ClickFire(player,cell %d,%d shrouded=%d) -> %d  charged %d->%d",
+                       i, cells[k][0], cells[k][1], SwShroudBit(cells[k][0], cells[k][1]), r,
+                       charged_before, charged_after);
+            }
+            break;   // 只测第一个可开火的超武，避免连续副作用
+        }
+    }
+    else
+    {
+        LogFmt("swtest: skip ClickFire (supers=%ld, shroudedCell=%d,%d, visibleCell=%d,%d)",
+               n, shX, shY, visX, visY);
+    }
+    LogFmt("swtest: ===== done =====");
+}
+
 // 训练用可选补丁：入口处校验原字节后写入 E9 rel32（与生态 Apply_LJMP 等价）
 bool PatchJump5(unsigned int va, unsigned int target, unsigned char const* expect, char const* name)
 {
@@ -1375,6 +1572,8 @@ void LoadSpawnConfig()
     g_pauseEngine       = ini->ReadInteger(S, "PauseEngineMode", 0);
     g_pauseTest         = ini->ReadInteger(S, "PauseTest", 0);
     g_pauseTestHoldMs   = ini->ReadInteger(S, "PauseTestHoldMs", 400);
+    g_swFireTest        = ini->ReadInteger(S, "SwFireTest", 0);
+    g_swFireTestFrame   = ini->ReadInteger(S, "SwFireTestFrame", 600);
         g_fixedSeed         = g_cfg.Seed;   // >0 时启用确定性播种
         g_probeBeginProd    = ini->ReadInteger(S, "ProbeBeginProd", 0);
         g_skipIntroBranch   = ini->ReadInteger(S, "SkipIntro", 0);
@@ -1910,6 +2109,7 @@ DEFINE_HOOK(0x55DED5, YRHook_FrameStep_End, 0x6)
         }
     }
     PauseSelfTestFrameEnd();   // 引擎暂停自测：恢复判定（PauseTest>0 时动作）
+    SwFireTestTick();          // 超级武器实测（SwFireTest>0 时动作一次）
     WriteObs();   // 帧边界快照
     return 0;
 }

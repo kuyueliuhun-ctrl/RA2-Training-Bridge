@@ -57,12 +57,61 @@ Phobos 的 **inhibitor / designator** 机制（源码级实证，`src/Ext/SWType
 | `SW.Link* / SW.Next*` | 连锁发射族，带 `IgnoreInhibitors / IgnoreDesignators` | Phobos |
 | `SW.AutoFire / SW.ManualFire / SW.ShowCameo / SW.Unstoppable` | 手动/自动开火与倒计时显示 | Ares |
 
-### 2.5 待做（把 MO 的实值拉出来）
+### 2.5 MO 实值已导出（2026-10-14，`expandmo99.mix` 明文扫描）
 
-1. **导出 MO 的 rules INI**（在 `expandmo*.mix`/`ra2md.mix` 内）的 `[SuperWeaponTypes]` 与各 SW 段 → 得到「哪个超武受哪种限制」的实值表（哪个 SW `FireIntoShroud=no`、哪些建筑带 `InhibitorRange` 且被哪些 SW 列为 `SW.Inhibitors`）；
-2. **确认手动开火主闸**：现在只在 `SW.Next`/`LaunchSW` 路径上找到 inhibitor 调用；手动点击路径（`ClickFire` 0x6CB920 / `Launch` 0x6CC390 附近）要在 Ares/Phobos 里再定位（Phobos 已经 hook 了 0x6CB5EB、0x6CBEF4、0x6DBE74 这些点，可作为起点）；
-3. **实测**：用 hook 在 `SuperClass::CanFire`/`ClickFire` 设断点，分别在黑雾格、干扰圈内点超武，看返回值与调用栈 → 直接得到「拒绝发生在哪一层」；
-4. 把结果按 §3 的格式**补进本文件与 `action-catalog.json` 的 `mo_superweapon_gates` 数组**。
+MO 的 rules INI 在 **`expandmo99.mix`** 里（该包索引未破解，但内容明文，可直接文本扫描）；解析脚本按行收集 `[Section]` 后按字段过滤，结果落盘 **`.local/mo_sw/sw_restrictions.json`**（含全表）。
+
+| 项 | 数量/内容 |
+|---|---|
+| `[SuperWeaponTypes]` 条目 | **161** 个超武类型 |
+| 带限制字段的 SW 段 | **154** |
+| `SW.FireIntoShroud` | **95** 个段（例：`[ChronoSphereSpecial] SW.FireIntoShroud=no`） |
+| `SW.Inhibitors` | **96** 个段（例：`[ChronoSphereSpecial] SW.Inhibitors=CACEAS,FAINHI,FAINHIB,RACC,COON,FAJAMM`） |
+| `SW.Designators` | **20** 个段（例：`[Team1Special] SW.Designators=SP_RANGE`） |
+| `SW.RangeMinimum` / `RangeMaximum` | 4 / 19 |
+| `SW.RequiredHouses` / `ForbiddenHouses` | 29 / 13 |
+| `SW.AuxBuildings` / `NegBuildings` | 34 / 12 |
+| `SW.AutoFire` / `ManualFire` / `ShowCameo` | 23 / 19 / 18 |
+
+**信号干扰源**（带 `InhibitorRange=` 的对象，共 58 个；左=段名，右=范围）：`FAINHI` Signal Inhibitor **10**、`FAINHIB` Signal Inhibitor (AI) **10**、`FAJAMM` Signal Jammer (Do Not Use) **9**、`NASCOM` Sensor Tower **9**、`RACC` Raccoon **6**、`COON` Hovracoon **6**、`YACNST`/`YAGNTC`(Rage Inductor)/`YAPPET`(Psychic Dominator) **6**、`GAAIRC`/`NAAIR`/`YAAIRF`(机场) **12**、`GAHPAD`(Runway) **12**、`MODEV` Mental Omega Device **28/10**、`GAPDOX` Old Chronosphere **60**、`CACRSSX`/`CAVNFLG` **70**、`INTRUDER` Infiltrator **6**、`CACRSSX` **70**。
+
+**指示器**（带 `DesignatorRange=`，可穿过干扰区）：`FABOID` Deployed Boidmachine **64**、`GACLAB` Experimental Warpshop **24**、`SP_RANGE` Range Provider **21**、`STARDUSTC` The Paradox Engine **20**、四家海军船坞 **18**、`LIBRA`/`LIBRA1/2/4` **14/16**、`ACOMA`(Warhawk)/`ACRYO`(Cryocopter) **12**、`GAPOST`(Warpnode)/`NAPRIS`(Field Bureau)/`YAVULT`(Synthesis Vault) **9**。
+
+### 2.6 层级定案：迷雾拒绝发生在「光标/Action」层（静态 + 运行时）
+
+1. **Ares 读取**：`SWTypeExt::LoadFromINI`（Ares 基址 **+0x33370**）把 `SW.FireIntoShroud` 读进 `SWTypeExt+0x1E3`（同一函数还读 `SW.Inhibitors`→+0x480、`SW.Designators`→+0x470、`SW.AutoFire`/`ManualFire`/`ShowCameo`/`Unstoppable`/`AllowPlayer`/`AllowAI` 等）。
+2. **闸函数**：`Ares+0x33EB0`（无导出名），被 **`SuperWeaponTypeClass_GetAction`（Ares+0x35A40）** 与 **`RadarClass_GetMouseAction_CustomSWAction`（Ares+0x34D00）** 调用——两者都是**光标/动作**路径（鼠标悬停 → 该格生成什么 Action），不是开火路径。
+3. **它调的引擎原语**：`Ares+0x26980` 是 3 条指令的跳板 → 直接 `call 0x586360` = **`MapClass::IsLocationShrouded`**。0x586360 的字节实测为：
+   `mov edx,[0x87F924] / mov eax,[edx+eax*4] / test byte [ecx+0x12C],8` → 判定 = **格子对象 0x12C 的位 3**。
+4. **返回值**：允许时 `0x7F`，被雾遮时 `0x7E`（`return (local_d != false) + '~'`）→ 光标直接变非法，**点击根本形不成开火动作**。
+5. 结论：**「有迷雾处不能用」拦在 CanFire（充能层 0x6CC360，只读 `IsCharged`+0x6F / `OnHold`+0x70）之前，也拦在 ClickFire/Launch（执行层 0x6CB920/0x6CC390）之前**；`ClickFire` 里另有针对 Action=2/7 类超武的「能否放置」前置分支（`0x53A0E0`/`0x53B400`）。
+6. 干扰区（信号干扰）：Phobos 的 `HasInhibitor`（源码级：敌方、存活、建筑需 `IsPowerOnline()`、距离 ≤ `InhibitorRange`）目前只在 **`SW.Next` 连锁（FireSuperWeapon.cpp:317）** 与 **`LaunchSW` 弹头触发（Detonate.cpp:130）** 路径上实证；**手动点击路径的主闸仍未定位**（见 §2.8 第 2 条）。
+
+### 2.7 运行时实测工具（hook 自测 `SwFireTest`）
+
+配置（`RA_r.ini` / `SPAWN.INI`）：`SwFireTest=1`、`SwFireTestFrame=N`（进局/进图后第 N 帧触发一次；默认 0 = 关）。日志前缀 `swtest:`：
+
+- 已加载模块基址（判断 Ares/Phobos 是否在场）；
+- 迷雾格采样（512×512 网格步长 16，按引擎原语 `cell[0x12C]&8` 判定，**不依赖 MapClass 指针**）；
+- 本玩家超武清单（在 `HouseClass` 里用 `DynamicVectorClass<SuperClass*>` 的 vtable 精确匹配出 `Supers` 向量，字段：vtable@+0、Items@+4、Capacity@+8、Count@+0x10 —— 依据 `SuperClass::Grant` 0x6CB560 反编译）；逐个打印 `type/action/charged/onhold/canfire`；
+- **Ares 闸直调**：`Ares+0x57C70(表@+0xC1C54, key) → SWTypeExt*`，再 `Ares+0x33EB0(ext, cell) → Action`，对「雾格 / 明格」各调一次并对比；
+- 若存在已充能超武则做 `ClickFire` 对照（需进对局）。
+
+实测结果：
+
+| 场景 | 结果 |
+|---|---|
+| 原版 `inst09`（无 Ares/Phobos） | 模块 Ares=0/Phobos=0；迷雾采样 40 格 = 2 蔽 38 明；**超武清单读出 12 个**（`Supers` 在 `HouseClass+0x254`，action 0..11，均未充能） |
+| MO 活目录（计划任务通道） | **Ares=0x6BAC0000、Phobos=0x5ACF0000 已加载**（我们的钩子与 MO 栈共存）；迷雾采样 104 格 = **3 蔽 101 明**（样本雾格 (209,129)、明格 (97,17)）；`ares-gate enter` 成功；`tested=0` → 见下条 |
+
+**踩坑（已修）**：`Ares+0x57C70` 的第一个参数走 **ECX（`__thiscall`）**，按 `__cdecl` 传两个栈参会直接崩（入口字节：`83 EC 08 / 53 / 8B 5C 24 10`）。第二个参数不是小整数下标——该函数入口是 **FNV-1a 哈希**（`0F B6 C3 / 35 C5 9D 1C 81 / 69 D0 93 01 00 01`），说明它按 **key（指针/名字）查哈希表**，所以 `tested=0`；下一步要传正确的 key。
+
+### 2.8 下一步（本轮未完成的最小集合）
+
+1. `Ares+0x57C70` 传正确 key（从 `SuperWeaponTypeClass*` 上取 ID/名指针，或直接遍历引擎的 SW 类型数组）→ 完成「雾格 vs 明格」的 Action 对照（0x7E vs 0x7F）；
+2. 手动开火路径的干扰主闸（`ClickFire`/`Launch` 内的 `HasInhibitor` 调用点）；
+3. **MO 进对局**：本轮两条路都受阻——副本实例（mo01）非提升启动停在「无法启始，请重新安装。」对话框；活目录计划任务能起游戏但只到主菜单（无 spawn 流程/客户端）。需要提权会话或在你们的 NEKO 通道里跑；
+4. 干扰区实测需要一张带 MO 干扰建筑（`FAINHI`/`FAJAMM`/`RACC`…）的地图，或用 hook 直接放置该类建筑。
 
 ## 3. 追加记录的格式（统一用这个，便于后续自动合并）
 

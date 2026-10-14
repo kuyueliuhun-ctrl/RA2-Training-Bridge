@@ -30,6 +30,8 @@ param(
   [int]$PauseEngineMode = -1,    # -1 = 保留模板值；1 = 控制通道 paused=1 用引擎真实暂停（0x684060/0x684180）
   [int]$PauseTest = -1,          # -1 = 保留模板值；>0 = 自测 N 次引擎暂停/取消暂停（耗时写 yr_hook.log）
   [int]$PauseTestHoldMs = -1,    # -1 = 保留模板值；自测每次暂停保持的墙钟毫秒
+  [int]$SwFireTest = -1,         # -1 = 保留模板值；1 = 进局后跑一次超级武器实测（本玩家超武清单 + 迷雾格/可见格 ClickFire 对照）
+  [int]$SwFireTestFrame = -1,    # -1 = 保留模板值；超武实测触发帧（进局后 framesRan）
   [switch]$KeepMovies,
   [string]$MapSource = 'E:\Mental Omega\spawnmap.ini',
   [string]$SpawnTemplate = 'configs\spawn.default.ini',
@@ -90,6 +92,8 @@ $out = foreach ($line in $tpl) {
   elseif ($PauseEngineMode -ge 0 -and $line -match '^\s*PauseEngineMode\s*=') { 'PauseEngineMode=' + $PauseEngineMode }
   elseif ($PauseTestHoldMs -ge 0 -and $line -match '^\s*PauseTestHoldMs\s*=') { 'PauseTestHoldMs=' + $PauseTestHoldMs }
   elseif ($PauseTest -ge 0 -and $line -match '^\s*PauseTest\s*=') { 'PauseTest=' + $PauseTest }
+  elseif ($SwFireTestFrame -ge 0 -and $line -match '^\s*SwFireTestFrame\s*=') { 'SwFireTestFrame=' + $SwFireTestFrame }
+  elseif ($SwFireTest -ge 0 -and $line -match '^\s*SwFireTest\s*=') { 'SwFireTest=' + $SwFireTest }
   else { $line }
 }
 # 用 UTF-8 无 BOM：保留模板里的中文注释（游戏只解析键值，注释无所谓），避免写成问号
