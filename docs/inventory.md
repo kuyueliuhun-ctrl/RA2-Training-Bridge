@@ -1,6 +1,6 @@
 # 产物汇总清单（截至 2026-10-14）
 
-本仓库在原有"原版改造 + MO 无窗口/多实例接入"基础上，本阶段新增了**速度可控、任务目标可读、触发器可扒、Ghidra 可反编译**四条能力线。
+本仓库在原有"原版改造 + MO 无窗口/多实例接入"基础上，本阶段新增了**速度可控、任务目标可读、触发器可扒、Ghidra 可反编译、动作可判定**五条能力线。
 
 ---
 
@@ -11,6 +11,7 @@
 | `tools/mo_triggers.py` | **触发器扒取器**：地图 INI → 双语自然语言（条件/效果）+ 分类（胜利/失败/威胁/目标）+ 目标依赖图；支持单图 MD/JSON 与多图 CSV / 合并大 JSON | ✅ 实测 825 图 / 12000 触发器 |
 | `tools/mix_reader.py` | **MIX 归档读取器**：索引自证解析（候选起点×字段序 + 成员互不重叠）、按名/按内容查找、导出（含 deflate 尝试） | ✅ 5 个包可用；3 个加密索引包待解 |
 | `tools/ghidra_scripts/DumpFuncs.java` | **批量反编译脚本**：喂地址 → 输出调用者/被调用者 + 反编译 C 代码 | ✅ 已完成 |
+| `tools/ghidra_scripts/DumpRtti.java` | **RTTI 普查脚本**：962 个类名串 → type_info → COL → vtable 全链扫描（结论：该 exe 结构性 RTTI 已剥离，vtable 链为 0） | 🆕 |
 | `tools/pause_latency.py` | **暂停/恢复往返延迟测量**：写控制块 → 轮询 `frames_ran`/`current_frame` 判定“真的停/动”，多轮输出 min/中位/max | 🆕 |
 | `tools/yr_observe.py` | 读游戏共享内存观测块（帧号/实体目录/控制） | 既有 |
 | `tools/yr_control.py` / `yr_cmd.py` / `yr_launch.py` / `yr_stop.py` | 观测块写入、命令投递、启动、停止 | 既有 |
@@ -53,6 +54,7 @@
 | `mix-reader.md` | MIX 格式现状：自证算法、实测成功/失败包、`expandmo99` 攻坚记录与后续路径 | 🆕 |
 | `ghidra-workflow.md` | Ghidra 工作流：路径/命令/坑（工程目录不能以点号开头）、已有产出 | 🆕 |
 | `pause.md` | 引擎暂停：地址与机制、4 个调用点、两种暂停对比、实测耗时（自测 + 训练侧往返 + CPU）与陷阱 | 🆕 |
+| `actions.md` | **动作与非法判定地图**：三层动作（网络事件 47 / 单位任务 32 / UI 命令 45）、判定谓词地址与反编译摘录、限制与下一步 | 🆕 |
 | `architecture.md` / `mental-omega.md` / `performance.md` / `roadmap.md` / `tooling.md` | 既有架构/MO 接入/性能/路线/工具总览 | ✏️ 局部更新 |
 
 ## 5. 数据产物（`E:\RA_r\.local\`，已 gitignore，可重建）
@@ -64,6 +66,8 @@
 | `.local/triggers/md/` | 每图 Markdown 报告（含「目标流程」小节） |
 | `.local/reports/mix97/` | 从 `expandmo97.mix` 导出的 5 张完整 MO 战役图 |
 | `.local/ghidra_funcs*.txt` | 反编译输出（含触发器装载调用链证据） |
+| `.local/ghidra_rtti.txt` | RTTI 普查结果（962 类名，类名→type_info→COL→vtable 全链为 0：结构性 RTTI 被剥离） |
+| `.local/ghidra_actions.txt` / `ghidra_legality.txt` / `ghidra_place.txt` / `ghidra_event.txt` | 动作层反编译证据：命令初始化 0x52CAD8、`CanBuild` 0x4F7870、`CanCapture` 0x471C90、放置 0x716150、事件填充器 0x4C6650/0x4C66C0/0x4C6970 |
 | `ghidra_proj/` | Ghidra 分析工程（program `RA_r:/gamemd.exe`，已 gitignore） |
 
 ## 6. 关键地址表（可复用）
@@ -81,6 +85,15 @@
 | 段名表（Triggers/Actions/Events） | `0x7F58C8` → `0x844A3C`/`0x844A34`/`0x844A2C` |
 | 触发器全局数组 `TriggerClass::Array` / `TriggerTypeClass::Array` | `0xA8EAE8` / `0x8B4178` |
 | `TEventClass::Array` / `TActionClass::Array` | `0xB0F1A0` / `0xB0E658` |
+| **网络事件名表**（47 条，`Adding event: %s` 用） | `0x82091C` |
+| **任务名表**（32 条，`MissionControlClass::Names()`） | `0x816CAC` |
+| `MissionControlClass::Array` / `Find` / `FindName` | `0xA8E3A8` / `0x5B3910` / `0x5B3740` |
+| 事件填充 `FillEvent_Noopt` / `_SellCell` / `_ProduceAbandonSuspend` | `0x4C66C0` / `0x4C6650` / `0x4C6970` |
+| `HouseClass::CanBuild`（三态 1/0/-1） | `0x4F7870` |
+| `HouseClass::Begin_Production`（4 条拒绝日志） | `0x4FA350` |
+| `BuildingTypeClass::CanPlaceHere` → 放置核心 | `0x464AC0` → `0x716150` |
+| `CaptureManagerClass::CanCapture` | `0x471C90` |
+| UI 命令名/CSF 键表 | `0x827234`–`0x8278A0` |
 
 （VA = 文件偏移 + `0x400000`；原版与 MO 的 `.text/.rdata/.data` 逐字节相同，地址通用。）
 
@@ -97,4 +110,6 @@
 1. 叙事型目标的"宣布方 ↔ 目标"对应（把 `EVA_ObjectiveComplete`/`mission:obj*` 的触发器挂到对应目标上）→ 阶段奖励闭环；
 2. `expandmo99.mix` 加密索引（含 `ra2md.mix`/`ra2.mix`/`langmd.mix`/`thememo.mix`）→ 走 Ghidra 锚定 MIX 读取器；
 3. 运行时"哪条触发器已触发"接入观测通道（`TriggerClass::Array` + `OccuredEvents` 位图）；
-4. 触发器参数角色的精修（用已反编译的参数模式 switch + `GetMode` 表）。
+4. 触发器参数角色的精修（用已反编译的参数模式 switch + `GetMode` 表）；
+5. **虚表恢复**（该 exe 结构性 RTTI 已剥离）：`.rdata` 扫连续代码指针数组 + `构造函数写 vtable` 的交叉引用聚类 → 解锁 32 个 `Mission_*` / `ClickedEvent` / `ClickedMission` 的逐个反编译；
+6. `MEGAMISSION`(0x4) 的执行/校验入口（层 A → 层 B 的落点）。
