@@ -1,0 +1,97 @@
+# 产物汇总清单（截至 2026-10-14）
+
+本仓库在原有"原版改造 + MO 无窗口/多实例接入"基础上，本阶段新增了**速度可控、任务目标可读、触发器可扒、Ghidra 可反编译**四条能力线。
+
+---
+
+## 1. 工具（`tools/`）
+
+| 文件 | 作用 | 状态 |
+|---|---|---|
+| `tools/mo_triggers.py` | **触发器扒取器**：地图 INI → 双语自然语言（条件/效果）+ 分类（胜利/失败/威胁/目标）+ 目标依赖图；支持单图 MD/JSON 与多图 CSV / 合并大 JSON | ✅ 实测 825 图 / 12000 触发器 |
+| `tools/mix_reader.py` | **MIX 归档读取器**：索引自证解析（候选起点×字段序 + 成员互不重叠）、按名/按内容查找、导出（含 deflate 尝试） | ✅ 5 个包可用；3 个加密索引包待解 |
+| `tools/ghidra_scripts/DumpFuncs.java` | **批量反编译脚本**：喂地址 → 输出调用者/被调用者 + 反编译 C 代码 | ✅ 已完成 |
+| `tools/yr_observe.py` | 读游戏共享内存观测块（帧号/实体目录/控制） | 既有 |
+| `tools/yr_control.py` / `yr_cmd.py` / `yr_launch.py` / `yr_stop.py` | 观测块写入、命令投递、启动、停止 | 既有 |
+| `tools/gen_patches.py` | 由补丁表生成 `patches.generated.h` | 既有 |
+| `tools/capture_window.ps1` / `window_dump*.ps1` / `window_state.ps1` | 窗口截图与状态检查 | 既有 |
+| `tools/win_debug_probe.py` | 窗口/绘制调试探针 | 既有 |
+
+## 2. 原生补丁（`native/yr_hook/`）
+
+| 文件 | 内容 |
+|---|---|
+| `yr_hook.cpp`（80 KB） | 注入 DLL 主体。功能键（`RA_r.ini` 的 `[Settings]`）：`Headless`、`HideUntilMatch`、`SkipRender`、`SkipLoadingScreen`、`MuteAll`、**`ForceGameSpeed`**、**`DumpScenario`**、`ObsFilter`、`Seed` |
+| `patches.generated.h` | 生成式补丁表（含 MO/原版双签名校验） |
+| `build.ps1` | 构建脚本（`CL_EXIT=0` 即成功） |
+
+本阶段在该 DLL 内新增的关键能力：
+
+- **速度可传参**：每帧强制 `GameOptionsClass::GameSpeed`（绝对地址 **`0xA8EB60`**），日志给出 `GameSpeed was N -> forced M` 直证；
+- **任务信息读取**：`ScenarioClass::Instance`（指针地址 **`0xA8B230`**）按偏移取 `FileName +0x125C`、`Brief +0x1438`、`Win/Lose +0x143C/+0x1440`、`GlobalVariables +0x1C88`、`LocalVariables +0x248A`、`EndOfGame +0x34AC`；
+- **配置读取两处真 bug 修复**：模块目录绝对路径（不再被同名 `RA_r.ini` 串目录）、加载前先查文件存在性（`CCINIClass::LoadINIFile` 会创建空文件）。
+
+## 3. 脚本（`scripts/`，本阶段新增）
+
+| 文件 | 作用 |
+|---|---|
+| `mo_campaign_speed.ps1` | MO 战役测速：停游戏→还原 `spawn.ini`→写 `RA_r.ini`→拉起→采样帧率→打印+抓日志→停游戏 |
+| `mo_fps_run.ps1` | 遭遇战帧率测试（`GameSpeed` 字节级改 `spawn.ini`） |
+| `mo_cluster_prepare.ps1` | 多实例硬链接克隆 |
+| `mo_cluster_tasks.ps1` | 每实例免 UAC 计划任务（`-Register` 需一次提权） |
+| `instance_deploy.ps1` | 实例部署（本阶段新增 `-ForceGameSpeed` / `-GameSpeed` 参数） |
+
+## 4. 文档（`docs/`）
+
+| 文件 | 内容 | 本阶段 |
+|---|---|---|
+| `game-speed.md` | 速度机制：地址表、读取点、战役钉档、实测曲线、环境注意事项 | 🆕 |
+| `mission-objectives.md` | 任务目标定位：文件字段（`[Basic] Brief/Win/Lose`）+ 内存偏移表 + 触发器动作地址 + `SHEART` 实例 | 🆕 |
+| `mission-triggers.md` | 触发器工具：语法实证、输出格式、参数语义分层、目标标记与依赖图、**引擎按"键"绑定的机制定案** | 🆕 |
+| `mix-reader.md` | MIX 格式现状：自证算法、实测成功/失败包、`expandmo99` 攻坚记录与后续路径 | 🆕 |
+| `ghidra-workflow.md` | Ghidra 工作流：路径/命令/坑（工程目录不能以点号开头）、已有产出 | 🆕 |
+| `architecture.md` / `mental-omega.md` / `performance.md` / `roadmap.md` / `tooling.md` | 既有架构/MO 接入/性能/路线/工具总览 | ✏️ 局部更新 |
+
+## 5. 数据产物（`E:\RA_r\.local\`，已 gitignore，可重建）
+
+| 路径 | 内容 |
+|---|---|
+| `.local/triggers/csv/` | **825 个地图的触发器 CSV**（列：map, trigger_id, trigger_name, house, category, objective, objective_phase, objective_kind, unlocks, unlocked_by, conditions_zh/en, effects_zh/en） |
+| `.local/triggers/all_triggers.json` | **合并大 JSON**（21.5 MB / 825 图 / 12000 触发器 / 1070 个目标，含 `objectives[]` 依赖字段） |
+| `.local/triggers/md/` | 每图 Markdown 报告（含「目标流程」小节） |
+| `.local/reports/mix97/` | 从 `expandmo97.mix` 导出的 5 张完整 MO 战役图 |
+| `.local/ghidra_funcs*.txt` | 反编译输出（含触发器装载调用链证据） |
+| `ghidra_proj/` | Ghidra 分析工程（program `RA_r:/gamemd.exe`，已 gitignore） |
+
+## 6. 关键地址表（可复用）
+
+| 对象 | 地址 |
+|---|---|
+| 主循环速度字段 `GameOptionsClass::Instance.GameSpeed` | `0xA8EB60` |
+| 配置来源 `SessionClass::Instance.Config.GameSpeed` | `0xA8B268` |
+| `ScenarioClass::Instance`（指针的地址） | `0xA8B230` |
+| 触发器装载器 `TriggerTypeClass::LoadFromINIList` | `0x7275D0` |
+| `TriggerTypeClass::FindByNameOrID` | `0x727120` |
+| `TEventClass::LoadFromINI` | `0x71F4E0` |
+| `TActionClass::LoadFromINI`（参数读取/模式 switch） | `0x6DD5B0` |
+| `TActionClass::Execute` | `0x6DD8B0` |
+| 段名表（Triggers/Actions/Events） | `0x7F58C8` → `0x844A3C`/`0x844A34`/`0x844A2C` |
+| 触发器全局数组 `TriggerClass::Array` / `TriggerTypeClass::Array` | `0xA8EAE8` / `0x8B4178` |
+| `TEventClass::Array` / `TActionClass::Array` | `0xB0F1A0` / `0xB0E658` |
+
+（VA = 文件偏移 + `0x400000`；原版与 MO 的 `.text/.rdata/.data` 逐字节相同，地址通用。）
+
+## 7. 已验证的结论
+
+- **速度**：战役默认钉在 2 档；强制 0 档 → 196.5 帧/秒，强制 6 档 → 10.4 帧/秒（×18.9）；遭遇战 `GameSpeed=0` 下关绘制 1294.7 帧/秒。
+- **触发器语法**：动作 = 种类 + 6 参数 + 1 尾标记（8 字段，1511 条 100% 正好用完）；事件 = 种类 + 2 参数（3 字段）。
+- **关联机制**：引擎按键逐个装载触发器并就地读其 `[Events]`/`[Actions]`；无同名键的记录是编辑器死数据（游戏不读）。
+- **目标模型**：1070 个目标 / 476 个带解锁边 / 64 个纯文字叙事标记；叙事型目标的完成由**其他**触发器的 `EVA_ObjectiveComplete` 等宣布。
+- **`expandmo99.mix`**：索引被混淆（8/12/16 字节 × 6 种字段序 + 铺满评分 + 尾部索引 + 内容锚定全部排除），内容可明文扫描但成员边界未知。
+
+## 8. 已知缺口 / 下一步候选
+
+1. 叙事型目标的"宣布方 ↔ 目标"对应（把 `EVA_ObjectiveComplete`/`mission:obj*` 的触发器挂到对应目标上）→ 阶段奖励闭环；
+2. `expandmo99.mix` 加密索引（含 `ra2md.mix`/`ra2.mix`/`langmd.mix`/`thememo.mix`）→ 走 Ghidra 锚定 MIX 读取器；
+3. 运行时"哪条触发器已触发"接入观测通道（`TriggerClass::Array` + `OccuredEvents` 位图）；
+4. 触发器参数角色的精修（用已反编译的参数模式 switch + `GetMode` 表）。
