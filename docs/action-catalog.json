@@ -561,7 +561,7 @@
    "gate": "Ares+0x33EB0（被 SuperWeaponTypeClass_GetAction Ares+0x35A40 / RadarClass_GetMouseAction_CustomSWAction Ares+0x34D00 调用）",
    "layer": "光标/Action 层（CanFire 充能层与 Launch 执行层之前）",
    "moValues": "95/154 个 SW 段写了该键",
-   "status": "静态已定案；运行时直调已通（key 待修正）"
+   "status": "✅ 静态 + 运行时双向确认（MO 实测 62/62：雾格 0x7F 拒 / 明格 0x7E 准）"
   },
   {
    "flag": "SW.Inhibitors + 物体 InhibitorRange",
@@ -569,7 +569,7 @@
    "evidence": "source",
    "effect": "敌方存活对象（建筑须 IsPowerOnline）在 InhibitorRange（缺省取 Sight）内 → 该格禁止使用该超武（信号干扰）",
    "moValues": "96/154 SW 段；干扰源 58 个对象：FAINHI(10)/FAINHIB(10)/FAJAMM(9)/NASCOM(9)/RACC(6)/COON(6)/MODEV(28,10)/GAPDOX(60)/CACRSSX(70)…",
-   "status": "语义源码实证；手动点击主闸待定位（现有调用点 FireSuperWeapon.cpp:317 / Detonate.cpp:130）"
+   "status": "✅ 判定点已定位：Ares+0x6D900（ext+0x480 列表查表），经动作处理器由光标闸链调用；剩余：带干扰建筑的实局复跑"
   },
   {
    "flag": "SW.Designators + 物体 DesignatorRange",
@@ -681,12 +681,19 @@
    "super_showtimers_static": "0xA83D50"
   },
   "results": {
-   "stock_inst09": "Ares/Phobos=0；迷雾采样 40 = 2 蔽 38 明；超武清单 12 个（action 0..11，未充能）",
-   "mo_live": "Ares=0x6BAC0000 Phobos=0x5ACF0000；迷雾采样 104 = 3 蔽 101 明；ares-gate enter OK；tested=0（Ares+0x57C70 是哈希查找，key 需修正）"
+   "stock_inst09": "Ares/Phobos 未加载；迷雾采样 40 = 2 蔽 38 明；玩家超武清单读出 12 项（HouseClass+0x254；action 0..11，均未充能）",
+   "mo_live_menu": "Ares=0x6BAC0000 Phobos=0x5ACF0000；迷雾采样 104 = 3 蔽 101 明；Ares 目标闸直调 tested=135 类型 / differ=62 / blockedPairs=62（雾格 0x7F=拒、明格 0x7E=准，62/62 无反例）"
   },
   "pitfalls": [
    "Ares+0x57C70 是 __thiscall（表地址在 ECX），按 __cdecl 调会崩",
    "该函数入口是 FNV-1a 哈希 → 第二参数是 key 不是数组下标"
-  ]
+  ],
+  "verified_keys": {
+   "swtype_array": "*(void***)0xA8E334（元素 = SuperWeaponTypeClass*，索引 = 侧栏超武槽位）",
+   "swtype_ext_fetch": "Ares+0x57C70（__thiscall：表在 ECX= Ares+0xC1C54，key = SuperWeaponTypeClass*；返回 ext，ext[0] == key）",
+   "gate": "Ares+0x33EB0(ext, packedCell) → 0x7F=拒绝(有雾) / 0x7E=允许(可见)",
+   "engine_primitive": "0x586360 尾部：test byte [eax+0x12C],8 / jne → xor al,al（有雾→0）；否则 mov al,1（可见→1）",
+   "inhibitor_handler": "Ares+0x6D900 = 干扰判定（ext+0x480=SW.Inhibitors 列表，需敌方存活 techno；经动作处理器 vtable 由光标闸链调用）"
+  }
  }
 }

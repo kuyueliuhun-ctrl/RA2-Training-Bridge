@@ -608,29 +608,44 @@ static void SwFireTestTick()
             int packedSh  = (shX & 0xFFFF) | ((shY & 0xFFFF) << 16);
             int packedVis = (visX & 0xFFFF) | ((visY & 0xFFFF) << 16);
             LogFmt("swtest: ares-gate enter (ares=%p fetch=%p gate=%p table=%p)", (void*)ares, (void*)fetch, (void*)gate, table);
-            int tested = 0, diff = 0;
-            for (unsigned int idx = 0; idx < 24; ++idx)   // 只取前若干个（Ares 的取 ext 无越界检查，越界会直接崩）
+            // key 不是小整数：Ares+0x57C70 的入参是 SuperWeaponTypeClass*（FNV-1a 哈希键）。
+            // 引擎的超武类型数组：Ares 里写的是 *(uint*)(_DAT_00a8e334 + idx*4)，两种解读都试，取有结果的那个。
+            int tested = 0, diff = 0, blockedPairs = 0;   // blockedPairs: 有雾格 0x7F(拒) + 可见格 0x7E(准)
+            for (int variant = 0; variant < 2 && tested == 0; ++variant)
             {
-                void* ext = fetch(table, idx);
-                if (!ext || IsBadReadPtr(ext, 8)) continue;
-                void* type = *reinterpret_cast<void**>(ext);
-                if (!SwPtrPlausible(type)) continue;
-                int act = *reinterpret_cast<int*>(reinterpret_cast<unsigned char*>(type) + 0xB4);
-                if (act < 0 || act > 64) continue;                 // 索引越界/无效类型：跳过，避免 Ares 处理表越界
-                ++tested;
-                char aSh  = gate(ext, packedSh);
-                char aVis = gate(ext, packedVis);
-                if (tested <= 8)
-                    LogFmt("swtest: ares-gate swtype[%u] action=%d shroudedCell->0x%02X visibleCell->0x%02X", idx, act, (unsigned char)aSh, (unsigned char)aVis);
-                if (aSh != aVis)
+                void** arr = (variant == 0)
+                    ? *reinterpret_cast<void***>(0xA8E334u)
+                    : reinterpret_cast<void**>(0xA8E334u);
+                if (!arr || IsBadReadPtr(arr, 16)) continue;
+                LogFmt("swtest: swtype-array variant%d base=%p sw[0]=%p sw[1]=%p", variant, (void*)arr,
+                       (void*)(variant == 0 ? arr[0] : reinterpret_cast<void**>(arr)[0]),
+                       (void*)(variant == 0 ? arr[1] : reinterpret_cast<void**>(arr)[1]));
+                for (unsigned int idx = 0; idx < 200; ++idx)
                 {
-                    ++diff;
-                    if (diff <= 12)
-                        LogFmt("swtest: ares-gate swtype[%u] shroudedCell(%d,%d)->0x%02X  visibleCell(%d,%d)->0x%02X",
-                               idx, shX, shY, (unsigned char)aSh, visX, visY, (unsigned char)aVis);
+                    if (IsBadReadPtr(arr + idx, 4)) break;
+                    void* key = arr[idx];
+                    if (!SwPtrPlausible(key)) continue;
+                    int act0 = *reinterpret_cast<int*>(reinterpret_cast<unsigned char*>(key) + 0xB4);
+                    if (act0 < 0 || act0 > 64) continue;
+                    void* ext = fetch(table, reinterpret_cast<unsigned int>(key));
+                    if (!ext || IsBadReadPtr(ext, 8)) continue;
+                    if (*reinterpret_cast<void**>(ext) != key) continue;   // 强校验：ext 首字段 = 类型指针
+                    ++tested;
+                    char aSh  = gate(ext, packedSh);
+                    char aVis = gate(ext, packedVis);
+                    if (tested <= 8)
+                        LogFmt("swtest: ares-gate swtype[%u] action=%d shroudedCell->0x%02X visibleCell->0x%02X", idx, act0, (unsigned char)aSh, (unsigned char)aVis);
+                    if (aSh == 0x7F && aVis == 0x7E) ++blockedPairs;
+                    if (aSh != aVis)
+                    {
+                        ++diff;
+                        if (diff <= 12)
+                            LogFmt("swtest: ares-gate swtype[%u] action=%d shroudedCell(%d,%d)->0x%02X  visibleCell(%d,%d)->0x%02X",
+                                   idx, act0, shX, shY, (unsigned char)aSh, visX, visY, (unsigned char)aVis);
+                    }
                 }
             }
-            LogFmt("swtest: ares-gate tested=%d types, %d differ (shrouded vs visible)", tested, diff);
+            LogFmt("swtest: ares-gate tested=%d types, differ=%d, blockedPairs=%d (引擎 0x586360: 位3=1→回0=有雾; Ares 闸 0x7F=拒/0x7E=准)", tested, diff, blockedPairs);
         }
         else
         {

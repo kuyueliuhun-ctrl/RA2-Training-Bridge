@@ -75,7 +75,8 @@
 | `.local/mo_sw/sw_restrictions.json` | **MO 超武限制实值**：161 类型 / 154 受限段（95 `FireIntoShroud`、96 `Inhibitors`、20 `Designators`…）/ 58 个带 `InhibitorRange`、`DesignatorRange` 的对象 |
 | `.local/ares_strxref.txt` / `ares_gate.txt` / `ares_shroudtest.txt` / `ares_exports.txt` | Ares.dll 反编译证据：`SWTypeExt::LoadFromINI` 0x10033370、迷雾闸 0x10033EB0、跳板 0x10026980→`MapClass::IsLocationShrouded`、1377 条导出名 |
 | `.local/ghidra_shroud.txt` / `.local/ghidra_sw_api.txt` | 引擎侧：`MapClass::IsLocationShrouded` 0x586360、`CellClass::IsShrouded` 0x487950、`SuperClass::ClickFire/Launch/CanFire/Grant` |
-| `.local/evidence/swfire_*.log` | 运行时自测日志（原版 inst09 / MO 活目录）；`RA_r.ini.bak` = MO 配置备份 |
+| `.local/evidence/swfire_*.log` / `swfire_mo_final.log` | 运行时自测日志（原版 inst09 / MO 活目录；final = 已验证的 62/62 结果）；`RA_r.ini.bak` = MO 配置备份 |
+| `.local/ares_inhib.txt` | `Ares+0x6D900`（干扰判定）+ `Ares+0x6CD50`（动作处理器调用点）反编译证据 |
 | `ghidra_proj/` | Ghidra 分析工程（program `RA_r:/gamemd.exe`，已 gitignore） |
 
 ## 6. 关键地址表（可复用）
@@ -119,6 +120,7 @@
 - **触发器语法**：动作 = 种类 + 6 参数 + 1 尾标记（8 字段，1511 条 100% 正好用完）；事件 = 种类 + 2 参数（3 字段）。
 - **关联机制**：引擎按键逐个装载触发器并就地读其 `[Events]`/`[Actions]`；无同名键的记录是编辑器死数据（游戏不读）。
 - **目标模型**：1070 个目标 / 476 个带解锁边 / 64 个纯文字叙事标记；叙事型目标的完成由**其他**触发器的 `EVA_ObjectiveComplete` 等宣布。
+- **MO 超武非法**（2026-10-14 实测）：`SW.FireIntoShroud=no` 的拒绝发生在**光标/Action 层**——Ares 闸 `+0x33EB0` 调 `MapClass::IsLocationShrouded`(0x586360)，有雾格返回 Action **0x7F（拒）**、可见格 **0x7E（准）**；MO 活目录实测 135 个类型里 62 个有差异、62/62 同向。干扰判定（`SW.Inhibitors`）在同一条光标链的动作处理器里（`Ares+0x6D900`，查 `ext+0x480`），不在 `ClickFire`/`Launch`。
 - **`expandmo99.mix`**：索引被混淆（8/12/16 字节 × 6 种字段序 + 铺满评分 + 尾部索引 + 内容锚定全部排除），内容可明文扫描但成员边界未知。
 
 ## 8. 已知缺口 / 下一步候选
@@ -129,5 +131,5 @@
 4. 触发器参数角色的精修（用已反编译的参数模式 switch + `GetMode` 表）；
 5. **虚表恢复**（该 exe 结构性 RTTI 已剥离）：`.rdata` 扫连续代码指针数组 + `构造函数写 vtable` 的交叉引用聚类 → 解锁 32 个 `Mission_*` / `ClickedEvent` / `ClickedMission` 的逐个反编译；
 6. `MEGAMISSION`(0x4) 的执行/校验入口（层 A → 层 B 的落点）；
-7. **MO 超武非法**：实值已导出（`expandmo99.mix` 明文扫描 → `.local/mo_sw/sw_restrictions.json`；95 个 `FireIntoShroud` / 96 个 `Inhibitors`）；迷雾闸已定案（Ares+0x33EB0 → `MapClass::IsLocationShrouded` 0x586360，拦在光标层）。**剩余**：`Ares+0x57C70` 传正确 key 完成「雾格 vs 明格」Action 对照（现为哈希查找、索引无效返回空）、手动开火路径的干扰主闸、MO 进对局的干扰区实测（需提权会话）；
+7. **MO 超武非法**：✅ 已闭环——实值导出（161 类型 / 95 `FireIntoShroud` / 96 `Inhibitors` / 58 干扰源对象）+ 迷雾闸运行时实测（`tested=135` / `differ=62` / `blockedPairs=62`：雾格 0x7F 拒、明格 0x7E 准）+ 干扰判定点定位（`Ares+0x6D900`，查 `ext+0x480`）。**剩余（超出 4 步）**：带干扰建筑的实局复跑、`ClickFire` 实测（需已充能超武 + 进对局）；
 8. 虚函数（`ObjectClass::CanBeSold/CanBeRepaired`、`TechnoClass::CanDeploySlashUnload`、手动开火主闸）逐个定位。
