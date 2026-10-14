@@ -13,6 +13,33 @@ py -3 tools/mo_triggers.py 'E:\Mental Omega\MapsMO\Cooperative\coop_scyber.map' 
 
 已内置两张图的产物：`.local/reports/trig_coop_scyber.md`（167 触发器 / 184 事件 / 662 动作）、`.local/reports/trig_GuardPremier.md`。
 
+## 输出（多地图）
+
+```powershell
+# 单图：Markdown / JSON
+py -3 tools/mo_triggers.py <地图> --out 报告.md --json 数据.json
+
+# 多图：每图一个 CSV + 一个大 JSON（含所有地图的所有触发器）
+py -3 tools/mo_triggers.py --all 'E:\Mental Omega\MapsMO' '.local\reports\mix97' `
+     --csv-dir '.local\triggers\csv' --json-all '.local\triggers\all_triggers.json'
+```
+
+当前产物（2026-10-14）：**825 张地图 → 825 个 CSV + 合并 JSON（21.5 MB / 12000 个触发器）**，约 59 秒。
+分类统计：胜利相关 61 条、失败相关 54 条、威胁/敌对 4134 条（按地图-触发器计）。
+
+**CSV 列**：`map, trigger_id, trigger_name, house, category, conditions_zh, conditions_en, effects_zh, effects_en`（UTF-8 BOM，Excel 直开；多条件/多效果用 ` | ` 连接）。
+**JSON 结构**：`{generated_from: N, maps: [{file, path, summary, triggers: [{id, name, house, flags, conditions[], effects[], tags[], categories[], extra[]}]}]}`，
+其中每个 condition/effect 含 `{kind, en, zh, params[], nl}`——`nl` 是已经渲染好的人话参数串。
+
+## 参数语义（怎么做出来的）
+
+两层：**角色优先 + 名称反查**。
+
+1. 角色表（`ROLE` / `EVENT_ROLE`）给出"第几个参数是什么"（小队 / 路径点 / 触发器 / 标签 / 全局变量号 / 分钟 / 金额 …）；
+2. 名称反查用**地图自己**的 `[TeamTypes]/[TaskForces]/[ScriptTypes]/[Tags]/[Triggers]/[Countries]/[Waypoints]/[VariableNames]`，
+   把裸 ID 变成 `小队 XXX` / `触发器 [SET]Allied With Prisoner`；反查**只对引用类标签生效**（路径点/变量号这类不做名称反查，避免把"10 分钟"误标成"路径点 10"）。
+3. 没有角色、也不像引用的参数原样输出——宁可裸数字，也不编造语义。
+
 ## 地图 INI 里触发器的真实格式（本次逆向确认，写工具别再猜）
 
 ```ini
@@ -28,7 +55,10 @@ py -3 tools/mo_triggers.py 'E:\Mental Omega\MapsMO\Cooperative\coop_scyber.map' 
 ```
 
 - **触发器 ↔ 事件/动作靠 ID 关联**（同一 `01000003` 键），不是靠行内列表。
-- 动作每条固定 **种类 + 6 参数**，后跟分隔符 `A`/`U`；事件每条固定 **种类 + 3 参数**。
+- **动作每条 = 8 个字段：种类 + 6 参数 + 1 个尾标记（`A`/`U` 之类）**——这是实证结论：5 张战役图共 1511 条动作，
+  按 8 字段切分**全部正好用完（0 失败）**，按 7 字段则每图失败 2~11 条。尾标记不算参数。
+- **事件每条 = 3 个字段：种类 + 2 参数**——5 张图 99%+ 正好用完（余下是带尾巴的异常行，工具会收集到 `extra` 而不丢弃）。
+- 早期的"4 字段事件 / 7 字段动作"是错的，会让长列表整体错位（表现为 `空动作 None 参数 HK,4,…`），已修。
 - `[Tags]` 形如 `01000004=0,[tag 名],01000003`（标签 → 触发器）。
 - ⚠ **坑**：YR 地图的 INI 是**分块交错**存储的，`[Actions]` 可能出现在 `[Basic]` 之前 → 解析必须**全文扫描**，从某个段落起点开始会丢掉整段（本工具已修）。
 

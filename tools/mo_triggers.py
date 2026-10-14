@@ -111,22 +111,40 @@ ACTION = {
  0x8F:('Retint green','绿移'), 0x90:('Retint blue','蓝移'), 0x91:('Jump camera home','镜头回基地'),
 }
 
-GOOD = {0x01,0x0F,0x43}
-BAD = {0x02,0x44,0x45}
-THREAT = {0x04,0x07,0x50,0x5A,0x5E,0x5F,0x60,0x66,0x6B,0x77,0x78,0x79,0x7A,0x7B,0x3A,0x6D,0x3F,0x2A,0x5B}
+GOOD = {0x01, 0x0F, 0x43}
+BAD = {0x02, 0x44, 0x45}
+THREAT = {0x04, 0x07, 0x50, 0x5A, 0x5E, 0x5F, 0x60, 0x66, 0x6B, 0x77, 0x78, 0x79, 0x7A,
+          0x7B, 0x3A, 0x6D, 0x3F, 0x2A, 0x5B, 0x80, 0x09}
 
-def classify(kinds):
-    out = []
-    if kinds & GOOD: out.append(('胜利相关','win'))
-    if kinds & BAD: out.append(('失败相关','lose'))
-    if kinds & THREAT: out.append(('威胁/敌对','threat'))
-    if not (kinds & (GOOD|BAD|THREAT)): out.append(('无直接胜负影响','neutral'))
-    return out
+# 动作参数的角色提示（按 YR 语义；不确定的留空，由值反查补足）
+ROLE = {
+ 0x04: ('小队', '路径点'), 0x05: ('小队',), 0x06: (), 0x07: ('路径点', '小队'),
+ 0x0A: ('影片名',), 0x0B: ('文本键',), 0x0C: ('触发器',), 0x0E: ('阵营',),
+ 0x10: (), 0x11: ('路径点',), 0x13: ('音效名',), 0x14: ('音乐主题',), 0x15: ('语音名',),
+ 0x16: ('触发器',), 0x17: ('时间',), 0x1B: ('时间',), 0x1C: ('全局变量号', '值'), 0x1D: ('全局变量号',),
+ 0x22: ('超级武器',), 0x23: ('标签',), 0x25: ('阵营',), 0x26: ('阵营',),
+ 0x29: ('路径点', '动画'), 0x2A: ('路径点',), 0x35: ('触发器',), 0x36: ('触发器',),
+ 0x38: ('局部变量号', '值'), 0x39: ('局部变量号',), 0x46: ('标签',), 0x50: ('路径点', '小队'),
+ 0x28: ('路径点', '路径点', '路径点', '路径点'), 0x30: ('路径点',), 0x12: ('路径点',), 0x65: ('路径点',),
+ 0x53: ('分组号',), 0x54: ('分组号',), 0x63: ('路径点', '音效名'), 0x67: ('文本键',),
+ 0x68: ('小队',), 0x6B: ('小队', '路径点'), 0x6C: ('箱子类型',), 0x6D: ('阵营',),
+ 0x70: ('路径点',), 0x7D: ('建筑类型',), 0x83: ('建筑类型',), 0x84: ('超级武器', '时间'),
+ 0x87: ('格坐标',), 0x89: ('格坐标',), 0x8C: ('格坐标',),
+}
+EVENT_ROLE = {
+ 0x01: ('路径点',), 0x02: ('阵营',), 0x03: ('阵营',), 0x06: (), 0x07: (), 0x0C: ('金额',),
+ 0x0D: ('分钟',), 0x01: ('阵营', '路径点'), 0x0E: (), 0x0F: ('数量',), 0x10: ('数量',), 0x13: ('建筑类型',),
+ 0x14: ('单位类型',), 0x15: ('步兵类型',), 0x16: ('飞行器类型',), 0x17: ('小队',),
+ 0x18: ('路径点',), 0x19: ('行号',), 0x1A: ('列号',), 0x1B: ('全局变量号',), 0x1C: ('全局变量号',),
+ 0x22: ('路径点',), 0x24: ('局部变量号',), 0x25: ('局部变量号',), 0x2C: ('阵营',),
+ 0x33: ('延迟',), 0x34: ('金额',), 0x3B: ('路径点',), 0x3C: ('对象类型',), 0x3D: ('对象类型',),
+}
+
+EVENT_FIELDS = 3      # 实证：种类 + 2 参数（5 张图 99%+ 正好用完）
+ACTION_FIELDS = 8     # 实证：种类 + 7 参数，无分隔符（5 张图 100% 正好用完）
 
 def parse_ini_text(path):
-    raw = open(path,'rb').read()
-    # 注意：YR 地图的 INI 是分块交错存储的，[Actions] 可能出现在 [Basic] 之前，
-    # 所以必须全文扫描，不能从某个段落起点开始。
+    raw = open(path, 'rb').read()
     if not any(mk in raw for mk in (b'[Basic]', b'[Map]', b'[Triggers]')):
         raise SystemExit('未找到地图 INI 段（[Basic]/[Map]/[Triggers]）')
     lines, cur = [], b''
@@ -147,7 +165,7 @@ def parse_sections(lines):
         if m:
             cur = m.group(1); secs.setdefault(cur, []); continue
         if cur and '=' in s and not s.startswith(';'):
-            k, v = s.split('=',1); secs[cur].append((k.strip(), v.strip()))
+            k, v = s.split('=', 1); secs[cur].append((k.strip(), v.strip()))
     return secs
 
 def to_list(secs, name):
@@ -156,7 +174,57 @@ def to_list(secs, name):
         out[int(k) if k.isdigit() else k] = v
     return out
 
-def parse_list(secs, name, per_entry, has_term):
+def build_labels(secs):
+    """用地图自身的表，把裸 ID 变成人类可读的名字。值为 (文本, 类别)。"""
+    lab = {}
+    def add(sec, what, namefield, kind):
+        for k, v in secs.get(sec, []):
+            parts = [p.strip() for p in v.split(',')]
+            nm = parts[namefield] if len(parts) > namefield else ''
+            if k.isdigit() and nm and int(k) not in lab:
+                lab[int(k)] = ('%s %s' % (what, nm), kind)
+    add('TeamTypes', '小队', 1, 'ref')
+    add('TaskForces', '特遣队', 1, 'ref')
+    add('ScriptTypes', '脚本', 1, 'ref')
+    add('Tags', '标签', 1, 'ref')
+    add('Triggers', '触发器', 2, 'ref')
+    add('Countries', '阵营', 1, 'ref')
+    add('Houses', '阵营', 1, 'ref')
+    for k, v in secs.get('Waypoints', []):
+        if k.isdigit() and int(k) not in lab:
+            lab[int(k)] = ('路径点 %s' % k, 'waypoint')
+    for k, v in secs.get('VariableNames', []):
+        parts = [p.strip() for p in v.split(',')]
+        if k.isdigit() and parts and parts[-1] and int(k) not in lab:
+            lab[int(k)] = ('变量 %s' % parts[-1], 'var')
+    return lab
+
+# 这些角色期待"名称型"取值（会去地图表里反查名字）；其余角色是字面量，不做反查
+NAME_ROLES = {'小队', '特遣队', '脚本', '标签', '触发器', '阵营', '超级武器',
+              '建筑类型', '单位类型', '步兵类型', '飞行器类型', '对象类型',
+              '影片名', '语音名', '音效名', '音乐主题', '动画', '文本键'}
+
+def describe(p, roles, labels, skip_zeros=True):
+    """把参数渲染成人话：角色优先；只有无角色时才做值反查，且仅反查"看起来像引用"的大 ID。"""
+    out = []
+    for i, tok in enumerate(p):
+        if not tok: continue
+        if skip_zeros and tok in ('0', '-1', ''): continue
+        role = roles[i] if roles and i < len(roles) else None
+        if role:
+            if role in NAME_ROLES and tok.isdigit() and int(tok) in labels \
+                    and labels[int(tok)][1] == 'ref':
+                out.append('%s=%s' % (role, labels[int(tok)][0]))
+            else:
+                out.append('%s %s' % (role, tok))
+            continue
+        if tok.isdigit() and int(tok) >= 100000 and int(tok) in labels:
+            out.append(labels[int(tok)][0])
+        else:
+            out.append(tok)
+    return '，'.join(out)
+
+def parse_entries(secs, name, per):
     out = {}
     for k, v in secs.get(name, []):
         f = [x.strip() for x in v.split(',')]
@@ -166,69 +234,143 @@ def parse_list(secs, name, per_entry, has_term):
         i, cur = 1, []
         for _ in range(n):
             if i >= len(f): break
-            cur.append(f[i:i+per_entry]); i += per_entry
-            if has_term and i < len(f) and f[i] in ('A','U'): i += 1
-        out[int(k) if k.isdigit() else k] = cur
+            cur.append(f[i:i+per]); i += per
+        out[int(k) if k.isdigit() else k] = (cur, f[i:])   # (条目, 尾巴)
+    return out
+
+def classify(kinds):
+    out = []
+    if kinds & GOOD: out.append(('胜利相关', 'win'))
+    if kinds & BAD: out.append(('失败相关', 'lose'))
+    if kinds & THREAT: out.append(('威胁/敌对', 'threat'))
+    if not (kinds & (GOOD | BAD | THREAT)): out.append(('无直接胜负影响', 'neutral'))
     return out
 
 def render(path):
     secs = parse_sections(parse_ini_text(path))
     trig = to_list(secs, 'Triggers')
-    ev = parse_list(secs, 'Events', 4, False)
-    ac = parse_list(secs, 'Actions', 7, True)
-    rep = {'file': os.path.basename(path), 'triggers': [], 'summary': {}}
+    ev = parse_entries(secs, 'Events', EVENT_FIELDS)
+    ac = parse_entries(secs, 'Actions', ACTION_FIELDS)
+    labels = build_labels(secs)
+    rep = {'file': os.path.basename(path), 'path': path, 'triggers': [], 'summary': {}}
     for tid in sorted(k for k in trig if isinstance(k, int)):
         parts = [p.strip() for p in trig[tid].split(',')]
         house = parts[0] if parts else ''
         name = parts[2] if len(parts) > 2 else ''
-        t = {'id': tid, 'name': name, 'house': house, 'flags': parts[3:8], 'conditions': [], 'effects': [], 'tags': []}
-        for e in ev.get(tid, []):
+        t = {'id': tid, 'name': name, 'house': house, 'flags': parts[3:8],
+             'conditions': [], 'effects': [], 'tags': [], 'extra': []}
+        evs, evx = ev.get(tid, ([], []))
+        acs, acx = ac.get(tid, ([], []))
+        t['extra'] = [x for x in (evx + acx) if x][:8]
+        for e in evs:
             k = int(e[0]) if e[0].isdigit() else 0
             en, zh = EVENT.get(k, ('Event 0x%X' % k, '事件 0x%X' % k))
-            t['conditions'].append({'kind': k, 'en': en, 'zh': zh, 'params': e[1:]})
-        for a in ac.get(tid, []):
+            t['conditions'].append({'kind': k, 'en': en, 'zh': zh, 'params': e[1:],
+                                    'nl': describe(e[1:], EVENT_ROLE.get(k), labels)})
+        for a in acs:
             k = int(a[0]) if a[0].isdigit() else 0
             en, zh = ACTION.get(k, ('Action 0x%X' % k, '动作 0x%X' % k))
-            t['effects'].append({'kind': k, 'en': en, 'zh': zh, 'params': a[1:]})
-        t['tags'] = [{'zh': z, 'kind': kk} for z, kk in classify({a['kind'] for a in t['effects']})]
+            params = list(a[1:])
+            # 实证：动作条目 = 种类 + 6 参数 + 1 个尾标记（A/U 之类），尾标记不算参数
+            trail = params.pop() if params and len(params[-1]) <= 3 and not params[-1].isdigit() else None
+            t['effects'].append({'kind': k, 'en': en, 'zh': zh, 'params': params, 'trail': trail,
+                                 'nl': describe(params, ROLE.get(k), labels)})
+        t['categories'] = [{'zh': z, 'kind': kk} for z, kk in classify({a['kind'] for a in t['effects']})]
         rep['triggers'].append(t)
-    rep['summary'] = {'triggers': len(rep['triggers']), 'events': sum(len(v) for v in ev.values()),
-                      'actions': sum(len(v) for v in ac.values())}
+    rep['summary'] = {'triggers': len(rep['triggers']),
+                      'events': sum(len(v[0]) for v in ev.values()),
+                      'actions': sum(len(v[0]) for v in ac.values()),
+                      'labels': len(labels)}
     return rep
 
 def to_markdown(rep):
     o = ['# 任务触发器报告 / Mission trigger report', '', '- 文件 / File: `%s`' % rep['file'],
-         '- 触发器 %d / 事件 %d / 动作 %d' % (rep['summary']['triggers'], rep['summary']['events'], rep['summary']['actions']), '']
+         '- 触发器 %d / 事件 %d / 动作 %d / 可解析引用 %d' % (rep['summary']['triggers'],
+         rep['summary']['events'], rep['summary']['actions'], rep['summary']['labels']), '']
     for t in rep['triggers']:
-        badge = ' / '.join(x['zh'] for x in t['tags']) or '-'
+        badge = ' / '.join(x['zh'] for x in t['categories']) or '-'
         o.append('## [%s] %s · 阵营 %s · **%s**' % (t['id'], t['name'], t['house'], badge))
         o.append('')
         if t['conditions']:
             o.append('**触发条件 / Conditions**')
             for c in t['conditions']:
-                p = ','.join([x for x in c['params'][:3] if x and x != '0'])
-                o.append('- %s ／ %s%s' % (c['zh'], c['en'], ('  参数 `%s`' % p) if p else ''))
+                o.append('- %s ／ %s%s' % (c['zh'], c['en'], ('  ' + c['nl']) if c['nl'] else ''))
         else:
             o.append('**触发条件 / Conditions**: 无（开局即评估）')
         o.append('')
         if t['effects']:
             o.append('**触发效果 / Effects**')
             for e in t['effects']:
-                p = ','.join([x for x in e['params'][:6] if x and x != '0'])
-                o.append('- %s ／ %s%s' % (e['zh'], e['en'], ('  参数 `%s`' % p) if p else ''))
+                o.append('- %s ／ %s%s' % (e['zh'], e['en'], ('  ' + e['nl']) if e['nl'] else ''))
         o.append('')
     return chr(10).join(o)
 
+def to_csv_rows(rep):
+    rows = [['map', 'trigger_id', 'trigger_name', 'house', 'category',
+             'conditions_zh', 'conditions_en', 'effects_zh', 'effects_en']]
+    for t in rep['triggers']:
+        rows.append([rep['file'], str(t['id']), t['name'], t['house'],
+                     '/'.join(x['zh'] for x in t['categories']),
+                     ' | '.join((c['zh'] + (' ' + c['nl'] if c['nl'] else '')) for c in t['conditions']),
+                     ' | '.join(c['en'] for c in t['conditions']),
+                     ' | '.join((e['zh'] + (' ' + e['nl'] if e['nl'] else '')) for e in t['effects']),
+                     ' | '.join(e['en'] for e in t['effects'])])
+    return rows
+
+def write_csv(rows, path):
+    import csv
+    with open(path, 'w', encoding='utf-8-sig', newline='') as f:
+        csv.writer(f).writerows(rows)
+
+def collect(targets):
+    files = []
+    for t in targets:
+        if os.path.isdir(t):
+            for dp, dn, fn in os.walk(t):
+                for f in fn:
+                    if f.lower().endswith(('.map', '.ini')): files.append(os.path.join(dp, f))
+        elif any(ch in t for ch in '*?'):
+            import glob as _g; files.extend(_g.glob(t))
+        else: files.append(t)
+    return sorted(set(files))
+
 if __name__ == '__main__':
     ap = argparse.ArgumentParser()
-    ap.add_argument('file'); ap.add_argument('--json', dest='jsonout'); ap.add_argument('--out', dest='out')
+    ap.add_argument('files', nargs='*')
+    ap.add_argument('--all', dest='all_paths', nargs='*', default=[])
+    ap.add_argument('--out', dest='out')
+    ap.add_argument('--json', dest='jsonout')
+    ap.add_argument('--csv-dir', dest='csvdir')
+    ap.add_argument('--json-all', dest='jsonall')
+    ap.add_argument('--md-dir', dest='mddir')
     a = ap.parse_args()
-    rep = render(a.file)
-    md = to_markdown(rep)
-    if a.out:
-        open(a.out, 'w', encoding='utf-8').write(md); print('written ' + a.out)
-    else:
-        sys.stdout.reconfigure(encoding='utf-8'); print(md)
-    if a.jsonout:
-        json.dump(rep, open(a.jsonout, 'w', encoding='utf-8'), ensure_ascii=False, indent=2)
-        print('json ' + a.jsonout)
+    targets = collect(a.files + a.all_paths)
+    if not targets:
+        ap.print_help(); sys.exit(1)
+    reports = []
+    for p in targets:
+        try:
+            rep = render(p)
+        except SystemExit as e:
+            print('跳过 %s: %s' % (os.path.basename(p), e)); continue
+        reports.append(rep)
+        stem = os.path.splitext(os.path.basename(p))[0]
+        if a.mddir:
+            os.makedirs(a.mddir, exist_ok=True)
+            open(os.path.join(a.mddir, stem + '.md'), 'w', encoding='utf-8').write(to_markdown(rep))
+        if a.csvdir:
+            os.makedirs(a.csvdir, exist_ok=True)
+            write_csv(to_csv_rows(rep), os.path.join(a.csvdir, stem + '.csv'))
+        if a.out and len(targets) == 1:
+            open(a.out, 'w', encoding='utf-8').write(to_markdown(rep))
+        if a.jsonout and len(targets) == 1:
+            json.dump(rep, open(a.jsonout, 'w', encoding='utf-8'), ensure_ascii=False, indent=2)
+        print('%-28s 触发器 %4d / 事件 %5d / 动作 %6d' % (stem, rep['summary']['triggers'],
+              rep['summary']['events'], rep['summary']['actions']))
+    if a.jsonall:
+        merged = {'generated_from': len(reports), 'maps': reports}
+        json.dump(merged, open(a.jsonall, 'w', encoding='utf-8'), ensure_ascii=False, indent=1)
+        print('合并 JSON: %s  (%d 张图, %d 个触发器)' % (a.jsonall, len(reports),
+              sum(len(r['triggers']) for r in reports)))
+    if len(targets) == 1 and not any([a.out, a.mddir, a.csvdir, a.jsonout, a.jsonall]):
+        sys.stdout.reconfigure(encoding='utf-8'); print(to_markdown(reports[0]))

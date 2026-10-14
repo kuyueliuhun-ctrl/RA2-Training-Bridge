@@ -18,3 +18,5 @@ __pycache__/
 *.tmp
 # Ghidra 分析工程（体积大，不入库）
 ghidra_proj/
+# 触发器提取产物（可重建，不入库）
+.local/triggers/
