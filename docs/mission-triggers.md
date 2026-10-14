@@ -162,3 +162,36 @@ FUN_00686b20（任务 INI 装载器，0x68xxxx 段；同时读 Briefing 等场�
 
 - 反编译文本：`.local/ghidra_funcs.txt`（`DumpFuncs.java` 已扩展为输出**调用者/被调用者**列表 + 反编译）
 - 工程：`ghidra_proj`（program `RA_r:/gamemd.exe`）
+
+### 机制定案：按“键”绑定（2026-10-14 第二轮）
+
+证据链（全部可复查）：
+
+1. **段名表** `0x7F58C8` 起依次指向 `"Triggers"`(0x844A3C) / `"Actions"`(0x844A34) / `"Events"`(0x844A2C)——三段由同一装载器读取。
+2. `FUN_007275d0`：`FUN_00526960(段)` 取条数 → `FUN_00526cc0(段, i)` **按序号取键** → `FUN_00726c80(键)` 即 `TriggerTypeClass(key)`。
+3. `0x7274E2` 起的装载循环：
+   ```
+   push 0x58            ; sizeof(TEventClass) = 88
+   call 0x7C8E17        ; operator new
+   call 0x71E6A0        ; TEventClass 构造
+   call 0x71F4E0        ; TEventClass::LoadFromINI —— 就地读该触发器自己的事件
+   mov [esi+0x28], edx  ; 挂进链表 (NextEvent)
+   jne 0x7274E2         ; 循环 edi 次（条数）
+   ```
+
+**结论**：引擎的关联方式 = **按 `[Triggers]` 的键逐个装载，并就地读取该键在 `[Events]`/`[Actions]` 下的记录**——
+与 `tools/mo_triggers.py` 现用的"同名 ID 关联"**一致**。
+
+由此推出两件重要事实：
+
+- 地图里 `[Events]`/`[Actions]` 存在、但 `[Triggers]` 无同名键的那些记录（例如 `82977534` 的 `01000012` 等 132 条），
+  **游戏根本不会读**——它们是编辑器残留的死数据，工具把它们收进 `extra` 是正确的处理。
+- 因此标为 `text_only` 的目标触发器**确实没有条件与效果**：它们是**叙事标记**，
+  真正的完成逻辑写在**其他**触发器上（典型是 `EVA_ObjectiveComplete` + `mission:obj*` 文本键）。
+  这也解释了为什么这类目标的 `unlocked_by` 为空——它们的"状态"由叙述层驱动，不由 `EnableTrigger` 驱动。
+
+### 对训练的直接含义
+
+叙事型目标的进度信号**不能**从目标触发器自身取，而应从"**别人宣布它完成**"的触发器上取：
+即抓所有效果里带 `EVA_ObjectiveComplete` / `EVA_NewMissionObjective` / 文本键含 `obj` 的触发器，
+把它们与目标名字做**文本层面的对应**（如 `[Ob2]` ↔ `mission:objc`）。这是下一步可实现的改进。
