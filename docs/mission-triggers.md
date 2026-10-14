@@ -127,3 +127,38 @@ JSON 的 `objectives[]` 携带以上全部字段，Markdown 多出「目标流�
 1. **静态目标清单**：本工具给出的 `胜利相关` / `失败相关` 触发器就是奖励与惩罚的候选锚点。
 2. **运行时判定**：`TriggerClass::Array`（`0xA8EAE8`）里每个实例有 `OccuredEvents` 位图与 `Enabled` 标志——按 ID/类型名对应到上表即可判断"本条已触发"；或用实体目录（`yr_catalog.txt`，带类型哈希）观察目标建筑存亡（例：`SHEART` 的 `907263657 Soviet Nanocentrifuge`，1→0 即摧毁）。
 3. **当前缺口**：战役地图（如 `SHEART.MAP`）打包在 MIX 里，尚未接入本工具；散图（`MapsMO\Standard|Challenge|Cooperative|Defend`，共 1600+ 张）已可直接解析。补齐方式：写 MIX 读取器（`ra2md.mix` 头 `0x00030000`，索引条目格式待最终确认）或用运行时 dump 落盘成 INI 再喂本工具。
+
+## 目标关联机制的逆向进度（2026-10-14）
+
+### 已确立的调用链
+
+```
+FUN_00686b20（任务 INI 装载器，0x68xxxx 段；同时读 Briefing 等场景字段）
+   └── TriggerTypeClass::LoadFromINIList  (0x7275D0, 197 字节)   ← 读 [Triggers]
+         调用 operator_new / TriggerTypeClass 构造 (0x726C80)
+         并在其邻域内（0x7274FF 处）调用 TEventClass::LoadFromINI (0x71F4E0)
+=> **events/actions 的记录是在“装载某个触发器类型”的过程中被读取的**，
+   也就是说绑定发生在 LoadFromINIList 内部，而不是另一遍独立的遍历。
+```
+
+### 观察到的证据
+
+- `TEventClass::LoadFromINI` (0x71F4E0, 208 字节) 的**唯一调用者**位于 `0x7274FF`——落在 `0x7275D0` 的函数体内；
+  ⇒ 事件/动作按“正在装载的那个触发器”就地读取。
+- `TriggerTypeClass::FindByNameOrID (0x727120, 97 字节)` 存在（按名字或 ID 查触发器），
+  被 `TActionClass` 侧（`FindHouseByIndex` 等）使用，说明**运行时引用是“名字或 ID”**。
+- `FUN_00686b20` 中未直接出现 `Triggers`/`Events`/`Actions` 字符串字面量（`0x83E0B2/0x844A2C/0x844A34`），
+  段名应来自其调用者或更早构造的常量。
+
+### 仍需确认（下一步）
+
+1. `0x7275D0` 内部如何取键、如何决定"这条 Events/Actions 记录属于哪个触发器"——
+   若为同名 ID，则部分 MO 地图（如 `82977534`，仅 40/115 可关联）的孤儿记录另有来源（疑为编辑器残留）；
+   若为按序/按索引，则工具需要改成按顺序绑定。
+2. `FUN_00686b20` 的完整反编译（18.5 KB 文本）里定位 `[Events]`/`[Actions]` 段的读取点，
+   以确认它们是否与 `[Triggers]` 在同一遍循环中处理。
+
+### 产物
+
+- 反编译文本：`.local/ghidra_funcs.txt`（`DumpFuncs.java` 已扩展为输出**调用者/被调用者**列表 + 反编译）
+- 工程：`ghidra_proj`（program `RA_r:/gamemd.exe`）

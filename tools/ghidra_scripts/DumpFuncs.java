@@ -3,6 +3,7 @@ import ghidra.app.decompiler.DecompInterface;
 import ghidra.app.decompiler.DecompileResults;
 import ghidra.program.model.address.Address;
 import ghidra.program.model.listing.Function;
+import ghidra.program.model.symbol.Reference;
 import java.nio.file.*;
 
 public class DumpFuncs extends GhidraScript {
@@ -19,9 +20,26 @@ public class DumpFuncs extends GhidraScript {
             if (f == null) f = getFunctionContaining(ad);
             sb.append("===== ").append(a).append(" =====\n");
             if (f == null) { sb.append("(未定义函数)\n\n"); continue; }
-            sb.append("name: ").append(f.getName()).append("   entry: ").append(f.getEntryPoint()).append("   size: ").append(f.getBody().getNumAddresses()).append("\n");
-            DecompileResults r = di.decompileFunction(f, 90, monitor);
-            if (r != null && r.decompileCompleted()) sb.append(r.getDecompiledFunction().getC());
+            sb.append("name: ").append(f.getName()).append("   entry: ").append(f.getEntryPoint())
+              .append("   size: ").append(f.getBody().getNumAddresses()).append("\n");
+            sb.append("[调用者 callers]\n");
+            int n = 0;
+            for (Reference r : getReferencesTo(f.getEntryPoint())) {
+                if (!r.getReferenceType().isCall() && !r.getReferenceType().isJump()) continue;
+                Function cf = getFunctionContaining(r.getFromAddress());
+                sb.append("   <- ").append(r.getFromAddress()).append("  ")
+                  .append(cf == null ? "(?) " : cf.getName() + " @" + cf.getEntryPoint()).append("\n");
+                if (++n > 12) { sb.append("   ...\n"); break; }
+            }
+            sb.append("[被调用 callees]\n");
+            n = 0;
+            for (Function c : f.getCalledFunctions(monitor)) {
+                sb.append("   -> ").append(c.getName()).append(" @").append(c.getEntryPoint()).append("\n");
+                if (++n > 14) { sb.append("   ...\n"); break; }
+            }
+            DecompileResults res = di.decompileFunction(f, 90, monitor);
+            sb.append("[反编译]\n");
+            if (res != null && res.decompileCompleted()) sb.append(res.getDecompiledFunction().getC());
             else sb.append("(反编译失败)");
             sb.append("\n\n");
         }
