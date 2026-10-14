@@ -11,6 +11,7 @@
 | `tools/mo_triggers.py` | **触发器扒取器**：地图 INI → 双语自然语言（条件/效果）+ 分类（胜利/失败/威胁/目标）+ 目标依赖图；支持单图 MD/JSON 与多图 CSV / 合并大 JSON | ✅ 实测 825 图 / 12000 触发器 |
 | `tools/mix_reader.py` | **MIX 归档读取器**：索引自证解析（候选起点×字段序 + 成员互不重叠）、按名/按内容查找、导出（含 deflate 尝试） | ✅ 5 个包可用；3 个加密索引包待解 |
 | `tools/ghidra_scripts/DumpFuncs.java` | **批量反编译脚本**：喂地址 → 输出调用者/被调用者 + 反编译 C 代码 | ✅ 已完成 |
+| `tools/pause_latency.py` | **暂停/恢复往返延迟测量**：写控制块 → 轮询 `frames_ran`/`current_frame` 判定“真的停/动”，多轮输出 min/中位/max | 🆕 |
 | `tools/yr_observe.py` | 读游戏共享内存观测块（帧号/实体目录/控制） | 既有 |
 | `tools/yr_control.py` / `yr_cmd.py` / `yr_launch.py` / `yr_stop.py` | 观测块写入、命令投递、启动、停止 | 既有 |
 | `tools/gen_patches.py` | 由补丁表生成 `patches.generated.h` | 既有 |
@@ -21,7 +22,7 @@
 
 | 文件 | 内容 |
 |---|---|
-| `yr_hook.cpp`（80 KB） | 注入 DLL 主体。功能键（`RA_r.ini` 的 `[Settings]`）：`Headless`、`HideUntilMatch`、`SkipRender`、`SkipLoadingScreen`、`MuteAll`、**`ForceGameSpeed`**、**`DumpScenario`**、`ObsFilter`、`Seed` |
+| `yr_hook.cpp`（80 KB） | 注入 DLL 主体。功能键（`RA_r.ini` 的 `[Settings]`）：`Headless`、`HideUntilMatch`、`SkipRender`、`SkipLoadingScreen`、`MuteAll`、**`ForceGameSpeed`**、**`DumpScenario`**、`ObsFilter`、`Seed`、**`PauseEngineMode`**、**`PauseTest`** / `PauseTestHoldMs` |
 | `patches.generated.h` | 生成式补丁表（含 MO/原版双签名校验） |
 | `build.ps1` | 构建脚本（`CL_EXIT=0` 即成功） |
 
@@ -29,7 +30,8 @@
 
 - **速度可传参**：每帧强制 `GameOptionsClass::GameSpeed`（绝对地址 **`0xA8EB60`**），日志给出 `GameSpeed was N -> forced M` 直证；
 - **任务信息读取**：`ScenarioClass::Instance`（指针地址 **`0xA8B230`**）按偏移取 `FileName +0x125C`、`Brief +0x1438`、`Win/Lose +0x143C/+0x1440`、`GlobalVariables +0x1C88`、`LocalVariables +0x248A`、`EndOfGame +0x34AC`；
-- **配置读取两处真 bug 修复**：模块目录绝对路径（不再被同名 `RA_r.ini` 串目录）、加载前先查文件存在性（`CCINIClass::LoadINIFile` 会创建空文件）。
+- **配置读取两处真 bug 修复**：模块目录绝对路径（不再被同名 `RA_r.ini` 串目录）、加载前先查文件存在性（`CCINIClass::LoadINIFile` 会创建空文件）；
+- **引擎暂停可调用 + 自测**：`PauseGame(int 秒)` **0x684060** / `UnpauseGame()` **0x684180**（引用计数在 `ScenarioClass::Instance +0x62C`，主循环 0x55D360 据此跳帧；`0xA8B238` = `SessionClass::MPGameMode`，实测 =5）；新增 `PauseEngineMode` / `PauseTest`；`frames_ran` 改为按引擎暂停态门控（暂停期间不再虚涨，也覆盖脚本/影片/失焦暂停）。详见 [pause.md](pause.md)。
 
 ## 3. 脚本（`scripts/`，本阶段新增）
 
@@ -50,6 +52,7 @@
 | `mission-triggers.md` | 触发器工具：语法实证、输出格式、参数语义分层、目标标记与依赖图、**引擎按"键"绑定的机制定案** | 🆕 |
 | `mix-reader.md` | MIX 格式现状：自证算法、实测成功/失败包、`expandmo99` 攻坚记录与后续路径 | 🆕 |
 | `ghidra-workflow.md` | Ghidra 工作流：路径/命令/坑（工程目录不能以点号开头）、已有产出 | 🆕 |
+| `pause.md` | 引擎暂停：地址与机制、4 个调用点、两种暂停对比、实测耗时（自测 + 训练侧往返 + CPU）与陷阱 | 🆕 |
 | `architecture.md` / `mental-omega.md` / `performance.md` / `roadmap.md` / `tooling.md` | 既有架构/MO 接入/性能/路线/工具总览 | ✏️ 局部更新 |
 
 ## 5. 数据产物（`E:\RA_r\.local\`，已 gitignore，可重建）

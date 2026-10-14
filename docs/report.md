@@ -2,12 +2,13 @@
 
 **日期**：2026-10-14 ｜ **目标**：让原版与 MO 可无窗口、多实例、速度可控地跑起来，并把任务目标/触发器变成训练可读的结构化信号。
 
-## 交付能力（四条）
+## 交付能力（五条）
 
 1. **速度可控**：`GameSpeed` 可按参数强制（战役默认钉死固定档的问题已解决）；
 2. **无窗口 / 无声音 / 无图形多实例**：MO 已接入既有拉起通道，8 实例部署就绪；
 3. **任务与触发器可读**：任务信息（简报/胜负/变量）与地图触发器 → 双语结构化数据；
-4. **Ghidra 反编译工作流**：4.8 MB 的 `gamemd.exe` 全量分析 170 秒，按地址批量反编译秒级返回。
+4. **Ghidra 反编译工作流**：4.8 MB 的 `gamemd.exe` 全量分析 170 秒，按地址批量反编译秒级返回；
+5. **暂停可控**：引擎自带暂停（`PauseGame` 0x684060 / `UnpauseGame` 0x684180，引用计数）已可从训练通道调用，并实测耗时：**暂停 0.4–0.7 ms 生效、取消暂停 0.9–1.8 ms 恢复**。
 
 ## 补丁用法（注入 DLL `yr_hook.dll`）
 
@@ -33,6 +34,8 @@ MO  ：Syringe.exe gamemd.exe -i=Ares.dll -i=Phobos.dll -i=yr_hook.dll --args="g
 | `DumpScenario` | `0` | `1` = 开局打印任务信息（文件名/简报/胜负文本/非零全局·局部变量/EndOfGame）；`2` = 额外把本关事件与动作对象 dump 到 `yr_triggers.log` |
 | `ObsFilter` | `0` | `1` = 观测只给"本机玩家可见"信息（隐藏单位/未探明区域/敌方经济不外泄，**训练默认口径**） |
 | `Seed` | `0` | `>0` = 固定随机种子（确定性对照用） |
+| `PauseEngineMode` | `0` | `1` = 控制通道 `paused=1` 改用**引擎自带暂停**（`ScenarioClass::PauseGame` 0x684060 / `UnpauseGame` 0x684180）；代价：暂停期间单核 74–81%（默认跳帧暂停仅 0.8–2.3%） |
+| `PauseTest` | `0` | `>0` = 自测 N 轮“引擎暂停 + 取消暂停”并把耗时写进 `yr_hook.log`（`PauseTestHoldMs` 控制每轮保持毫秒） |
 
 **3) 读观测**：`py -3 tools\yr_observe.py --instance "<游戏目录>"` —— 读出帧号、实体目录（`类型哈希 数量 名字`）、控制块与玩家可见过滤后的状态。
 
@@ -44,6 +47,9 @@ MO  ：Syringe.exe gamemd.exe -i=Ares.dll -i=Phobos.dll -i=yr_hook.dll --args="g
 # 触发器扒取：单图 Markdown/JSON，或多图批量（每图 CSV + 合并大 JSON）
 py -3 tools\mo_triggers.py <地图> --out 报告.md --json 数据.json
 py -3 tools\mo_triggers.py --all <地图目录...> --csv-dir out\csv --json-all out\all.json
+
+# 暂停/取消暂停往返延迟（训练侧视角：写共享内存 → 实际停/动）
+py -3 tools\pause_latency.py --instance .local\instances\inst09 --cycles 5 --hold-ms 300
 
 # MIX 归档：列表 / 按内容查找 / 导出成员
 py -3 tools\mix_reader.py probe|list|find|extract <mix> [参数]
@@ -59,7 +65,8 @@ py -3 tools\mix_reader.py probe|list|find|extract <mix> [参数]
 - 触发器语法：动作 = 种类 + 6 参数 + 1 尾标记（1511 条 100% 正好用完）、事件 = 种类 + 2 参数；
 - 关联机制：引擎按键逐个装载触发器并就地读其 `[Events]`/`[Actions]`；无同名键的记录是编辑器死数据（游戏不读）；
 - 目标模型：825 张图 / 12000 触发器 / **1070 个任务目标**（476 个带解锁边、64 个纯文字叙事标记）；
-- 任务目标实例：`SHEART`（苏联第 18 关 Heartwork）目标建筑 = `[NANANA]` **Soviet Nanocentrifuge（纳米离心机）**，训练信号 = 实体类型哈希 `907263657` 计数 1→0。
+- 任务目标实例：`SHEART`（苏联第 18 关 Heartwork）目标建筑 = `[NANANA]` **Soviet Nanocentrifuge（纳米离心机）**，训练信号 = 实体类型哈希 `907263657` 计数 1→0；
+- 暂停：引擎暂停调用 **32–52 µs**、**0.4–0.7 ms 生效**；取消暂停 **46–52 µs**、**0.9–1.8 ms 恢复**；训练侧往返 0.12 ms（暂停）/ 0.67–1.9 ms（恢复）；延迟量级 = 一个帧周期（本例 0.205 ms/帧）。
 
 ## 已知缺口
 
@@ -70,4 +77,4 @@ py -3 tools\mix_reader.py probe|list|find|extract <mix> [参数]
 
 `.local/triggers/`（825 个 CSV + 21.5 MB 合并 JSON）、`.local/reports/mix97/`（5 张战役图）、`.local/ghidra_funcs*.txt`（反编译证据）、`ghidra_proj/`（Ghidra 工程）。均可按上面的命令重建。
 
-详见：[inventory.md](inventory.md)（完整清单）、[game-speed.md](game-speed.md)、[mission-triggers.md](mission-triggers.md)、[mission-objectives.md](mission-objectives.md)、[mix-reader.md](mix-reader.md)、[ghidra-workflow.md](ghidra-workflow.md)。
+详见：[pause.md](pause.md)、[inventory.md](inventory.md)（完整清单）、[game-speed.md](game-speed.md)、[mission-triggers.md](mission-triggers.md)、[mission-objectives.md](mission-objectives.md)、[mix-reader.md](mix-reader.md)、[ghidra-workflow.md](ghidra-workflow.md)。

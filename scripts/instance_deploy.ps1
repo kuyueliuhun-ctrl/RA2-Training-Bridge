@@ -27,6 +27,9 @@ param(
   [int]$HideUntilMatch = -1,     # -1 = 保留模板值；1 = 进局前隐藏窗口（进局显示）
   [int]$ForceGameSpeed = -1,     # -1 = 关；0..6 = 每帧把 GameOptionsClass::GameSpeed 钉在该档（战役模式钉档用这个）
   [int]$GameSpeed = -1,          # -1 = 保留模板值；0..6 = 开局写入的 GameSpeed（0 最快）
+  [int]$PauseEngineMode = -1,    # -1 = 保留模板值；1 = 控制通道 paused=1 用引擎真实暂停（0x684060/0x684180）
+  [int]$PauseTest = -1,          # -1 = 保留模板值；>0 = 自测 N 次引擎暂停/取消暂停（耗时写 yr_hook.log）
+  [int]$PauseTestHoldMs = -1,    # -1 = 保留模板值；自测每次暂停保持的墙钟毫秒
   [switch]$KeepMovies,
   [string]$MapSource = 'E:\Mental Omega\spawnmap.ini',
   [string]$SpawnTemplate = 'configs\spawn.default.ini',
@@ -84,6 +87,9 @@ $out = foreach ($line in $tpl) {
   elseif ($HideUntilMatch -ge 0 -and $line -match '^\s*HideUntilMatch\s*=') { 'HideUntilMatch=' + $HideUntilMatch }
   elseif ($line -match '^\s*ForceGameSpeed\s*=') { 'ForceGameSpeed=' + $ForceGameSpeed }
   elseif ($GameSpeed -ge 0 -and $line -match '^\s*GameSpeed\s*=') { 'GameSpeed=' + $GameSpeed }
+  elseif ($PauseEngineMode -ge 0 -and $line -match '^\s*PauseEngineMode\s*=') { 'PauseEngineMode=' + $PauseEngineMode }
+  elseif ($PauseTestHoldMs -ge 0 -and $line -match '^\s*PauseTestHoldMs\s*=') { 'PauseTestHoldMs=' + $PauseTestHoldMs }
+  elseif ($PauseTest -ge 0 -and $line -match '^\s*PauseTest\s*=') { 'PauseTest=' + $PauseTest }
   else { $line }
 }
 # 用 UTF-8 无 BOM：保留模板里的中文注释（游戏只解析键值，注释无所谓），避免写成问号

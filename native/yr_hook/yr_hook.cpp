@@ -401,6 +401,76 @@ static bool g_windowShown = false;   // 进局后只显示一次
 static bool g_windowHidden = false;  // 启动阶段隐藏一次后置位（日志只打一次）
 static int g_hideTick = 0;           // 进局前的复查节流计数
 static unsigned char g_voicesOrig = 1, g_scoresOrig = 1;  // 进局恢复用的原值
+// ---- 引擎自带暂停（ScenarioClass::PauseGame / UnpauseGame，2026-10-14）------------------------
+// 反编译依据（Ghidra 12.1.4；VA = 文件偏移 + 0x400000；原版与 MO 的 .text 逐字节相同）：
+//   TActionClass::Execute（0x6DD8B0）case 0x6E（动作 "Pause game"）：mov ecx,[esi+0x90] → call 0x684060
+//   FUN_00684060（287 B，__fastcall，ECX=时长秒）：Scenario[+0x620]=当前时间、[+0x628]=时长*60、[+0x630]=1
+//        （定时暂停）；随后 Scenario[+0x62C]++ —— 0x62C 是**暂停引用计数**
+//   FUN_00684180（186 B）：Scenario[+0x62C]--，减到 0 才真正恢复（+0x35A2=0、0xA8ED9C=0、修正 +0x614 计时）
+//   主循环 FUN_0055D360（本 DLL 的帧起点钩子就在它入口 0x55D360）：单机模式（0xA8B238==0 或 5）下
+//        若 Scenario[+0x62C] != 0 → 泵消息/绘制后直接 return ⇒ **整帧逻辑被跳过**（这就是引擎的暂停）
+//   另两个调用点：0x53B612（失焦自动暂停 FUN_0053B560）、0x657CA0/0x657CC8（雷达影片播放期间暂停）
+static const unsigned kPauseGameVa   = 0x684060u;
+static const unsigned kUnpauseGameVa = 0x684180u;
+static const unsigned kOffPauseRef   = 0x62Cu;      // ScenarioClass::Instance + 0x62C：暂停引用计数
+static const unsigned kGameModeField = 0xA8B238u;   // 主循环判定"单机模式"用的字段（0/5 才跳帧）
+
+static int  g_pauseEngine = 0;        // 1 = 控制通道 paused=1 时用引擎真实暂停（PauseGame）而不是跳帧
+static int  g_pauseTest = 0;          // >0 = 自测 N 次"引擎暂停 + 取消暂停"并打印耗时
+static int  g_pauseTestHoldMs = 400;  // 自测每次暂停保持多久（墙钟毫秒）
+static bool g_enginePaused = false;   // 引擎暂停当前是否由本 DLL 持有
+
+static long long QpcNow()
+{
+    LARGE_INTEGER t;
+    QueryPerformanceCounter(&t);
+    return t.QuadPart;
+}
+
+static double QpcUs(long long a, long long b)
+{
+    static long long freq = 0;
+    if (!freq) {
+        LARGE_INTEGER f;
+        QueryPerformanceFrequency(&f);
+        freq = f.QuadPart ? f.QuadPart : 1;
+    }
+    return (double)(b - a) * 1000000.0 / (double)freq;
+}
+
+static long PauseRefCount()   // Scenario[+0x62C]：>0 表示引擎处于暂停
+{
+    const unsigned s = *reinterpret_cast<volatile unsigned*>(kScenarioInstance);
+    return s ? *reinterpret_cast<volatile long*>(s + kOffPauseRef) : -1;
+}
+
+static long GameModeField()   // 0xA8B238：主循环只有它是 0/5 时才走"暂停跳帧"分支
+{
+    return *reinterpret_cast<volatile long*>(kGameModeField);
+}
+
+// 请求引擎暂停：时长 0 = 不定时，直到 EngineUnpause 释放（引用计数 +1）
+static void EnginePause(char const* why)
+{
+    const long long t0 = QpcNow();
+    reinterpret_cast<void(__fastcall*)(int)>(kPauseGameVa)(0);
+    const long long t1 = QpcNow();
+    g_enginePaused = true;
+    LogFmt("pause: ENGINE pause (%s): call=%.1f us, Scenario+0x62C=%ld, mode@0x%08X=%ld",
+           why, QpcUs(t0, t1), PauseRefCount(), kGameModeField, GameModeField());
+}
+
+// 释放引擎暂停：引用计数 -1；减到 0 时引擎自行恢复显示与计时
+static void EngineUnpause(char const* why)
+{
+    const long long t0 = QpcNow();
+    reinterpret_cast<void(__fastcall*)()>(kUnpauseGameVa)();
+    const long long t1 = QpcNow();
+    g_enginePaused = false;
+    LogFmt("pause: ENGINE unpause (%s): call=%.1f us, Scenario+0x62C=%ld",
+           why, QpcUs(t0, t1), PauseRefCount());
+}
+
 
 // 训练用可选补丁：入口处校验原字节后写入 E9 rel32（与生态 Apply_LJMP 等价）
 bool PatchJump5(unsigned int va, unsigned int target, unsigned char const* expect, char const* name)
@@ -1302,6 +1372,9 @@ void LoadSpawnConfig()
         g_skipRender        = g_cfg.SkipRender;
     g_forceGameSpeed    = ini->ReadInteger(S, "ForceGameSpeed", -1);
     g_dumpScenario      = ini->ReadInteger(S, "DumpScenario", 0);
+    g_pauseEngine       = ini->ReadInteger(S, "PauseEngineMode", 0);
+    g_pauseTest         = ini->ReadInteger(S, "PauseTest", 0);
+    g_pauseTestHoldMs   = ini->ReadInteger(S, "PauseTestHoldMs", 400);
         g_fixedSeed         = g_cfg.Seed;   // >0 时启用确定性播种
         g_probeBeginProd    = ini->ReadInteger(S, "ProbeBeginProd", 0);
         g_skipIntroBranch   = ini->ReadInteger(S, "SkipIntro", 0);
@@ -1313,6 +1386,8 @@ void LoadSpawnConfig()
         g_obsFilter         = ini->ReadInteger(S, "ObsFilter", 0);
         LogFmt("config(%s): Headless=%d HideUntilMatch=%d SkipRender=%d SkipLoadingScreen=%d MuteAll=%d MuteBeforeMatch=%d ObsFilter=%d HumanHouses=%d",
                g_configFile, g_cfg.Headless, g_hideUntilMatch, g_cfg.SkipRender, g_skipLoadingScreen, g_muteAll, g_muteBeforeMatch, g_obsFilter, g_cfg.HumanHouses);
+        LogFmt("config(%s): PauseEngineMode=%d PauseTest=%d PauseTestHoldMs=%d",
+               g_configFile, g_pauseEngine, g_pauseTest, g_pauseTestHoldMs);
         char buf[256] = "";
         ini->ReadString(S, "Name", "", buf, sizeof(buf));
         if (buf[0])
@@ -1695,20 +1770,112 @@ DWORD WINAPI WindowSweepThread(LPVOID)
     return 0;
 }
 
+// ---- 引擎暂停自测（PauseTest>0）：回答"一次暂停 / 一次取消暂停各要多久" -------------------------
+// 判据（都在游戏主线程上量，不靠外部轮询）：
+//   * 暂停"生效" = 帧起点钩子再次进来，而中途**没有**任何帧尾钩子（说明引擎已跳过整帧逻辑）
+//   * 恢复"生效" = 取消暂停后第一个走完的帧（帧尾钩子第一次触发）
+//   * 暂停期间记主循环迭代数 → 判断引擎暂停是否忙等（CPU 代价）
+static int   s_ptPhase = 0;          // 0=待开始 1=暂停中 2=已请求恢复 3=结束
+static int   s_ptCycle = 0;
+static long  s_ptIter = 0;           // 暂停期间的主循环迭代数
+static long  s_ptFrameEnds = 0;      // 暂停期间仍走完"帧尾"的次数（引擎暂停不会跳帧尾）
+static long  s_ptFrameBefore = 0;    // 暂停生效时的游戏帧号（0xA8ED84）
+static long  s_ptFramesBefore = 0;
+static bool  s_ptEffectLogged = false;
+static long long s_ptTPause = 0, s_ptTHold = 0, s_ptTResume = 0;
+
+static void PauseSelfTestTick()
+{
+    if (g_pauseTest <= 0 || !g_ctrl || !g_ctrl->inMatch)
+        return;
+    if (s_ptPhase == 0) {
+        if (g_ctrl->currentFrame - g_ctrl->startFrame < 120)
+            return;                                  // 等开局稳定（前 120 帧还有载入/初始化）
+        s_ptFramesBefore = g_ctrl->framesRan;
+        s_ptIter = 0;
+        s_ptFrameEnds = 0;
+        s_ptEffectLogged = false;
+        s_ptTPause = QpcNow();
+        LogFmt("pause-test: cycle %d/%d REQUEST at frame %ld (framesRan=%ld)",
+               s_ptCycle + 1, g_pauseTest, g_ctrl->currentFrame, s_ptFramesBefore);
+        EnginePause("selftest");
+        s_ptPhase = 1;
+        FlushLog();
+        return;
+    }
+    if (s_ptPhase != 1)
+        return;
+    if (!s_ptEffectLogged) {
+        s_ptEffectLogged = true;
+        s_ptTHold = QpcNow();
+        s_ptFrameBefore = *reinterpret_cast<volatile long*>(0xA8ED84u);
+        LogFmt("pause-test: EFFECT - %.3f ms from request to first paused loop iteration (framesRan=%ld, gameFrame=%ld)",
+               QpcUs(s_ptTPause, s_ptTHold) / 1000.0, g_ctrl->framesRan, s_ptFrameBefore);
+        FlushLog();
+        return;
+    }
+    ++s_ptIter;
+    const double held = QpcUs(s_ptTHold, QpcNow()) / 1000.0;
+    if (held >= (double)g_pauseTestHoldMs) {
+        s_ptTResume = QpcNow();
+        const long frameAfter = *reinterpret_cast<volatile long*>(0xA8ED84u);
+        LogFmt("pause-test: HOLD %.0f ms, %ld loop iterations while paused (%.0f iter/s); gameFrame %ld -> %ld (%s), frameEnds while paused=%ld, Scenario+0x62C=%ld",
+               held, s_ptIter, s_ptIter * 1000.0 / (held > 0 ? held : 1.0),
+               s_ptFrameBefore, frameAfter, (frameAfter == s_ptFrameBefore) ? "FROZEN" : "ADVANCED",
+               s_ptFrameEnds, PauseRefCount());
+        EngineUnpause("selftest");
+        s_ptPhase = 2;
+        FlushLog();
+    }
+}
+
+static void PauseSelfTestFrameEnd()
+{
+    if (g_pauseTest <= 0)
+        return;
+    if (s_ptPhase == 1) {   // 暂停期间仍会走到帧尾（引擎暂停只跳逻辑、不跳帧尾）→ 计数，不打日志
+        ++s_ptFrameEnds;
+        return;
+    }
+    if (s_ptPhase != 2)
+        return;
+    LogFmt("pause-test: RESUME - %.3f ms from unpause call to first completed frame (framesRan=%ld, delta=%ld)",
+           QpcUs(s_ptTResume, QpcNow()) / 1000.0,
+           g_ctrl ? g_ctrl->framesRan : -1, g_ctrl ? (g_ctrl->framesRan - s_ptFramesBefore) : -1);
+    s_ptPhase = 0;
+    ++s_ptCycle;
+    if (s_ptCycle >= g_pauseTest) {
+        s_ptPhase = 3;
+        LogFmt("pause-test: DONE (%d cycles)", s_ptCycle);
+    }
+    FlushLog();
+}
+
 DEFINE_HOOK(0x55D360, YRHook_FrameStep_Begin, 0x5)
 {
     if (!g_ctrl)
         EnsureCtrl();
-    if (g_ctrl) {
-        if (g_ctrl->paused && g_ctrl->steps <= 0) {
-            // 暂停路径：维持消息泵与计时（等价 Phobos FrameStepMainLoop 的 CallBack），
-            // 但不执行帧体；Sleep(1) 避免忙等把一个核跑满（8 实例时尤其重要）。
-            Game::CallBack();
-            Sleep(1);
-            return 0x55DEDB;
+    if (g_ctrl && g_ctrl->paused && g_ctrl->steps <= 0) {
+        if (g_pauseEngine) {
+            // 引擎暂停模式（PauseEngineMode=1）：本帧照常往下走，由引擎自己读到 Scenario[+0x62C] != 0
+            // 而跳过整帧逻辑。好处：走引擎自己的暂停路径（消息泵/绘制保留、内部计时被修正），
+            // 隐藏窗口下也不会出现"未响应"；代价：暂停期间主循环仍在空转（PauseTest 会量出来）。
+            if (!g_enginePaused)
+                EnginePause("ctrl paused=1");
+            PauseSelfTestTick();
+            return 0;
         }
+        // 跳帧模式（默认）：维持消息泵与计时（等价 Phobos FrameStepMainLoop 的 CallBack），
+        // 但不执行帧体；Sleep(1) 避免忙等把一个核跑满（8 实例时尤其重要）。
+        PauseSelfTestTick();
+        Game::CallBack();
+        Sleep(1);
+        return 0x55DEDB;
     }
-    ProcessCommands();   // 本帧会执行：先消费训练侧命令（在游戏主线程上）
+    if (g_enginePaused && g_pauseTest == 0)
+        EngineUnpause("ctrl paused=0");
+    PauseSelfTestTick();   // 引擎暂停自测（仅 PauseTest>0 时动作）
+    ProcessCommands();     // 本帧会执行：先消费训练侧命令（在游戏主线程上）
     return 0;
 }
 
@@ -1717,9 +1884,13 @@ DEFINE_HOOK_AGAIN(0x55DEC1, YRHook_FrameStep_End, 0x6)
 DEFINE_HOOK(0x55DED5, YRHook_FrameStep_End, 0x6)
 {
     if (g_ctrl) {
-        if (g_ctrl->steps > 0)
-            g_ctrl->steps--;
-        g_ctrl->framesRan++;
+        // 只有"真正跑完一帧游戏逻辑"才计数：引擎暂停（Scenario+0x62C != 0）期间主循环仍会走到帧尾，
+        // 但那不是一帧游戏；若照数会给训练侧造成"暂停了帧号还在涨"的假象（含脚本暂停/影片暂停/失焦暂停）。
+        if (PauseRefCount() <= 0) {
+            if (g_ctrl->steps > 0)
+                g_ctrl->steps--;
+            g_ctrl->framesRan++;
+        }
         g_ctrl->currentFrame = *reinterpret_cast<volatile long*>(0xA8ED84u);
         g_ctrl->seed = Game::Seed;
     }
@@ -1738,6 +1909,7 @@ DEFINE_HOOK(0x55DED5, YRHook_FrameStep_End, 0x6)
             SetOwnWindowVisible(true, "match start");
         }
     }
+    PauseSelfTestFrameEnd();   // 引擎暂停自测：恢复判定（PauseTest>0 时动作）
     WriteObs();   // 帧边界快照
     return 0;
 }
