@@ -1,0 +1,73 @@
+# 一页报告 · RA2/YR + Mental Omega 自动化改造
+
+**日期**：2026-10-14 ｜ **目标**：让原版与 MO 可无窗口、多实例、速度可控地跑起来，并把任务目标/触发器变成训练可读的结构化信号。
+
+## 交付能力（四条）
+
+1. **速度可控**：`GameSpeed` 可按参数强制（战役默认钉死固定档的问题已解决）；
+2. **无窗口 / 无声音 / 无图形多实例**：MO 已接入既有拉起通道，8 实例部署就绪；
+3. **任务与触发器可读**：任务信息（简报/胜负/变量）与地图触发器 → 双语结构化数据；
+4. **Ghidra 反编译工作流**：4.8 MB 的 `gamemd.exe` 全量分析 170 秒，按地址批量反编译秒级返回。
+
+## 补丁用法（注入 DLL `yr_hook.dll`）
+
+**1) 放置与注入**——把 `yr_hook.dll` 放进游戏目录，用 Syringe 拉起：
+
+```
+原版：Syringe.exe gamemd.exe -i=yr_hook.dll --handshakes --detach
+MO  ：Syringe.exe gamemd.exe -i=Ares.dll -i=Phobos.dll -i=yr_hook.dll --args="gamemd.exe -SPAWN -CD -SPEEDCONTROL -LOG"
+```
+
+（MO 必须带上自带的 Ares/Phobos，否则进不了对局；原版/ MO 的 `gamemd.exe` 在 `.text/.rdata/.data` 上逐字节相同，补丁地址通用。）
+
+**2) 配置**——写游戏目录（或实例目录）的 `RA_r.ini`，优先于 `SPAWN.INI`，段名 `[Settings]`：
+
+| 键 | 默认 | 含义 |
+|---|---|---|
+| `Headless` | `0` | `1` = 隐藏游戏窗口 |
+| `HideUntilMatch` | `1` | `1` = 进局前隐藏窗口，进局立即显示（配 `Headless=0` 才能看到窗口） |
+| `SkipRender` | `0` | `1` = 跳过战术视图绘制（速度提升最大的一项） |
+| `SkipLoadingScreen` | `1` | `1` = 不绘制遭遇战载入画面 |
+| `MuteAll` | `0` | `1` = 全程静音（含对局内） |
+| `ForceGameSpeed` | `-1` | `-1` = 不干预（安全默认）；`0..6` = **每帧**把主循环速度字段钉在该档。战役模式默认钉死固定档，用这个夺回控制权 |
+| `DumpScenario` | `0` | `1` = 开局打印任务信息（文件名/简报/胜负文本/非零全局·局部变量/EndOfGame）；`2` = 额外把本关事件与动作对象 dump 到 `yr_triggers.log` |
+| `ObsFilter` | `0` | `1` = 观测只给"本机玩家可见"信息（隐藏单位/未探明区域/敌方经济不外泄，**训练默认口径**） |
+| `Seed` | `0` | `>0` = 固定随机种子（确定性对照用） |
+
+**3) 读观测**：`py -3 tools\yr_observe.py --instance "<游戏目录>"` —— 读出帧号、实体目录（`类型哈希 数量 名字`）、控制块与玩家可见过滤后的状态。
+
+**4) 注意事项**：MO 需**提权**启动；**先停游戏再改 `spawn.ini`**（游戏退出会重写它）；不要按进程名杀游戏（用 `VOLKNET-MO-Stop` 或仓库脚本）；`ForceGameSpeed=-1` 时不产生任何行为改变。
+
+## 工具（`tools/`）
+
+```powershell
+# 触发器扒取：单图 Markdown/JSON，或多图批量（每图 CSV + 合并大 JSON）
+py -3 tools\mo_triggers.py <地图> --out 报告.md --json 数据.json
+py -3 tools\mo_triggers.py --all <地图目录...> --csv-dir out\csv --json-all out\all.json
+
+# MIX 归档：列表 / 按内容查找 / 导出成员
+py -3 tools\mix_reader.py probe|list|find|extract <mix> [参数]
+
+# Ghidra 批量反编译（先全量分析一次，之后 -noanalysis 秒级）
+& '<ghidra>\support\analyzeHeadless.bat' ghidra_proj RA_r -process gamemd.exe -noanalysis ^
+  -scriptPath tools\ghidra_scripts -postScript DumpFuncs.java 0x7275D0 0x71F4E0
+```
+
+## 已验证结论
+
+- 速度：战役强制 `0` 档 **196.5 帧/秒** vs 强制 `6` 档 **10.4 帧/秒**（×18.9）；遭遇战 `GameSpeed=0` 关绘制 **1294.7 帧/秒**；
+- 触发器语法：动作 = 种类 + 6 参数 + 1 尾标记（1511 条 100% 正好用完）、事件 = 种类 + 2 参数；
+- 关联机制：引擎按键逐个装载触发器并就地读其 `[Events]`/`[Actions]`；无同名键的记录是编辑器死数据（游戏不读）；
+- 目标模型：825 张图 / 12000 触发器 / **1070 个任务目标**（476 个带解锁边、64 个纯文字叙事标记）；
+- 任务目标实例：`SHEART`（苏联第 18 关 Heartwork）目标建筑 = `[NANANA]` **Soviet Nanocentrifuge（纳米离心机）**，训练信号 = 实体类型哈希 `907263657` 计数 1→0。
+
+## 已知缺口
+
+- `expandmo99.mix`（装战役图）等 4 个包的**索引被混淆**，成员边界未解——走 Ghidra 锚定 MIX 读取器；
+- 叙事型目标的"宣布方 ↔ 目标"对应未做（决定了阶段奖励能否闭环）。
+
+## 数据产物（本地，不入库）
+
+`.local/triggers/`（825 个 CSV + 21.5 MB 合并 JSON）、`.local/reports/mix97/`（5 张战役图）、`.local/ghidra_funcs*.txt`（反编译证据）、`ghidra_proj/`（Ghidra 工程）。均可按上面的命令重建。
+
+详见：[inventory.md](inventory.md)（完整清单）、[game-speed.md](game-speed.md)、[mission-triggers.md](mission-triggers.md)、[mission-objectives.md](mission-objectives.md)、[mix-reader.md](mix-reader.md)、[ghidra-workflow.md](ghidra-workflow.md)。
