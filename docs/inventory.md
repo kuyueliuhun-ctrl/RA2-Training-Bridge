@@ -55,6 +55,8 @@
 | `ghidra-workflow.md` | Ghidra 工作流：路径/命令/坑（工程目录不能以点号开头）、已有产出 | 🆕 |
 | `pause.md` | 引擎暂停：地址与机制、4 个调用点、两种暂停对比、实测耗时（自测 + 训练侧往返 + CPU）与陷阱 | 🆕 |
 | `actions.md` | **动作与非法判定地图**：三层动作（网络事件 47 / 单位任务 32 / UI 命令 45）、判定谓词地址与反编译摘录、限制与下一步 | 🆕 |
+| `illegal-actions.md` | **非法操作清单**：引擎内已定位的 12 类判定（放置/建造/生产/捕获/迷雾目标/…）+ MO 超武扩展位（Ares `SW.FireIntoShroud`、Phobos inhibitor/designator）+ 追加格式 | 🆕 |
+| `action-catalog.json` | **机读目录**：三层动作全表 + 12 条非法条件 + 8 条 MO 超武开关（给程序/后续自动合并用） | 🆕 |
 | `architecture.md` / `mental-omega.md` / `performance.md` / `roadmap.md` / `tooling.md` | 既有架构/MO 接入/性能/路线/工具总览 | ✏️ 局部更新 |
 
 ## 5. 数据产物（`E:\RA_r\.local\`，已 gitignore，可重建）
@@ -94,6 +96,10 @@
 | `BuildingTypeClass::CanPlaceHere` → 放置核心 | `0x464AC0` → `0x716150` |
 | `CaptureManagerClass::CanCapture` | `0x471C90` |
 | UI 命令名/CSF 键表 | `0x827234`–`0x8278A0` |
+| `SuperClass::CanFire` / `ClickFire` / `Launch`（超武） | `0x6CC360` / `0x6CB920` / `0x6CC390` |
+| `CellClass::CanThisExistHere`（地基格判定） | `0x47C620` |
+| `CellClass::IsShrouded` / `MapClass::IsLocationShrouded`（迷雾） | `0x487950` / `0x586360` |
+| `CaptureManagerClass::CannotControlAnyMore` | `0x4722A0` |
 
 （VA = 文件偏移 + `0x400000`；原版与 MO 的 `.text/.rdata/.data` 逐字节相同，地址通用。）
 
@@ -112,4 +118,6 @@
 3. 运行时"哪条触发器已触发"接入观测通道（`TriggerClass::Array` + `OccuredEvents` 位图）；
 4. 触发器参数角色的精修（用已反编译的参数模式 switch + `GetMode` 表）；
 5. **虚表恢复**（该 exe 结构性 RTTI 已剥离）：`.rdata` 扫连续代码指针数组 + `构造函数写 vtable` 的交叉引用聚类 → 解锁 32 个 `Mission_*` / `ClickedEvent` / `ClickedMission` 的逐个反编译；
-6. `MEGAMISSION`(0x4) 的执行/校验入口（层 A → 层 B 的落点）。
+6. `MEGAMISSION`(0x4) 的执行/校验入口（层 A → 层 B 的落点）；
+7. **MO 超武非法实值**：导出 MO rules INI 的 `[SuperWeaponTypes]`（Ares `SW.FireIntoShroud` / Phobos `SW.Inhibitors`+`InhibitorRange` 等）→ 补进 `illegal-actions.md` 与 `action-catalog.json`；
+8. 虚函数（`ObjectClass::CanBeSold/CanBeRepaired`、`TechnoClass::CanDeploySlashUnload`、手动开火主闸）逐个定位。

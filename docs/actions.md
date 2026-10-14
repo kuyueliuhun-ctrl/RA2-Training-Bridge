@@ -15,6 +15,8 @@
 
 三层的关系：**C（按键/按钮）→ A（编码成网络事件，多机同步的法律层）→ B（任务落到具体单位，逐帧状态机）**；D 分散在三层里，越往下越细。
 
+配套文件：**非法操作清单** [illegal-actions.md](illegal-actions.md)（哪些动作会在什么条件下被拒绝，含 MO 超武扩展位）；**机读目录** [action-catalog.json](action-catalog.json)（三层动作 + 判定 + 非法条件 + MO 超武开关，可被程序消费/追加）。
+
 ## 1. 层 A：网络事件 `NetworkEvent`
 
 结构（`#pragma pack(1)`；字段偏移由填充器反编译实测）：

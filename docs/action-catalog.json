@@ -1,0 +1,624 @@
+{
+ "generated": "2026-10-14",
+ "binary": {
+  "file": "E:\\Mental Omega\\gamemd.exe",
+  "note": "VA = 文件偏移 + 0x400000；原版与 MO 的 .text/.rdata/.data 逐字节相同",
+  "sections": {
+   "text": "0x401000-0x7E038D",
+   "rdata": "0x7E1000-0x811074",
+   "data": "0x812000-0xB79BE4"
+  }
+ },
+ "layers": {
+  "network_events": {
+   "table_va": "0x82091C",
+   "count": 47,
+   "items": [
+    {
+     "id": 0,
+     "name": "EMPTY"
+    },
+    {
+     "id": 1,
+     "name": "POWERON"
+    },
+    {
+     "id": 2,
+     "name": "POWEROFF"
+    },
+    {
+     "id": 3,
+     "name": "ALLY"
+    },
+    {
+     "id": 4,
+     "name": "MEGAMISSION"
+    },
+    {
+     "id": 5,
+     "name": "MEGAMISSION_F"
+    },
+    {
+     "id": 6,
+     "name": "IDLE"
+    },
+    {
+     "id": 7,
+     "name": "SCATTER"
+    },
+    {
+     "id": 8,
+     "name": "DESTRUCT"
+    },
+    {
+     "id": 9,
+     "name": "DEPLOY"
+    },
+    {
+     "id": 10,
+     "name": "DETONATE"
+    },
+    {
+     "id": 11,
+     "name": "PLACE"
+    },
+    {
+     "id": 12,
+     "name": "OPTIONS"
+    },
+    {
+     "id": 13,
+     "name": "GAMESPEED"
+    },
+    {
+     "id": 14,
+     "name": "PRODUCE"
+    },
+    {
+     "id": 15,
+     "name": "SUSPEND"
+    },
+    {
+     "id": 16,
+     "name": "ABANDON"
+    },
+    {
+     "id": 17,
+     "name": "PRIMARY"
+    },
+    {
+     "id": 18,
+     "name": "SPECIAL_PLACE"
+    },
+    {
+     "id": 19,
+     "name": "EXIT"
+    },
+    {
+     "id": 20,
+     "name": "ANIMATION"
+    },
+    {
+     "id": 21,
+     "name": "REPAIR"
+    },
+    {
+     "id": 22,
+     "name": "SELL"
+    },
+    {
+     "id": 23,
+     "name": "SELLCELL"
+    },
+    {
+     "id": 24,
+     "name": "SPECIAL"
+    },
+    {
+     "id": 25,
+     "name": "FRAMESYNC"
+    },
+    {
+     "id": 26,
+     "name": "MESSAGE"
+    },
+    {
+     "id": 27,
+     "name": "RESPONSE_TIME"
+    },
+    {
+     "id": 28,
+     "name": "FRAMEINFO"
+    },
+    {
+     "id": 29,
+     "name": "SAVEGAME"
+    },
+    {
+     "id": 30,
+     "name": "ARCHIVE"
+    },
+    {
+     "id": 31,
+     "name": "ADDPLAYER"
+    },
+    {
+     "id": 32,
+     "name": "TIMING"
+    },
+    {
+     "id": 33,
+     "name": "PROCESS_TIME"
+    },
+    {
+     "id": 34,
+     "name": "PAGEUSER"
+    },
+    {
+     "id": 35,
+     "name": "REMOVEPLAYER"
+    },
+    {
+     "id": 36,
+     "name": "LATENCYFUDGE"
+    },
+    {
+     "id": 37,
+     "name": "MEGAFRAMEINFO"
+    },
+    {
+     "id": 38,
+     "name": "PACKETTIMING"
+    },
+    {
+     "id": 39,
+     "name": "ABOUTTOEXIT"
+    },
+    {
+     "id": 40,
+     "name": "FALLBACKHOST"
+    },
+    {
+     "id": 41,
+     "name": "ADDRESSCHANGE"
+    },
+    {
+     "id": 42,
+     "name": "PLANCONNECT"
+    },
+    {
+     "id": 43,
+     "name": "PLANCOMMIT"
+    },
+    {
+     "id": 44,
+     "name": "PLANNODELETE"
+    },
+    {
+     "id": 45,
+     "name": "ALLCHEER"
+    },
+    {
+     "id": 46,
+     "name": "ABANDON_ALL"
+    }
+   ]
+  },
+  "missions": {
+   "table_va": "0x816CAC",
+   "count": 32,
+   "items": [
+    {
+     "id": 0,
+     "name": "Sleep"
+    },
+    {
+     "id": 1,
+     "name": "Attack"
+    },
+    {
+     "id": 2,
+     "name": "Move"
+    },
+    {
+     "id": 3,
+     "name": "QMove"
+    },
+    {
+     "id": 4,
+     "name": "Retreat"
+    },
+    {
+     "id": 5,
+     "name": "Guard"
+    },
+    {
+     "id": 6,
+     "name": "Sticky"
+    },
+    {
+     "id": 7,
+     "name": "Enter"
+    },
+    {
+     "id": 8,
+     "name": "Capture"
+    },
+    {
+     "id": 9,
+     "name": "Eaten"
+    },
+    {
+     "id": 10,
+     "name": "Harvest"
+    },
+    {
+     "id": 11,
+     "name": "Area Guard"
+    },
+    {
+     "id": 12,
+     "name": "Return"
+    },
+    {
+     "id": 13,
+     "name": "Stop"
+    },
+    {
+     "id": 14,
+     "name": "Ambush"
+    },
+    {
+     "id": 15,
+     "name": "Hunt"
+    },
+    {
+     "id": 16,
+     "name": "Unload"
+    },
+    {
+     "id": 17,
+     "name": "Sabotage"
+    },
+    {
+     "id": 18,
+     "name": "Construction"
+    },
+    {
+     "id": 19,
+     "name": "Selling"
+    },
+    {
+     "id": 20,
+     "name": "Repair"
+    },
+    {
+     "id": 21,
+     "name": "Rescue"
+    },
+    {
+     "id": 22,
+     "name": "Missile"
+    },
+    {
+     "id": 23,
+     "name": "Harmless"
+    },
+    {
+     "id": 24,
+     "name": "Open"
+    },
+    {
+     "id": 25,
+     "name": "Patrol"
+    },
+    {
+     "id": 26,
+     "name": "Paradrop Approach"
+    },
+    {
+     "id": 27,
+     "name": "Paradrop Overfly"
+    },
+    {
+     "id": 28,
+     "name": "Wait"
+    },
+    {
+     "id": 29,
+     "name": "Attack Move"
+    },
+    {
+     "id": 30,
+     "name": "Spyplane Approach"
+    },
+    {
+     "id": 31,
+     "name": "Spyplane Overfly"
+    }
+   ],
+   "array_va": "0xA8E3A8",
+   "find_va": "0x5B3910",
+   "findname_va": "0x5B3740"
+  },
+  "ui_commands": {
+   "names_block": "0x827234-0x8278A0",
+   "rtti_class_names": "0x826980-0x827B20",
+   "count": 43,
+   "items": [
+    "NextObject",
+    "PreviousObject",
+    "StopObject",
+    "AllToCheer",
+    "DeployObject",
+    "GuardObject",
+    "ScatterObject",
+    "CenterView",
+    "CenterBase",
+    "ToggleAlliance",
+    "ToggleRepair",
+    "ToggleSell",
+    "PlaceBeacon",
+    "CenterOnRadarEvent",
+    "SidebarUp",
+    "SidebarDown",
+    "Options",
+    "View1",
+    "View2",
+    "View3",
+    "View4",
+    "SetView1",
+    "SetView2",
+    "SetView3",
+    "SetView4",
+    "Follow",
+    "PlanningMode",
+    "CombatantSelect",
+    "TypeSelect",
+    "HealthNav",
+    "VeterancyNav",
+    "MultiplayerDebug",
+    "Taunt",
+    "CreateTeam",
+    "AddTeam",
+    "SelectTeam",
+    "CenterTeam",
+    "ScreenCapture",
+    "Delete",
+    "CursorPosition",
+    "PageUser",
+    "ToggleDesignatorRange(Phobos)",
+    "ToggleDesignatorRangeUI(Phobos)"
+   ]
+  }
+ },
+ "ext_dlls": {
+  "ares": {
+   "file": "Ares.dll",
+   "size": 875520
+  },
+  "phobos": {
+   "file": "Phobos.dll",
+   "size": 1100800
+  },
+  "source_local": ".local/analysis/_src/phobos"
+ },
+ "illegal_conditions": [
+  {
+   "action": "place_building (PLACE 0xB)",
+   "layer": "A->D",
+   "gate": "BuildingTypeClass::CanPlaceHere",
+   "va": "0x464AC0",
+   "core": "0x716150",
+   "impl": "gamemd",
+   "evidence": "code",
+   "conditions": [
+    "地基每格必须可放置（type+0x1703 标志为真则跳过）",
+    "逐格 CellClass::CanThisExistHere 0x47C620 必须为真（地形/占位）",
+    "非建筑类走 0x4834A0 判定",
+    "地基格越界 → 打 'Invalid tile at (%d, %d)' 0x81CE24（点 0x4800DC）"
+   ]
+  },
+  {
+   "action": "produce / build (PRODUCE 0xE)",
+   "layer": "A->D",
+   "gate": "HouseClass::CanBuild",
+   "va": "0x4F7870",
+   "impl": "gamemd",
+   "evidence": "code",
+   "conditions": [
+    "按 WhatAmI 分派：AircraftType(3)/BuildingType(7)/InfantryType(0x10)/UnitType(0x28)",
+    "建造上限 type+0x3B8 已满 → 返回 -1/0（拒绝）",
+    "工厂表 0xA83E34（数量 0xA83E40）无可容纳在造物的工厂 → 拒绝",
+    "includeInProduction=0 时在产物不计入"
+   ]
+  },
+  {
+   "action": "begin_production (内部)",
+   "layer": "D",
+   "gate": "HouseClass::Begin_Production",
+   "va": "0x4FA350",
+   "impl": "gamemd",
+   "evidence": "code+string",
+   "conditions": [
+    "无法创建目标物 → 日志 0x824858",
+    "不能排队建筑（并发上限）→ 0x8248C0",
+    "没有工厂 → 0x82490C",
+    "无人能建造（无建造权/科技）→ 0x824958",
+    "退出工厂失败 → 退款 0x8249B0"
+   ]
+  },
+  {
+   "action": "capture / mind-control (相关)",
+   "layer": "B/D",
+   "gate": "CaptureManagerClass::CanCapture",
+   "va": "0x471C90",
+   "impl": "gamemd",
+   "evidence": "code",
+   "conditions": [
+    "目标 Owner 与自己相同 → 拒绝",
+    "目标类型免疫（type+0xD35 非 0）→ 拒绝",
+    "目标处于 Mission 0x12 Construction / 0x13 Selling → 拒绝",
+    "控制节点已满 → CannotControlAnyMore 0x4722A0"
+   ]
+  },
+  {
+   "action": "enter / load (ENTER/EXIT)",
+   "layer": "B",
+   "gate": "TechnoClass::CanEnter (YRpp 声明)",
+   "va": "virtual",
+   "impl": "gamemd",
+   "evidence": "pending",
+   "conditions": [
+    "运载具满员/类型不匹配/目标不可进入 → 静默失败"
+   ]
+  },
+  {
+   "action": "deploy / undeploy (DEPLOY 0x9)",
+   "layer": "A->B/D",
+   "gate": "TechnoClass::CanDeploySlashUnload",
+   "va": "virtual",
+   "impl": "gamemd",
+   "evidence": "pending",
+   "conditions": [
+    "地面/空间不足（MCV 展开）、单位状态不允许（运输中/移动中）→ 静默失败"
+   ]
+  },
+  {
+   "action": "sell (SELL 0x16 / SELLCELL 0x17)",
+   "layer": "A->B",
+   "gate": "ObjectClass::CanBeSold / Mission_Selling",
+   "va": "virtual",
+   "impl": "gamemd",
+   "evidence": "pending",
+   "conditions": [
+    "在建/不可售建筑、非建筑对象 → 拒绝"
+   ]
+  },
+  {
+   "action": "repair (REPAIR 0x15)",
+   "layer": "A->B",
+   "gate": "ObjectClass::CanBeRepaired / SetRepairState",
+   "va": "virtual",
+   "impl": "gamemd",
+   "evidence": "pending",
+   "conditions": [
+    "非建筑、满血、无维修厂/资金不足 → 拒绝"
+   ]
+  },
+  {
+   "action": "ally (ALLY 0x3)",
+   "layer": "A/D",
+   "gate": "HouseClass::CanAlly / MPGameModeClass::CanAllyWith",
+   "va": "0x501540 / 0x5D5DE0",
+   "impl": "gamemd",
+   "evidence": "address",
+   "conditions": [
+    "单机无同盟；多机按模式规则（如三人限制）"
+   ]
+  },
+  {
+   "action": "power toggle (POWERON/OFF 1/2)",
+   "layer": "A/D",
+   "gate": "BuildingTypeClass::CanTogglePower",
+   "va": "inline",
+   "impl": "gamemd",
+   "evidence": "decl",
+   "conditions": [
+    "建筑不可切换电源 → 拒绝"
+   ]
+  },
+  {
+   "action": "target_any (含迷雾)",
+   "layer": "C/D",
+   "gate": "DisplayClass::ConvertAction / ObjectClass::MouseOverCell",
+   "va": "virtual",
+   "impl": "gamemd",
+   "evidence": "address",
+   "conditions": [
+    "目标格处于未探索/黑雾（IsShrouded 0x487950 / IsLocationShrouded 0x586360）→ 光标非法",
+    "ConvertAction 以 bShrouded 参数区分迷雾/已探索"
+   ]
+  },
+  {
+   "action": "mission_* (MOVE/ATTACK/GUARD/HARVEST/... 32 项)",
+   "layer": "B",
+   "gate": "MissionClass::Mission_*",
+   "va": "virtual x32",
+   "impl": "gamemd",
+   "evidence": "pending",
+   "conditions": [
+    "逐任务状态机返回失败 → 动作中止（虚表待恢复）"
+   ]
+  }
+ ],
+ "mo_superweapon_gates": [
+  {
+   "flag": "SW.FireIntoShroud",
+   "impl": "Ares.dll",
+   "evidence": "string",
+   "effect": "是否允许该超武打到黑雾格（用户观察的『有迷雾处不能用』）",
+   "todo": "确认默认值与 MO 各 SW 的实际取值"
+  },
+  {
+   "flag": "SW.Inhibitors / SW.AnyInhibitor + 物体 InhibitorRange",
+   "impl": "Phobos.dll",
+   "evidence": "source",
+   "effect": "敌方带 InhibitorRange 的存活物体在范围内 → 该格禁止使用该超武（信号干扰）",
+   "todo": "确认 MO 里哪些建筑/单位带 InhibitorRange 与对应 SW 列表"
+  },
+  {
+   "flag": "SW.Designators / SW.AnyDesignator + 物体 DesignatorRange",
+   "impl": "Phobos.dll",
+   "evidence": "source",
+   "effect": "己方带 DesignatorRange 的物体可作指示器，在干扰区内放行",
+   "todo": "同上"
+  },
+  {
+   "flag": "SW.AutoFire / SW.ManualFire / SW.ShowCameo / SW.Unstoppable",
+   "impl": "Ares.dll",
+   "evidence": "string",
+   "effect": "手动/自动开火与倒计时显示开关，影响『能不能手动用』",
+   "todo": "逐项确认语义"
+  },
+  {
+   "flag": "SW.RangeMinimum / SW.RangeMaximum",
+   "impl": "Phobos.dll",
+   "evidence": "string",
+   "effect": "目标距离上下限，超界即非法目标",
+   "todo": "MO 实值"
+  },
+  {
+   "flag": "SW.RequiredHouses / SW.ForbiddenHouses",
+   "impl": "Phobos.dll",
+   "evidence": "string",
+   "effect": "按阵营限制可用性",
+   "todo": "MO 实值"
+  },
+  {
+   "flag": "SW.AuxBuildings / SW.NegBuildings / SW.AuxTechnos / SW.NegTechnos / SW.TechLevel",
+   "impl": "Ares/Phobos",
+   "evidence": "string",
+   "effect": "缺少/拥有某些建筑或科技 → 超武不可用（有/无辅助）",
+   "todo": "MO 实值"
+  },
+  {
+   "flag": "SW.Link* / SW.Next*",
+   "impl": "Phobos.dll",
+   "evidence": "source",
+   "effect": "连锁发射；可 IgnoreInhibitors/IgnoreDesignators",
+   "todo": "MO 是否使用"
+  }
+ ],
+ "anchors": {
+  "super_canfire": "0x6CC360",
+  "super_clickfire": "0x6CB920",
+  "super_launch": "0x6CC390",
+  "super_stoppreclick": "0x6CB830",
+  "cell_is_shrouded": "0x487950",
+  "map_is_location_shrouded": "0x586360",
+  "network_fill_noopt": "0x4C66C0",
+  "network_fill_sellcell": "0x4C6650",
+  "network_fill_prodabandon": "0x4C6970"
+ }
+}
