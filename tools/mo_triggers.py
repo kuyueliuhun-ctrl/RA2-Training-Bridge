@@ -238,12 +238,35 @@ def parse_entries(secs, name, per):
         out[int(k) if k.isdigit() else k] = (cur, f[i:])   # (条目, 尾巴)
     return out
 
-def classify(kinds):
+# 目标相关识别：任务目标在 YR/MO 地图里的惯例标记
+OBJ_NAME = re.compile(r'(?i)(\[ob\d*\]|\[obj|[^a-z]obj\b|objective|mission:obj|eva_objective)')
+OBJ_EVA = re.compile(r'(?i)objective')
+
+def objective_phase(name):
+    n = (name or '').lower()
+    if '/start/' in n or n.startswith('[ob') and 'start' in n: return ('start', '目标开始')
+    if '/end' in n or 'complete' in n: return ('end', '目标完成')
+    if 'hint' in n: return ('hint', '目标提示')
+    if 'fail' in n: return ('fail', '目标失败')
+    return ('', '目标')
+
+def is_objective(t):
+    if OBJ_NAME.search(t.get('name') or ''): return True
+    for e in t.get('effects', []):
+        if e['kind'] == 0x15 and any(OBJ_EVA.search(p) for p in e['params']): return True
+        if e['kind'] == 0x0B and any('obj' in p.lower() for p in e['params']): return True
+    for c in t.get('conditions', []):
+        if 'obj' in (c.get('nl') or '').lower(): return True
+    return False
+
+def classify(kinds, objective=False):
     out = []
     if kinds & GOOD: out.append(('胜利相关', 'win'))
     if kinds & BAD: out.append(('失败相关', 'lose'))
     if kinds & THREAT: out.append(('威胁/敌对', 'threat'))
-    if not (kinds & (GOOD | BAD | THREAT)): out.append(('无直接胜负影响', 'neutral'))
+    if objective: out.insert(0, ('目标相关', 'objective'))
+    if not (kinds & (GOOD | BAD | THREAT)) and not objective:
+        out.append(('无直接胜负影响', 'neutral'))
     return out
 
 def render(path):
@@ -275,9 +298,23 @@ def render(path):
             trail = params.pop() if params and len(params[-1]) <= 3 and not params[-1].isdigit() else None
             t['effects'].append({'kind': k, 'en': en, 'zh': zh, 'params': params, 'trail': trail,
                                  'nl': describe(params, ROLE.get(k), labels)})
-        t['categories'] = [{'zh': z, 'kind': kk} for z, kk in classify({a['kind'] for a in t['effects']})]
+        obj = is_objective(t)
+        t['objective'] = obj
+        if obj:
+            ph, phz = objective_phase(t['name'])
+            t['objective_phase'] = ph
+            t['objective_phase_zh'] = phz
+        t['categories'] = [{'zh': z, 'kind': kk}
+                           for z, kk in classify({a['kind'] for a in t['effects']}, obj)]
         rep['triggers'].append(t)
+    rep['objectives'] = [{'trigger_id': t['id'], 'name': t['name'], 'phase': t.get('objective_phase', ''),
+                          'phase_zh': t.get('objective_phase_zh', ''),
+                          'conditions': [c['zh'] for c in t['conditions']],
+                          'effects': [e['zh'] for e in t['effects']],
+                          'categories': [c['kind'] for c in t['categories']]}
+                         for t in rep['triggers'] if t['objective']]
     rep['summary'] = {'triggers': len(rep['triggers']),
+                      'objectives': len(rep['objectives']),
                       'events': sum(len(v[0]) for v in ev.values()),
                       'actions': sum(len(v[0]) for v in ac.values()),
                       'labels': len(labels)}
@@ -306,11 +343,12 @@ def to_markdown(rep):
     return chr(10).join(o)
 
 def to_csv_rows(rep):
-    rows = [['map', 'trigger_id', 'trigger_name', 'house', 'category',
+    rows = [['map', 'trigger_id', 'trigger_name', 'house', 'category', 'objective', 'objective_phase',
              'conditions_zh', 'conditions_en', 'effects_zh', 'effects_en']]
     for t in rep['triggers']:
         rows.append([rep['file'], str(t['id']), t['name'], t['house'],
                      '/'.join(x['zh'] for x in t['categories']),
+                     ('是' if t['objective'] else ''), t.get('objective_phase', ''),
                      ' | '.join((c['zh'] + (' ' + c['nl'] if c['nl'] else '')) for c in t['conditions']),
                      ' | '.join(c['en'] for c in t['conditions']),
                      ' | '.join((e['zh'] + (' ' + e['nl'] if e['nl'] else '')) for e in t['effects']),

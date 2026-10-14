@@ -31,6 +31,26 @@ py -3 tools/mo_triggers.py --all 'E:\Mental Omega\MapsMO' '.local\reports\mix97'
 **JSON 结构**：`{generated_from: N, maps: [{file, path, summary, triggers: [{id, name, house, flags, conditions[], effects[], tags[], categories[], extra[]}]}]}`，
 其中每个 condition/effect 含 `{kind, en, zh, params[], nl}`——`nl` 是已经渲染好的人话参数串。
 
+## 任务目标标记（objective）
+
+工具会把"任务目标"单独标出，输出三处：
+
+- JSON 每个触发器带 `objective: true/false`、`objective_phase`（`start`/`end`/`hint`/`fail`）+ 每张地图的 `objectives[]` 汇总段；
+- CSV 多两列：`objective`（是/空）与 `objective_phase`；
+- Markdown 分类里多一类 **目标相关**。
+
+识别依据（三条任一命中）：
+
+1. 触发器名惯例：`[Ob1]`/`[Ob2]`/`[OBJ]`/`[TAG]/Objective`/`/Objective` 等；
+2. 效果含 EVA 语音 `EVA_NewMissionObjective` / `EVA_ObjectiveComplete`（动作 0x15）；
+3. 效果含文本触发（0x0B）且文本键带 `obj`（如 `mission:objc`）。
+
+阶段判定：名字含 `/START/` → `start`；含 `/END`/`Complete` → `end`；含 `Hint` → `hint`；含 `Fail` → `fail`。
+
+当前产物：**1070 个目标触发器**（825 张图中），阶段分布 `end` 83 / `start` 15 / `hint` 15，其余为无阶段标记的目标触发器。
+
+⚠ **数据侧已知现象**：在 `82977534` 这类图里，只有 40/115 条触发器能在 `[Events]`/`[Actions]` 里找到同名键（例如 `01000012` 只存在于 Events 侧）——因此部分目标触发器会显示"无条件无效果"。这不是解析失败（工具会把无法归属的尾巴收进 `extra`），而是这些图的键空间本身不闭合，待进一步查证。
+
 ## 参数语义（怎么做出来的）
 
 两层：**角色优先 + 名称反查**。
