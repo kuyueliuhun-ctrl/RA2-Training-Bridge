@@ -54,6 +54,9 @@
 | `mission-objectives.md` | 任务目标定位：文件字段（`[Basic] Brief/Win/Lose`）+ 内存偏移表 + 触发器动作地址 + `SHEART` 实例 | 🆕 |
 | `mission-triggers.md` | 触发器工具：语法实证、输出格式、参数语义分层、目标标记与依赖图、**引擎按"键"绑定的机制定案** | 🆕 |
 | `mix-reader.md` | MIX 格式现状：自证算法、实测成功/失败包、`expandmo99` 攻坚记录与后续路径 | 🆕 |
+| `mo-companion.md` | **NEKO mo_companion 桥核验报告**：三层架构（改版 Phobos 的 MOBridge ⇄ 命名共享内存 ⇄ Python/HTTP/NEKO）、协议 v10 字段表、**21 个引擎动作码 / 11 个 HTTP 端点 / 55 个工具**、实机探针结果、9 条缺陷与风险 | 🆕 |
+| `mo-companion-operations.json` | 机读版：动作码表、端点表、状态码、容量、段布局、实测结论、风险清单 | 🆕 |
+| `read-inject-bridge-plan.md` | **自研读取/注入桥方案**：与我们 @@yr_hook@@ 现状对比、协议 v1 草案（obs v5 + ctrl v2）、P0–P5 实施与验收、抄什么/避什么 | 🆕 |
 | `ghidra-workflow.md` | Ghidra 工作流：路径/命令/坑（工程目录不能以点号开头）、已有产出 | 🆕 |
 | `pause.md` | 引擎暂停：地址与机制、4 个调用点、两种暂停对比、实测耗时（自测 + 训练侧往返 + CPU）与陷阱 | 🆕 |
 | `actions.md` | **动作与非法判定地图**：三层动作（网络事件 47 / 单位任务 32 / UI 命令 45）、判定谓词地址与反编译摘录、限制与下一步 | 🆕 |
@@ -76,6 +79,7 @@
 | `.local/ares_strxref.txt` / `ares_gate.txt` / `ares_shroudtest.txt` / `ares_exports.txt` | Ares.dll 反编译证据：`SWTypeExt::LoadFromINI` 0x10033370、迷雾闸 0x10033EB0、跳板 0x10026980→`MapClass::IsLocationShrouded`、1377 条导出名 |
 | `.local/ghidra_shroud.txt` / `.local/ghidra_sw_api.txt` | 引擎侧：`MapClass::IsLocationShrouded` 0x586360、`CellClass::IsShrouded` 0x487950、`SuperClass::ClickFire/Launch/CanFire/Grant` |
 | `.local/evidence/swfire_*.log` / `swfire_mo_final.log` | 运行时自测日志（原版 inst09 / MO 活目录；final = 已验证的 62/62 结果）；`RA_r.ini.bak` = MO 配置备份 |
+| `.local/tools/mo_bridge_probe.py` / `mo_bridge_probe2.py` | mo_companion 桥实机探针（用对方 `real_bridge.shared_memory` 打开映射，读遥测 + 验控制/命令邮箱；非提升进程即可跑） |
 | `.local/ares_inhib.txt` | `Ares+0x6D900`（干扰判定）+ `Ares+0x6CD50`（动作处理器调用点）反编译证据 |
 | `ghidra_proj/` | Ghidra 分析工程（program `RA_r:/gamemd.exe`，已 gitignore） |
 
@@ -121,6 +125,7 @@
 - **关联机制**：引擎按键逐个装载触发器并就地读其 `[Events]`/`[Actions]`；无同名键的记录是编辑器死数据（游戏不读）。
 - **目标模型**：1070 个目标 / 476 个带解锁边 / 64 个纯文字叙事标记；叙事型目标的完成由**其他**触发器的 `EVA_ObjectiveComplete` 等宣布。
 - **MO 超武非法**（2026-10-14 实测）：`SW.FireIntoShroud=no` 的拒绝发生在**光标/Action 层**——Ares 闸 `+0x33EB0` 调 `MapClass::IsLocationShrouded`(0x586360)，有雾格返回 Action **0x7F（拒）**、可见格 **0x7E（准）**；MO 活目录实测 135 个类型里 62 个有差异、62/62 同向。干扰判定（`SW.Inhibitors`）在同一条光标链的动作处理器里（`Ares+0x6D900`，查 `ext+0x480`），不在 `ClickFire`/`Launch`。
+- **NEKO mo_companion 桥**（2026-10-14 实机核验）：读取=游戏侧改版 Phobos 里的 `MOBridge` 写 4 条命名共享内存（主 v10 / 经济 v1 / 生产 v3 / 标记 v1），Python 用 `mmap` 解析；注入=改版 Phobos 里的一个编译单元（**不是** RPM/注入），全链 **ctypes 0 命中**。引擎侧动作码 **21**、状态码 **8**、NEKO 工具 **55**。本机实测：`connected=True protocol=10`、菜单态可见实体 116、非提升进程 `set_control(True)` 生效、命令邮箱回 `-3` + `invalid player object`。
 - **`expandmo99.mix`**：索引被混淆（8/12/16 字节 × 6 种字段序 + 铺满评分 + 尾部索引 + 内容锚定全部排除），内容可明文扫描但成员边界未知。
 
 ## 8. 已知缺口 / 下一步候选
@@ -133,3 +138,4 @@
 6. `MEGAMISSION`(0x4) 的执行/校验入口（层 A → 层 B 的落点）；
 7. **MO 超武非法**：✅ 已闭环——实值导出（161 类型 / 95 `FireIntoShroud` / 96 `Inhibitors` / 58 干扰源对象）+ 迷雾闸运行时实测（`tested=135` / `differ=62` / `blockedPairs=62`：雾格 0x7F 拒、明格 0x7E 准）+ 干扰判定点定位（`Ares+0x6D900`，查 `ext+0x480`）。**剩余（超出 4 步）**：带干扰建筑的实局复跑、`ClickFire` 实测（需已充能超武 + 进对局）；
 8. 虚函数（`ObjectClass::CanBeSold/CanBeRepaired`、`TechnoClass::CanDeploySlashUnload`、手动开火主闸）逐个定位。
+9. **自研桥 P0–P5**（见 `read-inject-bridge-plan.md`）：协议 v1 文档 → obs v5（实体 4096 + visible/alive/controllable/relation/group + 类型名）→ ctrl v2（多槽 + 逐条 status/error_text + 幂等 id）→ 生产/支援技能旁路 → Python 库（+ 可选 NEKO 插件壳）→ 授权门与审计。

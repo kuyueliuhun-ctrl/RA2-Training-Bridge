@@ -1,0 +1,399 @@
+{
+ "subject": "mo_companion (NEKO Mental Omega bridge)",
+ "version": "0.23.0",
+ "verified_at": "2026-10-14",
+ "sources": {
+  "neko_side": "E:\\Mental Omega\\NEKO端-覆盖进NEKO根目录\\resources\\bin\\plugin\\plugins\\mo_companion",
+  "game_side": {
+   "dll": "E:\\Mental Omega\\Phobos.dll",
+   "dll_sha256_16": "1d720674ca084e6d",
+   "pdb": "E:\\Mental Omega\\MO端-覆盖进心灵终结根目录\\Phobos.pdb",
+   "build": "Phobos-release-0.4.0.2 + MOBridge.{cpp,h}/MOBridgeMemory.h"
+  },
+  "engine": "gamemd.exe (MO) @E:\\Mental Omega"
+ },
+ "mechanism": {
+  "read": "game-side MOBridge writes 4 named shared-memory mappings; Python reads via mmap + struct",
+  "write": "single COMMAND mailbox + command_seq/command_ack_seq handshake; 21 numeric action codes",
+  "not_used": [
+   "ctypes",
+   "ReadProcessMemory",
+   "WriteProcessMemory",
+   "CreateRemoteThread",
+   "screenshot/OCR",
+   "SendInput"
+  ],
+  "injection": "none: MOBridge is compiled into the Syringe-loaded custom Phobos build"
+ },
+ "telemetry_channels": [
+  {
+   "name": "Local\\NekoMOBridge-v10",
+   "size": 4352100,
+   "protocol": 10,
+   "magic": "0x4D4F4E4B"
+  },
+  {
+   "name": "Local\\NekoMOBridge-Economy-v1",
+   "size": 40,
+   "protocol": 1,
+   "magic": "0x45434F4D"
+  },
+  {
+   "name": "Local\\NekoMOBridge-Production-v3",
+   "size": 145670,
+   "protocol": 3,
+   "magic": "0x50524F44"
+  },
+  {
+   "name": "Local\\NekoMOBridge-Markers-v1",
+   "size": 364,
+   "protocol": 1,
+   "magic": "0x4D41524B"
+  }
+ ],
+ "capacities": {
+  "entity": 32768,
+  "harvester": 64,
+  "ore_cell": 128,
+  "landmark": 128,
+  "alert": 64,
+  "production_queue": 64,
+  "production_sidebar": 300,
+  "production_owned_type": 4096,
+  "marker": 3,
+  "selector_type": 12
+ },
+ "command_struct": {
+  "size": 372,
+  "format": "<40sIiiiiIii288siii",
+  "fields": [
+   "request_id[40]",
+   "unit_id",
+   "action",
+   "target_mode",
+   "x",
+   "y",
+   "target_object_id",
+   "flags",
+   "type_count",
+   "type_blob[288]",
+   "matched_count",
+   "accepted_count",
+   "failed_count"
+  ]
+ },
+ "target_modes": {
+  "0": "no target",
+  "1": "cell",
+  "2": "object_id",
+  "3": "group(x=group_number,y=replace_group)",
+  "4": "production(x=quantity)",
+  "5": "building placement(x,y=cell, target_object_id=upgrade host)",
+  "6": "support power(x,y=cell)"
+ },
+ "flags": {
+  "1": "override_team (move/retreat/explore only)",
+  "2": "append_waypoint (move/explore only)"
+ },
+ "engine_actions": [
+  {
+   "id": 1,
+   "name": "mine",
+   "target_mode": 1
+  },
+  {
+   "id": 2,
+   "name": "return",
+   "target_mode": 0
+  },
+  {
+   "id": 3,
+   "name": "retreat",
+   "target_mode": 1
+  },
+  {
+   "id": 4,
+   "name": "stop",
+   "target_mode": 0
+  },
+  {
+   "id": 5,
+   "name": "move",
+   "target_mode": 1
+  },
+  {
+   "id": 6,
+   "name": "attack",
+   "target_mode": 2
+  },
+  {
+   "id": 7,
+   "name": "repair",
+   "target_mode": 2
+  },
+  {
+   "id": 8,
+   "name": "capture",
+   "target_mode": 2
+  },
+  {
+   "id": 9,
+   "name": "enter",
+   "target_mode": 2
+  },
+  {
+   "id": 10,
+   "name": "repair_building",
+   "target_mode": 0
+  },
+  {
+   "id": 11,
+   "name": "guard",
+   "target_mode": 0
+  },
+  {
+   "id": 12,
+   "name": "unload",
+   "target_mode": 0
+  },
+  {
+   "id": 13,
+   "name": "assign_group",
+   "target_mode": 3
+  },
+  {
+   "id": 14,
+   "name": "assign_group_batch",
+   "target_mode": 3
+  },
+  {
+   "id": 15,
+   "name": "deploy",
+   "target_mode": 0,
+   "min_protocol": 9
+  },
+  {
+   "id": 16,
+   "name": "explore",
+   "target_mode": 0,
+   "min_protocol": 9
+  },
+  {
+   "id": 17,
+   "name": "produce",
+   "target_mode": 4
+  },
+  {
+   "id": 18,
+   "name": "auto_attack",
+   "target_mode": 0,
+   "min_protocol": 9
+  },
+  {
+   "id": 19,
+   "name": "hunt",
+   "target_mode": 0,
+   "min_protocol": 9
+  },
+  {
+   "id": 20,
+   "name": "place_building",
+   "target_mode": 5,
+   "min_protocol": 10
+  },
+  {
+   "id": 21,
+   "name": "support_power",
+   "target_mode": 6,
+   "min_protocol": 10
+  }
+ ],
+ "http_endpoints": [
+  {
+   "method": "GET",
+   "path": "/v1/health"
+  },
+  {
+   "method": "GET",
+   "path": "/v1/state"
+  },
+  {
+   "method": "POST",
+   "path": "/v1/entities/query"
+  },
+  {
+   "method": "POST",
+   "path": "/v1/session/control"
+  },
+  {
+   "method": "POST",
+   "path": "/v1/actions/harvester"
+  },
+  {
+   "method": "POST",
+   "path": "/v1/actions/unit"
+  },
+  {
+   "method": "POST",
+   "path": "/v1/actions/group"
+  },
+  {
+   "method": "POST",
+   "path": "/v1/actions/production"
+  },
+  {
+   "method": "POST",
+   "path": "/v1/actions/building-placement"
+  },
+  {
+   "method": "POST",
+   "path": "/v1/actions/support-power"
+  },
+  {
+   "method": "POST",
+   "path": "/v1/emergency-stop"
+  }
+ ],
+ "status_codes": {
+  "1": "accepted",
+  "-1": "control is disabled",
+  "-2": "network or unsupported game mode",
+  "-3": "unit not found / invalid player object",
+  "-4": "target cell is invalid",
+  "-5": "action is invalid",
+  "-6": "target object not found or not visible",
+  "-7": "selected unit cannot perform this action on that target"
+ },
+ "plan_level_actions": [
+  "move",
+  "attack",
+  "stop",
+  "guard",
+  "deploy",
+  "explore",
+  "produce",
+  "load",
+  "capture",
+  "repair",
+  "unload",
+  "wait"
+ ],
+ "neko_tools": {
+  "count": 55,
+  "prefix": "mental_omega_",
+  "decorators": {
+   "llm_tool": 55,
+   "message": 1,
+   "lifecycle": 2
+  }
+ },
+ "choices": {
+  "selector_kinds": {
+   "all": 0,
+   "infantry": 1,
+   "vehicle": 2,
+   "aircraft": 3
+  },
+  "selector_regions": {
+   "all": 0,
+   "left": 1,
+   "right": 2,
+   "top": 3,
+   "bottom": 4
+  },
+  "modes": {
+   "0": "campaign",
+   "3": "lan",
+   "4": "internet",
+   "5": "skirmish"
+  },
+  "entity_kinds": {
+   "1": "infantry",
+   "2": "vehicle",
+   "3": "aircraft",
+   "4": "building"
+  },
+  "owner_relations": {
+   "1": "self",
+   "2": "ally",
+   "3": "enemy",
+   "4": "neutral"
+  },
+  "alert_kinds": {
+   "1": "under_attack",
+   "2": "object_lost",
+   "3": "home_ore_low",
+   "4": "home_ore_depleted"
+  },
+  "landmark_kinds": {
+   "1": "mobile_base",
+   "2": "construction_yard",
+   "3": "tech_building"
+  },
+  "factions": {
+   "0": "unknown",
+   "1": "allied",
+   "2": "soviet",
+   "3": "epsilon",
+   "4": "foehn"
+  }
+ },
+ "live_verification": {
+  "health": "connected=True native_protocol=10 power_telemetry=True production_telemetry=True",
+  "snapshot": "frame=1506 mode=campaign network_game=False paused=False; map 106x130; house_id=3",
+  "entities": "visible=116 (enemy 56 / neutral 31 / self 29; building 53 / infantry 38 / vehicle 25)",
+  "control": "set_control(True) -> control_active=True (non-elevated writer accepted)",
+  "command_mailbox": "action=move unit_id=0 -> status=-3 last_error='invalid player object'; raw action=99 -> status=-3 (unit validated first)"
+ },
+ "findings": [
+  {
+   "severity": "medium",
+   "what": "Production header seq polled at offset 8 while struct layout puts seq at 10",
+   "evidence": "shared_memory.py:328/333 vs :44"
+  },
+  {
+   "severity": "medium",
+   "what": "single command mailbox; no retry/idempotency; request_id truncated to 39B",
+   "evidence": "shared_memory.py:557/617"
+  },
+  {
+   "severity": "medium",
+   "what": "no cross-process mutex (only in-process threading.Lock)",
+   "evidence": "shared_memory.py:163"
+  },
+  {
+   "severity": "low",
+   "what": "state() copies 4.35MB per poll",
+   "evidence": "shared_memory.py:253"
+  },
+  {
+   "severity": "low",
+   "what": "region left/right/top/bottom = projection half-split, not geography",
+   "evidence": "shared_memory.py:1048-1063"
+  },
+  {
+   "severity": "low",
+   "what": "snapshot_age_ms is time-since-seq-change, not frame age",
+   "evidence": "shared_memory.py:260-267"
+  },
+  {
+   "severity": "low",
+   "what": "economy/marker merge failures silent",
+   "evidence": "shared_memory.py:291-311/497-518"
+  },
+  {
+   "severity": "info",
+   "what": "plugin base_url 48971 vs server default 48970",
+   "evidence": "plugin.toml:26 / server.py:295"
+  },
+  {
+   "severity": "info",
+   "what": "game side is a closed custom Phobos build (DLL+PDB only, no source)",
+   "evidence": "PDB source paths"
+  }
+ ],
+ "our_stack": {
+  "obs": "Local\\RA_r_obs_<hash>, magic 'RArO' 0x4F724152, v3/v4, seqlock, entities 200, type catalog 512, per-house 8, rng state, ObsFilter fair-play",
+  "ctrl": "Local\\RA_r_ctrl_<hash>, multi-slot mailbox (cmd_write/cmd_done/cmd_err) + engine pause/step"
+ }
+}
