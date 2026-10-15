@@ -25,7 +25,7 @@
 
 | 文件 | 内容 |
 |---|---|
-| `yr_hook.cpp`（80 KB） | 注入 DLL 主体。功能键（`RA_r.ini` 的 `[Settings]`）：`Headless`、`HideUntilMatch`、`SkipRender`、`SkipLoadingScreen`、`MuteAll`、**`ForceGameSpeed`**、**`DumpScenario`**、`ObsFilter`、`Seed`、**`PauseEngineMode`**、**`PauseTest`** / `PauseTestHoldMs`、**`SwFireTest`** / `SwFireTestFrame`（超武运行时自测）、**`ObsMaxEntities`**（观测实体表上限 200..16384，默认 4096） |
+| `yr_hook.cpp`（80 KB） | 注入 DLL 主体。功能键（`RA_r.ini` 的 `[Settings]`）：`Headless`、`HideUntilMatch`、`SkipRender`、`SkipLoadingScreen`、`MuteAll`、**`ForceGameSpeed`**、**`DumpScenario`**、`ObsFilter`、`Seed`、**`PauseEngineMode`**、**`PauseTest`** / `PauseTestHoldMs`、**`SwFireTest`** / `SwFireTestFrame`（超武运行时自测）、**`ObsMaxEntities`**（观测实体表上限 200..16384，默认 4096）、**`DumpTerrain`**（1 = 开局打印地形/覆盖物/地表物直方图，2 = 另打印逐格样本） |
 | `patches.generated.h` | 生成式补丁表（含 MO/原版双签名校验） |
 | `build.ps1` | 构建脚本（`CL_EXIT=0` 即成功） |
 
@@ -57,6 +57,7 @@
 | `mo-companion.md` | **NEKO mo_companion 桥核验报告**：三层架构（改版 Phobos 的 MOBridge ⇄ 命名共享内存 ⇄ Python/HTTP/NEKO）、协议 v10 字段表、**21 个引擎动作码 / 11 个 HTTP 端点 / 55 个工具**、实机探针结果、9 条缺陷与风险 | 🆕 |
 | `mo-companion-operations.json` | 机读版：动作码表、端点表、状态码、容量、段布局、实测结论、风险清单 | 🆕 |
 | `bridge-protocol.md` | **读写桥协议（双端共同真源）**：obs v5 字段级布局（头部/类型目录 2048/逐房/实体 16384×76B，共 1,343,908 B）、字段语义、seqlock 读算法、版本与兼容策略、ctrl v1 现状与 v2 契约、契约测试断言 | 🆕 |
+| `terrain-channel.md` | **地形通道（P3）**：逐格地形/障碍读取实测证据（树=TerrainClass/沙袋=Overlay Wall/石块=Overlay IsARock + 完整类型表）、LandType 分布、通道设计（独立映射 + 类型表 + 静态格阵 + 变化环 + 动态 HP 表）、4 项未决 | 🆕 |
 | `read-inject-bridge-plan.md` | **自研读取/注入桥方案**：与我们 @@yr_hook@@ 现状对比、协议 v1 草案（obs v5 + ctrl v2）、P0–P5 实施与验收、抄什么/避什么（P0/P1 ✅ 已完成） | 🆕 |
 | `ghidra-workflow.md` | Ghidra 工作流：路径/命令/坑（工程目录不能以点号开头）、已有产出 | 🆕 |
 | `pause.md` | 引擎暂停：地址与机制、4 个调用点、两种暂停对比、实测耗时（自测 + 训练侧往返 + CPU）与陷阱 | 🆕 |
