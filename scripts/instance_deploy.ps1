@@ -33,6 +33,8 @@ param(
   [int]$SwFireTest = -1,         # -1 = 保留模板值；1 = 进局后跑一次超级武器实测（本玩家超武清单 + 迷雾格/可见格 ClickFire 对照）
   [int]$SwFireTestFrame = -1,    # -1 = 保留模板值；超武实测触发帧（进局后 framesRan）
   [int]$ObsMaxEntities = -1,     # -1 = 保留模板值；观测实体表写入上限（200..16384，v5）
+  [int]$ObsTerrain = -1,         # -1 = 保留模板值；地形区开关（0/1，v6）
+  [int]$ObsTerrainPeriod = -1,   # -1 = 保留模板值；地形扫描周期（帧，v6）
   [switch]$KeepMovies,
   [string]$MapSource = 'E:\Mental Omega\spawnmap.ini',
   [string]$SpawnTemplate = 'configs\spawn.default.ini',
@@ -95,6 +97,8 @@ $out = foreach ($line in $tpl) {
   elseif ($PauseTest -ge 0 -and $line -match '^\s*PauseTest\s*=') { 'PauseTest=' + $PauseTest }
   elseif ($SwFireTestFrame -ge 0 -and $line -match '^\s*SwFireTestFrame\s*=') { 'SwFireTestFrame=' + $SwFireTestFrame }
   elseif ($ObsMaxEntities -ge 0 -and $line -match '^\s*ObsMaxEntities\s*=') { 'ObsMaxEntities=' + $ObsMaxEntities }
+  elseif ($ObsTerrain -ge 0 -and $line -match '^\s*ObsTerrain\s*=') { 'ObsTerrain=' + $ObsTerrain }
+  elseif ($ObsTerrainPeriod -ge 0 -and $line -match '^\s*ObsTerrainPeriod\s*=') { 'ObsTerrainPeriod=' + $ObsTerrainPeriod }
   elseif ($SwFireTest -ge 0 -and $line -match '^\s*SwFireTest\s*=') { 'SwFireTest=' + $SwFireTest }
   else { $line }
 }

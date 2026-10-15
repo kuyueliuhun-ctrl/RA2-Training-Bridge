@@ -50,7 +50,10 @@ terrain-cell (42,43): land=Clear overlay=-[flags=0,str=0] terrain=utility pole 1
 
 **开销**：静态阵 4 B/格 → Death.mmx 65 KB、Carville 27 KB（一次性）；变化环每次变化 16 B；动态 HP 表几 KB/帧。比 obs 段（1.34 MB）小一到两个数量级，且**不逐帧全写**（每 N 帧扫一遍对比或按变化环），对帧率无影响。
 
-## 4. 未决项（实现前需要补的）
+## 4. 原始未决项（**已按用户口径落定：不再需要人工判定**）
+
+> 这两项原本是「实现前必须补」的语义缺口；用户决定不补——把类型身份与真属性原样编码，让模型自己学。
+
 
 1. **"可碾"属性**：`OverlayTypeClass` 里没有 `Crushable`（YRpp 未声明；Stone/树 的可碾性来自 rules 的 `Crushable=` 或引擎自带逻辑）。两条路：① 反推该字段偏移后直接读；② 维护一张名字表（我们已在 `docs/` 记录候选：Sandbags/Fence 可碾，Rock 不可碾）。**先按 ① 做，失败再落 ②**。
 2. **树的"挡路"语义**：`TerrainTypeClass` 有 `TemperateOccupationBits/SnowOccupationBits`（占位位），需实测树/灯杆的值来区分"挡路"与"纯装饰"。

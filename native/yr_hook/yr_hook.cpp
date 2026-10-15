@@ -289,6 +289,60 @@ struct ObsEntity
     long cap_flags;      // 位域：b0 工程师 b1 可展开 b2 可载员
 };
 
+// ---- 地形区（v6）----------------------------------------------------------------------
+// 逐格地形：地板类型 + 覆盖物（沙袋/围墙/石块/矿石/箱子）+ 地表物（树/装饰）+ 占位对象 + 桥 + 遮蔽。
+// 设计口径（用户定）：**不做人工语义判定**（既不猜「可碾」也不猜「挡路」），而是把引擎解析出的
+// 类型身份与真属性原样编码：格阵只存类型字典下标，字典带 hash（跨会话稳定）+ 名称 + flags + 强度；
+// 可破坏物（树等）的当前 HP 另用稀疏表给。模型自己从 (类型, 属性, HP 变化) 里学语义。
+static const long kObsTerrMax       = 512 * 512;   // 格阵容量（地图超限则截断并置位）
+static const long kObsTerrDictCap   = 256;         // 类型字典容量（用引擎数组下标直存）
+static const long kObsTerrHpCap     = 2048;        // 可破坏物 HP 稀疏表容量
+static const long kObsTerrChangeCap = 256;         // 变化环容量
+
+// 格阵位域（u32）：
+//   [0:3] LandType  [4] 有覆盖物 [5:12] 覆盖物下标 [13] 有地表物 [14:21] 地表物下标
+//   [22] 桥 [23] 遮蔽 [24] 建筑 [25] 载具 [26] 步兵 [27] 飞行器 [28] 箱子 [29] 墙类 [30] 岩石 [31] 保留
+static const unsigned int kCellLandMask  = 0xFu;
+static const unsigned int kCellHasOv     = 1u << 4;
+static const int          kCellOvShift   = 5;
+static const unsigned int kCellHasTe     = 1u << 13;
+static const int          kCellTeShift   = 14;
+static const unsigned int kCellBridge    = 1u << 22;
+static const unsigned int kCellShrouded  = 1u << 23;
+static const unsigned int kCellBuilding  = 1u << 24;
+static const unsigned int kCellUnit      = 1u << 25;
+static const unsigned int kCellInfantry  = 1u << 26;
+static const unsigned int kCellAircraft  = 1u << 27;
+static const unsigned int kCellCrate     = 1u << 28;
+static const unsigned int kCellWall      = 1u << 29;   // 写侧便利位（覆盖物 Wall=1）
+static const unsigned int kCellRock      = 1u << 30;   // 写侧便利位（覆盖物 IsARock=1）
+
+// 覆盖物 flags 位（与 kCellWall/kCellRock 同源，放在字典里更全）
+static const long kOvFlag_Wall = 1, kOvFlag_Rock = 2, kOvFlag_Rubble = 4, kOvFlag_Tiberium = 8,
+                  kOvFlag_Crate = 16, kOvFlag_Explodes = 32, kOvFlag_Chain = 64, kOvFlag_Overrides = 128;
+// 地表物 flags 位
+static const long kTeFlag_Flammable = 1, kTeFlag_Water = 2, kTeFlag_Tiberium = 4,
+                  kTeFlag_Veinhole = 8, kTeFlag_Animated = 16;
+
+struct ObsTerrDictEntry
+{
+    unsigned int hash;   // FNV-1a(类型名)：与实体 type_index 同口径，跨会话/跨局稳定
+    long flags;          // 覆盖物 kOvFlag_* / 地表物 kTeFlag_*
+    long strength;       // 类型强度（覆盖物 Strength；地表物 Strength）
+    char name[24];       // 类型 ID
+};
+
+struct ObsTerrHpEntry { long cell; long hp; };            // 可破坏物当前血量（稀疏）
+struct ObsTerrChange  { long frame; long cell; unsigned int old_packed; unsigned int new_packed; };
+
+static int g_obsTerrain       = 1;   // ObsTerrain（1 = 写地形区）
+static int g_obsTerrainPeriod = 4;   // ObsTerrainPeriod（每 N 帧扫一次变化；换图时立即全写）
+static unsigned int g_terrCur[kObsTerrMax]  = {0};   // 本次扫描结果（scratch）
+static unsigned int g_terrPrev[kObsTerrMax] = {0};   // 上次写入共享内存的结果（用于 diff）
+static long g_terrPrevCells = 0;
+static long g_terrPrevMatch = -1;
+static long g_terrChangeWrite = 0;   // 变化环写入计数（单调）
+
 struct ObsBlock
 {
     unsigned int magic;          // 'RArO'
@@ -319,6 +373,26 @@ struct ObsBlock
     volatile long obs_house_count;
     ObsHouse obs_houses[8];      // 逐房经济（受控玩家可多于一房）
     ObsEntity entities[kObsEntityCap];    // 实体表（帧边界重写；只用前 entity_count 条）
+    // ---- v6：地形区（独立 seqlock；换图全写，之后只写变化的格子）----
+    volatile long terr_seq;           // 奇=写入中 / 偶=可读（与主 seq 独立）
+    volatile long terr_frame;         // 最近一次写入的帧号
+    volatile long terr_match_id;      // 地图身份（= match_id；换局/换图时变化）
+    volatile long terr_width;
+    volatile long terr_height;
+    volatile long terr_origin_x;      // MapRect.X
+    volatile long terr_origin_y;      // MapRect.Y
+    volatile long terr_cells;         // 已写入格数 = width*height（截断时为容量）
+    volatile long terr_truncated;     // 1 = 地图超出 kObsTerrMax，只写了前 terr_cells 格
+    volatile long terr_scan_frame;    // 扫描时引擎帧号
+    volatile long terr_change_write;  // 变化环写入计数（单调；读侧按此判断新旧）
+    volatile long terr_hp_count;      // HP 稀疏表条数（可破坏物）
+    volatile long terr_overlay_count; // 覆盖物字典条数
+    volatile long terr_terrain_count; // 地表物字典条数
+    ObsTerrDictEntry terrOverlay[kObsTerrDictCap];
+    ObsTerrDictEntry terrTerrain[kObsTerrDictCap];
+    ObsTerrHpEntry   terrHp[kObsTerrHpCap];
+    ObsTerrChange    terrChanges[kObsTerrChangeCap];
+    unsigned int     terrCells[kObsTerrMax];
 };
 static const unsigned int kObsMagic = 0x4F724152u;  // "RArO"
 ObsBlock* g_obs = nullptr;
@@ -351,12 +425,12 @@ void EnsureObs()
     if (g_obs->magic != kObsMagic) {
         memset(g_obs, 0, sizeof(ObsBlock));
         g_obs->magic = kObsMagic;
-        g_obs->version = 5;          // v5：类型目录带名称/属性 + 实体表可扩 + 新字段（旧版 3/4 见 git 历史）
+        g_obs->version = 6;          // v6：v5 全部内容 + 地形区（逐格 LandType/覆盖物/地表物 + 类型字典 + 变化环 + 可破坏物 HP）
     }
     g_obs->obs_filter = g_obsFilter ? 1 : 0;
     g_obs->max_entities = kObsEntityCap;
-    LogFmt("obs: shared memory '%s' ready (layout v5, sizeof=%u, typeCap=%ld, entityCap=%ld, maxEntities=%d)",
-           name, (unsigned)sizeof(ObsBlock), kObsTypeCap, kObsEntityCap, g_obsMaxEntities);
+    LogFmt("obs: shared memory '%s' ready (layout v6, sizeof=%u, typeCap=%ld, entityCap=%ld, maxEntities=%d, terrCap=%ld)",
+           name, (unsigned)sizeof(ObsBlock), kObsTypeCap, kObsEntityCap, g_obsMaxEntities, kObsTerrMax);
 }
 
 // ---- 实体身份表（指针 -> 局内稳定 id）------------------------------------------------
@@ -1115,11 +1189,189 @@ void WriteCatalogFile()
 }
 
 // 只在帧边界调用：写完 seq 为偶数，读侧用 seqlock 模式取一致快照
+// ---- 地形区写入（v6）------------------------------------------------------------------
+// 每 ObsTerrainPeriod 帧扫一遍全图（换图/换局/强制时立即全写）：
+//   ① 整图读进 scratch（不碰共享内存）② 与上次写入 diff ③ 只写变化的格 + 变化环 + 可破坏物 HP
+static void RefreshTerrDicts(ObsBlock* o)
+{
+    long ovN = 0;
+    int const ovCount = OverlayTypeClass::Array.Count;
+    for (int i = 0; i < ovCount && i < (int)kObsTerrDictCap; ++i) {
+        OverlayTypeClass* const pO = OverlayTypeClass::Array.GetItem(i);
+        if (!pO)
+            continue;
+        ObsTerrDictEntry& d = o->terrOverlay[i];
+        d.hash = (unsigned long)Fnv1a(pO->Name);
+        long f = 0;
+        if (pO->Wall)        f |= kOvFlag_Wall;
+        if (pO->IsARock)     f |= kOvFlag_Rock;
+        if (pO->IsRubble)    f |= kOvFlag_Rubble;
+        if (pO->Tiberium)    f |= kOvFlag_Tiberium;
+        if (pO->Crate)       f |= kOvFlag_Crate;
+        if (pO->Explodes)    f |= kOvFlag_Explodes;
+        if (pO->ChainReaction) f |= kOvFlag_Chain;
+        if (pO->Overrides)   f |= kOvFlag_Overrides;
+        d.flags = f;
+        d.strength = pO->Strength;
+        lstrcpynA(d.name, pO->Name, (int)sizeof(d.name));
+        ovN = i + 1;
+    }
+    o->terr_overlay_count = ovN;
+    long teN = 0;
+    for (int i = 0; i < TerrainTypeClass::Array.Count; ++i) {
+        TerrainTypeClass* const pT = TerrainTypeClass::Array.GetItem(i);
+        if (!pT)
+            continue;
+        int const slot = pT->ArrayIndex;
+        if (slot < 0 || slot >= (int)kObsTerrDictCap)
+            continue;
+        ObsTerrDictEntry& d = o->terrTerrain[slot];
+        d.hash = (unsigned long)Fnv1a(pT->Name);
+        long f = 0;
+        if (pT->IsFlammable)     f |= kTeFlag_Flammable;
+        if (pT->WaterBound)      f |= kTeFlag_Water;
+        if (pT->SpawnsTiberium)  f |= kTeFlag_Tiberium;
+        if (pT->IsVeinhole)      f |= kTeFlag_Veinhole;
+        if (pT->IsAnimated)      f |= kTeFlag_Animated;
+        d.flags = f;
+        d.strength = pT->Strength;
+        lstrcpynA(d.name, pT->Name, (int)sizeof(d.name));
+        if (slot + 1 > teN)
+            teN = slot + 1;
+    }
+    o->terr_terrain_count = teN;
+}
+
+static void WriteTerrain(bool force)
+{
+    if (!g_obs || !g_obsTerrain)
+        return;
+    RectangleStruct const& r = MapClass::Instance.MapRect;
+    int const w = r.Width, h = r.Height;
+    if (w <= 0 || h <= 0)
+        return;
+    long const frame = g_ctrl ? g_ctrl->currentFrame : 0;
+    long const matchId = g_ctrl ? g_ctrl->matchId : 0;
+    long const cells = (long)w * (long)h;
+    long const cap = (cells <= kObsTerrMax) ? cells : kObsTerrMax;
+    bool const mapChanged = (matchId != g_terrPrevMatch) || (cells != g_terrPrevCells);
+    if (!force && !mapChanged) {
+        int const period = (g_obsTerrainPeriod > 0) ? g_obsTerrainPeriod : 1;
+        if (period > 1 && (frame % period) != 0)
+            return;
+    }
+
+    static ObsTerrHpEntry hpScratch[kObsTerrHpCap];
+    long hpN = 0;
+    for (long i = 0; i < cap; ++i) {
+        CellStruct cs{ (short)(r.X + (i % w)), (short)(r.Y + (i / w)) };
+        CellClass* const pC = MapClass::Instance.TryGetCellAt(cs);
+        unsigned int packed = 0;
+        if (pC) {
+            packed |= ((unsigned int)pC->LandType) & kCellLandMask;
+            int const oi = pC->OverlayTypeIndex;
+            if (oi >= 0 && oi < (int)kObsTerrDictCap) {
+                packed |= kCellHasOv | ((unsigned int)oi << kCellOvShift);
+                OverlayTypeClass* const pO = OverlayTypeClass::Array.GetItem(oi);
+                if (pO) {
+                    if (pO->Wall)    packed |= kCellWall;
+                    if (pO->IsARock) packed |= kCellRock;
+                    if (pO->Crate)   packed |= kCellCrate;
+                }
+            }
+            TerrainClass* const pTer = pC->GetTerrain(false);
+            if (pTer) {
+                TerrainTypeClass* const pTT = pTer->Type;
+                int const ti = pTT ? pTT->ArrayIndex : -1;
+                if (ti >= 0 && ti < (int)kObsTerrDictCap) {
+                    packed |= kCellHasTe | ((unsigned int)ti << kCellTeShift);
+                    if (hpN < kObsTerrHpCap && pTer->Health > 0) {
+                        hpScratch[hpN].cell = i;
+                        hpScratch[hpN].hp = pTer->Health;
+                        ++hpN;
+                    }
+                }
+            }
+            if (pC->ContainsBridge())
+                packed |= kCellBridge;
+            if (pC->IsShrouded())
+                packed |= kCellShrouded;
+            for (ObjectClass* pObj = pC->FirstObject; pObj; pObj = pObj->NextObject) {
+                switch (pObj->WhatAmI()) {
+                case AbstractType::Building: packed |= kCellBuilding; break;
+                case AbstractType::Unit:     packed |= kCellUnit; break;
+                case AbstractType::Infantry: packed |= kCellInfantry; break;
+                case AbstractType::Aircraft: packed |= kCellAircraft; break;
+                default: break;
+                }
+            }
+        }
+        g_terrCur[i] = packed;
+    }
+
+    static ObsTerrChange chScratch[kObsTerrChangeCap];
+    long changed = 0;
+    for (long i = 0; i < cap; ++i) {
+        if (!force && !mapChanged && g_terrCur[i] == g_terrPrev[i])
+            continue;
+        if (changed < kObsTerrChangeCap) {
+            chScratch[changed].frame = frame;
+            chScratch[changed].cell = i;
+            chScratch[changed].old_packed = (force || mapChanged) ? 0u : g_terrPrev[i];
+            chScratch[changed].new_packed = g_terrCur[i];
+        }
+        ++changed;
+    }
+    if (!force && !mapChanged && changed == 0) {
+        g_obs->terr_scan_frame = frame;   // 心跳：扫过但无变化（不动 terr_seq，读侧无需重读）
+        return;
+    }
+    bool const fullWrite = force || mapChanged || (changed > kObsTerrChangeCap);
+
+    g_obs->terr_seq += 1;                          // 奇 = 写入中
+    if (fullWrite) {
+        g_obs->terr_match_id = matchId;
+        g_obs->terr_width = w;
+        g_obs->terr_height = h;
+        g_obs->terr_origin_x = r.X;
+        g_obs->terr_origin_y = r.Y;
+        g_obs->terr_cells = cap;
+        g_obs->terr_truncated = (cells > kObsTerrMax) ? 1 : 0;
+        RefreshTerrDicts(g_obs);
+        memcpy(g_obs->terrCells, g_terrCur, (size_t)cap * sizeof(unsigned int));
+        g_terrChangeWrite = 0;
+        g_obs->terr_change_write = 0;
+    } else {
+        for (long i = 0; i < changed; ++i) {
+            long const c = chScratch[i].cell;
+            g_obs->terrCells[c] = g_terrCur[c];
+            g_obs->terrChanges[g_terrChangeWrite % kObsTerrChangeCap] = chScratch[i];
+            ++g_terrChangeWrite;
+        }
+        g_obs->terr_change_write = g_terrChangeWrite;
+    }
+    g_obs->terr_hp_count = hpN;
+    for (long i = 0; i < hpN; ++i)
+        g_obs->terrHp[i] = hpScratch[i];
+    g_obs->terr_frame = frame;
+    g_obs->terr_scan_frame = frame;
+    g_obs->terr_seq += 1;                          // 偶 = 稳定
+    memcpy(g_terrPrev, g_terrCur, (size_t)cap * sizeof(unsigned int));
+    g_terrPrevCells = cells;
+    g_terrPrevMatch = matchId;
+    if (fullWrite)
+        LogFmt("terrain(v6): %dx%d cells=%ld truncated=%ld overlayKinds=%ld terrainKinds=%ld hp=%ld",
+               w, h, cap, g_obs->terr_truncated, g_obs->terr_overlay_count, g_obs->terr_terrain_count, hpN);
+    else
+        LogFmt("terrain(v6): %ld cell(s) changed at frame %ld (hp=%ld)", changed, frame, hpN);
+    FlushLog();
+}
+
 void WriteObs()
 {
     if (!g_obs)
         return;
-    g_obs->seq = (g_obs->seq | 1) + 1;      // 变奇：开始写
+    g_obs->seq += 1;                         // 变奇：开始写（seqlock：奇 = 写入中，偶 = 稳定）
     g_obs->frame = *reinterpret_cast<volatile long*>(0xA8ED84u);
     g_obs->match_id = g_ctrl ? g_ctrl->matchId : 0;
     g_obs->seed = Game::Seed;
@@ -1359,7 +1611,7 @@ void WriteObs()
         g_obs->rng2 = scen ? (long)scen->Random.Next2 : 0;
     }
 
-    g_obs->seq = g_obs->seq & ~1L;          // 变偶：完成
+    g_obs->seq += 1;                         // 变偶：完成（seq 单调 +2，读侧按「奇=写入中」重试）
 }
 
 // ---- 类型查找（按名称 hash，覆盖建筑/载具/步兵/空军）----------------------------------
@@ -1941,11 +2193,15 @@ void LoadSpawnConfig()
         g_hideUntilMatch    = ini->ReadInteger(S, "HideUntilMatch", 1);
         g_obsFilter         = ini->ReadInteger(S, "ObsFilter", 0);
         g_obsMaxEntities    = ini->ReadInteger(S, "ObsMaxEntities", 4096);
+        g_obsTerrain        = ini->ReadInteger(S, "ObsTerrain", 1);
+        g_obsTerrainPeriod  = ini->ReadInteger(S, "ObsTerrainPeriod", 4);
+        if (g_obsTerrainPeriod < 1) g_obsTerrainPeriod = 1;
         if (g_obsMaxEntities < 200) g_obsMaxEntities = 200;
         if (g_obsMaxEntities > (int)kObsEntityCap) g_obsMaxEntities = (int)kObsEntityCap;
         LogFmt("config(%s): Headless=%d HideUntilMatch=%d SkipRender=%d SkipLoadingScreen=%d MuteAll=%d MuteBeforeMatch=%d ObsFilter=%d HumanHouses=%d",
                g_configFile, g_cfg.Headless, g_hideUntilMatch, g_cfg.SkipRender, g_skipLoadingScreen, g_muteAll, g_muteBeforeMatch, g_obsFilter, g_cfg.HumanHouses);
-        LogFmt("config(%s): ObsMaxEntities=%d (layout v5, entityCap=%d)", g_configFile, g_obsMaxEntities, (int)kObsEntityCap);
+        LogFmt("config(%s): ObsMaxEntities=%d entityCap=%d ObsTerrain=%d ObsTerrainPeriod=%d",
+               g_configFile, g_obsMaxEntities, (int)kObsEntityCap, g_obsTerrain, g_obsTerrainPeriod);
         LogFmt("config(%s): PauseEngineMode=%d PauseTest=%d PauseTestHoldMs=%d",
                g_configFile, g_pauseEngine, g_pauseTest, g_pauseTestHoldMs);
         char buf[256] = "";
@@ -2084,6 +2340,9 @@ bool StartSkirmish(const char* scenarioName)
     g_ctrl->last_status = 0;
     g_ctrl->idempotent_hits = 0;
     IdemReset();
+    g_terrPrevMatch = -1;   // 换局：强制地形区全写（含类型字典刷新）
+    g_terrPrevCells = 0;
+    g_terrChangeWrite = 0;
         // 进局：恢复音频总开关（MuteAll 时不恢复——该实例要求全程静音）
         if (g_muteBeforeMatch && !g_muteAll) {
             *reinterpret_cast<volatile unsigned char*>(0x8464ACu) = g_voicesOrig;
@@ -2475,7 +2734,8 @@ DEFINE_HOOK(0x55DED5, YRHook_FrameStep_End, 0x6)
     }
     PauseSelfTestFrameEnd();   // 引擎暂停自测：恢复判定（PauseTest>0 时动作）
     SwFireTestTick();          // 超级武器实测（SwFireTest>0 时动作一次）
-    WriteObs();   // 帧边界快照
+    WriteObs();          // 帧边界快照（实体/头部）
+    WriteTerrain(false); // v6：地形区（按 ObsTerrainPeriod 节流；换图立即全写）
     return 0;
 }
 

@@ -15,12 +15,15 @@ import yr_observe as y   # noqa: E402
 
 EXPECT = {
     "MAGIC": 0x4F724152,
-    "VERSION": 5,
-    "SIZE": 1343908,          # == 游戏侧 sizeof(ObsBlock)
+    "VERSION": 6,
+    "SIZE": 2431452,          # == 游戏侧 sizeof(ObsBlock)（v6 = v5 + 地形区）
     "MAX_TYPE": 2048,
     "MAX_ENT": 16384,
     "len(TYPE)": 6,
     "len(ENT)": 19,
+    "TERR_DICT_SIZE": 36,
+    "len(TERR_HDR)": 14,
+    "SIZE_BASE": 1343908,
     "len(HEADER)": 24,
     "len(HOUSE)": 10,
     "MAX_HOUSE": 8,
@@ -33,14 +36,15 @@ def check_static() -> list:
         "MAX_TYPE": y.MAX_TYPE, "MAX_ENT": y.MAX_ENT,
         "len(TYPE)": len(y.TYPE), "len(ENT)": len(y.ENT),
         "len(HEADER)": len(y.HEADER), "len(HOUSE)": len(y.HOUSE), "MAX_HOUSE": y.MAX_HOUSE,
+        "TERR_DICT_SIZE": y.TERR_DICT_SIZE, "len(TERR_HDR)": len(y.TERR_HDR), "SIZE_BASE": y.SIZE_BASE,
     }
     bad = []
     for k, v in EXPECT.items():
         if got[k] != v:
             bad.append("%s: 期望 %r，实际 %r" % (k, v, got[k]))
     # 结构尺寸自洽：96 + 2048*48 + 4 + 8*40 + 16384*76
-    calc = 8 + 4 * (len(y.HEADER) - 2) + y.MAX_TYPE * (4 * len(y.TYPE) + 24) + 4 \
-        + y.MAX_HOUSE * 4 * len(y.HOUSE) + y.MAX_ENT * 4 * len(y.ENT)
+    calc = y.SIZE_BASE + 4 * len(y.TERR_HDR) + 2 * y.TERR_DICT_CAP * y.TERR_DICT_SIZE \
+        + y.TERR_HP_CAP * 8 + y.TERR_CHANGE_CAP * 16 + y.TERR_CELL_CAP * 4
     if calc != y.SIZE:
         bad.append("FMT 尺寸自洽失败：%d != %d" % (calc, y.SIZE))
     return bad
@@ -74,6 +78,11 @@ def check_live(instance: str) -> list:
         bad.append("版本不符：游戏侧 %d，读侧期望 %d" % (s["version"], y.VERSION))
     if s["max_entities"] != y.MAX_ENT:
         bad.append("max_entities 不符：游戏侧 %d，读侧期望 %d" % (s["max_entities"], y.MAX_ENT))
+    t = y.terrain(p, want_grid=False, want_hp=False)
+    if t is None:
+        bad.append("地形区未写入（terr_seq 一直为奇；检查 ObsTerrain 配置）")
+    elif t["terr_width"] * t["terr_height"] != t["terr_cells"] and not t["terr_truncated"]:
+        bad.append("地形区格数不符：%dx%d != %d" % (t["terr_width"], t["terr_height"], t["terr_cells"]))
     if s["entity_count"] > y.MAX_ENT or s["type_count"] > y.MAX_TYPE:
         bad.append("计数越界：entity_count=%d type_count=%d" % (s["entity_count"], s["type_count"]))
     return bad

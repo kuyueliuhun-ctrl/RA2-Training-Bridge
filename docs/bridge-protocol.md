@@ -107,6 +107,29 @@ use b                        # seq 稳定且为偶 → 一致快照
 ```
 读侧**必须**按 `entity_count / type_count` 截断，不得读满容量；`max_entities` 用于确认读侧布局与游戏侧一致。
 
+### 2.6 地形区（v6，偏移 1,343,908；独立 seqlock @@terr_seq@@）
+
+**口径（重要）**：地形区**只编码引擎解析出的类型身份与真属性**，不做人工语义判定（既不预判「可碾」也不预判「挡路」）——
+这些语义由模型从「类型 id + flags + 强度 + HP 变化」自己学。格阵里只放字典下标，字典带 @@hash@@（跨会话稳定）+ 名称 + flags + 强度。
+
+| 区段 | 偏移 | 大小 | 内容 |
+|---|---|---|---|
+| 头部 | 1,343,908 | 14×4 B | @@terr_seq@@(奇=写入中) @@terr_frame@@ @@terr_match_id@@ @@terr_width@@ @@terr_height@@ @@terr_origin_x@@ @@terr_origin_y@@ @@terr_cells@@ @@terr_truncated@@ @@terr_scan_frame@@ @@terr_change_write@@ @@terr_hp_count@@ @@terr_overlay_count@@ @@terr_terrain_count@@ |
+| 覆盖物字典 | 1,343,964 | 256×36 B | @@{hash, flags, strength, name[24]}@@（下标 = 引擎 @@OverlayTypeClass::Array@@ 下标） |
+| 地表物字典 | 1,353,180 | 256×36 B | 同上（下标 = @@TerrainTypeClass::ArrayIndex@@） |
+| 可破坏物 HP | 1,362,396 | 2048×8 B | @@{cell, hp}@@（稀疏：树等地表物的当前血量） |
+| 变化环 | 1,378,780 | 256×16 B | @@{frame, cell, old_packed, new_packed}@@ |
+| 格阵 | 1,382,876 | 512×512×4 B | 见下位域（只写 @@terr_cells@@ 个） |
+
+**格阵位域（u32）**：@@[0:3]@@ LandType（0 Clear/1 Road/2 Water/3 Rock/4 Wall/5 Tiberium/6 Beach/7 Rough/8 Ice/9 Rail/10 Tunnel/11 Weeds）@@[4]@@ 有覆盖物 @@[5:12]@@ 覆盖物下标 @@[13]@@ 有地表物 @@[14:21]@@ 地表物下标 @@[22]@@ 桥 @@[23]@@ 遮蔽 @@[24]@@ 建筑 @@[25]@@ 载具 @@[26]@@ 步兵 @@[27]@@ 飞行器 @@[28]@@ 箱子 @@[29]@@ 墙类 @@[30]@@ 岩石 @@[31]@@ 保留。
+
+**字典 flags**：覆盖物 b0 Wall b1 IsARock b2 IsRubble b3 Tiberium b4 Crate b5 Explodes b6 ChainReaction b7 Overrides；
+地表物 b0 IsFlammable b1 WaterBound b2 SpawnsTiberium b3 IsVeinhole b4 IsAnimated。
+（@@[29]/[30]@@ 与字典 flags 同源，只是便利位；消费方应优先用字典里的完整 flags 与 hash。）
+
+**写入策略**：换图/换局**全写**（含字典刷新）；之后每 @@ObsTerrainPeriod@@ 帧（默认 4）扫一遍，**只写变化的格**并追加变化环；
+完全无变化则**不动 @@terr_seq@@**（读侧无需重读）。地图超过 512×512 时截断并置 @@terr_truncated@@。
+
 ## 3. 实体 id 语义
 
 - id 由本 DLL 分配（`EntityIdFor(ptr)`：指针 → id 的开放寻址哈希，65536 桶；`EntityPtrFor(id)` 用 id 直接索引，O(1)）。
@@ -123,7 +146,8 @@ use b                        # seq 稳定且为偶 → 一致快照
 ## 5. 版本与兼容策略
 
 - 布局版本写在头部 `version`。**读侧遇到非本版本直接报错**（`tools/yr_observe.py` 会打印期望/实际版本），不猜布局。
-- 旧版历史：v3 = 全知版（实体 200、类型 512、无新字段）；v4 = 同布局 + 可见性过滤。v5 = 本文件（类型 2048 + 名称/属性、实体 16384 容量、新增 8 个实体字段、头部 +2 字段）。
+- 旧版历史：v3 = 全知版（实体 200、类型 512、无新字段）；v4 = 同布局 + 可见性过滤；v5 = 类型 2048 + 名称/属性、实体 16384 容量、8 个新实体字段。**v6 = v5 + 地形区（§2.6）**，本文件即 v6。
+- **seqlock 极性**（v6 修正）：``seq` / `terr_seq` 为**奇 = 写入中、偶 = 稳定**，每次写入单调 +2。旧版实现里主 seq 实际恒为偶（写入期间不置奇），读侧只能靠「两次读值相等」兜底；v6 起双端都按标准极性走。
 - 段大小 = `sizeof(ObsBlock)`；读侧映射同样大小，若不匹配（旧 DLL）`MapViewOfFile` 会失败并明确报错。
 
 ## 6. 控制通道 ctrl（**v3 已实现**，2026-10-15；旧 v1/v2 布局作废）

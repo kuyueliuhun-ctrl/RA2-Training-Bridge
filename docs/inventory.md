@@ -15,7 +15,7 @@
 | `tools/ghidra_scripts/StrXref.java` | **按字符串找引用 + 反编译**：给定子串（如 `SW.FireIntoShroud`）→ 列出所有引用点与所在函数 + 反编译 | 🆕 |
 | `tools/ghidra_scripts/FindDisp.java` | **按结构体位移找使用点**：给定偏移（如 `0x1e3`/`0x480`）→ 扫全程序指令操作数 → 定位字段读写点并反编译 | 🆕 |
 | `tools/pause_latency.py` | **暂停/恢复往返延迟测量**：写控制块 → 轮询 `frames_ran`/`current_frame` 判定“真的停/动”，多轮输出 min/中位/max | 🆕 |
-| `tools/yr_observe.py` | 读观测块 **obs v5**（seqlock；类型目录带名称/属性；实体 19 字段含 relation/alive/controllable/visible/veterancy/passengers/cap_flags）；过滤 `--entities --relation --kind --house`、测速 `--fps N`；版本不符直接报错 | 更新 |
+| `tools/yr_observe.py` | 读观测块 **obs v6**（含地形区：`--terrain` 摘要 / `--terrain-cell X Y` / `--terrain-box` ASCII 图 / `--terrain-kinds` 字典 / `--terrain-changes` 变化 / `--terrain-ppm` 分类图）（seqlock；类型目录带名称/属性；实体 19 字段含 relation/alive/controllable/visible/veterancy/passengers/cap_flags）；过滤 `--entities --relation --kind --house`、测速 `--fps N`；版本不符直接报错 | 更新 |
 | `tools/yr_control.py` / `yr_cmd.py` / `yr_launch.py` / `yr_stop.py` | 观测块写入、命令投递、启动、停止；`yr_cmd.py` 已升级 **ctrl v3**（`status`/`slots`/`--req` 幂等/`--wait` + `latency_ms`，退出码 0 = 被接受） | 更新 |
 | `tools/gen_patches.py` | 由补丁表生成 `patches.generated.h` | 既有 |
 | `tools/capture_window.ps1` / `window_dump*.ps1` / `window_state.ps1` | 窗口截图与状态检查 | 既有 |
@@ -25,7 +25,7 @@
 
 | 文件 | 内容 |
 |---|---|
-| `yr_hook.cpp`（80 KB） | 注入 DLL 主体。功能键（`RA_r.ini` 的 `[Settings]`）：`Headless`、`HideUntilMatch`、`SkipRender`、`SkipLoadingScreen`、`MuteAll`、**`ForceGameSpeed`**、**`DumpScenario`**、`ObsFilter`、`Seed`、**`PauseEngineMode`**、**`PauseTest`** / `PauseTestHoldMs`、**`SwFireTest`** / `SwFireTestFrame`（超武运行时自测）、**`ObsMaxEntities`**（观测实体表上限 200..16384，默认 4096）、**`DumpTerrain`**（1 = 开局打印地形/覆盖物/地表物直方图，2 = 另打印逐格样本） |
+| `yr_hook.cpp`（80 KB） | 注入 DLL 主体。功能键（`RA_r.ini` 的 `[Settings]`）：`Headless`、`HideUntilMatch`、`SkipRender`、`SkipLoadingScreen`、`MuteAll`、**`ForceGameSpeed`**、**`DumpScenario`**、`ObsFilter`、`Seed`、**`PauseEngineMode`**、**`PauseTest`** / `PauseTestHoldMs`、**`SwFireTest`** / `SwFireTestFrame`（超武运行时自测）、**`ObsMaxEntities`**（观测实体表上限 200..16384，默认 4096）、**`DumpTerrain`**（1 = 开局打印地形/覆盖物/地表物直方图，2 = 另打印逐格样本）、**`ObsTerrain`** / **`ObsTerrainPeriod`**（地形区开关 / 扫描周期，v6） |
 | `patches.generated.h` | 生成式补丁表（含 MO/原版双签名校验） |
 | `build.ps1` | 构建脚本（`CL_EXIT=0` 即成功） |
 
@@ -128,6 +128,7 @@
 - **目标模型**：1070 个目标 / 476 个带解锁边 / 64 个纯文字叙事标记；叙事型目标的完成由**其他**触发器的 `EVA_ObjectiveComplete` 等宣布。
 - **MO 超武非法**（2026-10-14 实测）：`SW.FireIntoShroud=no` 的拒绝发生在**光标/Action 层**——Ares 闸 `+0x33EB0` 调 `MapClass::IsLocationShrouded`(0x586360)，有雾格返回 Action **0x7F（拒）**、可见格 **0x7E（准）**；MO 活目录实测 135 个类型里 62 个有差异、62/62 同向。干扰判定（`SW.Inhibitors`）在同一条光标链的动作处理器里（`Ares+0x6D900`，查 `ext+0x480`），不在 `ClickFire`/`Launch`。
 - **观测通道 obs v5**（2026-10-15 实测）：类型目录 512→**2048 且内联名称/视距/弹药/载员/属性位**（实测 `type_count=561`，旧版会被截断到 512）；实体表上限**硬上限 200 → 可配 4096（编译期 16384）**，只写实际数量那部分（`ObsMaxEntities=200` → `entity_count=200` 截断；4096 → 259 全量）；新增 `relation/alive/controllable/visible/veterancy_x100/passengers/max_passengers/cap_flags`，并修掉 `mission` 长期为 0 的占位；实体身份表从 O(n) 线性表换成 65536 桶哈希 + id 反向索引（4096 实体下不再 O(n²)）。帧率对照（Barrel.mmx + 100 单位，SkipRender）：cap=200 → 2698/2651 fps，cap=4096（259 实体）→ 2810/2775 fps ⇒ **多写 59 个实体未见退化**（差在噪声内）。
+- **地形通道 obs v6**（2026-10-15 实测）：obs 段内新增地形区（偏移 1,343,908，独立 `terr_seq`，`sizeof(ObsBlock)=2431452`）：逐格 LandType + 覆盖物下标 + 地表物下标 + 桥/遮蔽/占位位；类型字典各 256 项（hash/名称/flags/强度）——**沙袋=Overlay Wall(Sandbags,str=100)、石块=Overlay IsARock(Clear/Sand Rock)、树=TerrainClass(Tree,hp=200)、围墙/栅栏/瓦砾/箱子/矿石/木桥** 全部可分类；可破坏物 HP 稀疏表 + 变化环（抓到矿石蔓延）。**口径：不做人工语义判定，只编码类型身份与真属性，交给模型学**。实测 Death.mmx：124×132=16,368 格、地表物 360、石块 8、矿石 298、遮蔽 8,459 格；与独立探针（`DumpTerrain`）逐项吻合。另修 seqlock 极性（奇=写入中，双端一致）。
 - **控制通道 ctrl v3**（2026-10-15 实测）：命令槽双视图（兼容视图偏移与旧版逐字节一致 + 扩展视图 128 B/槽），DLL 逐条回填 `status`/`error`/`done_frame`，`req` 幂等（最近 64 条记录，重复只回放不重跑，`idempotent_hits` 计数）。实测 7 条用例：stop/move → `1 accepted`（2.1 / 1.4 ms），opcode=99 → `-5 action is invalid`，unit=99999999 → `-3 invalid executor entity`，target=99999999 → `-6 target object not found or not visible`，同 req 第二次 → 回放且 `done_frame` 与第一次相同（未重复执行）。全部往返 **< 2.2 ms**（验收线 10 ms）。
 - **NEKO mo_companion 桥**（2026-10-14 实机核验）：读取=游戏侧改版 Phobos 里的 `MOBridge` 写 4 条命名共享内存（主 v10 / 经济 v1 / 生产 v3 / 标记 v1），Python 用 `mmap` 解析；注入=改版 Phobos 里的一个编译单元（**不是** RPM/注入），全链 **ctypes 0 命中**。引擎侧动作码 **21**、状态码 **8**、NEKO 工具 **55**。本机实测：`connected=True protocol=10`、菜单态可见实体 116、非提升进程 `set_control(True)` 生效、命令邮箱回 `-3` + `invalid player object`。
 - **`expandmo99.mix`**：索引被混淆（8/12/16 字节 × 6 种字段序 + 铺满评分 + 尾部索引 + 内容锚定全部排除），内容可明文扫描但成员边界未知。
