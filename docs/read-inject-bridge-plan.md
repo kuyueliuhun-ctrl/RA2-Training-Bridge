@@ -24,12 +24,12 @@
 ## 2. 设计（协议 v1 草案）
 
 ### 2.1 分层
-`@
+```
 [游戏侧] yr_hook.dll        读引擎对象 → 写遥测段；轮询命令段 → 执行 → 写状态
 [传输层] Windows 命名共享内存  Local\RA_r_obs_<tag> / RA_r_ctrl_<tag>（同 tag = 同实例目录哈希）
 [宿主层] Python 库 ra_r_bridge.py（打开/解析/下发，无第三方依赖）
 [上层]   tools/yr_*.py（脚本） / 可选 NEKO 插件壳（薄封装，暴露工具即可）
-`@
+```
 
 ### 2.2 遥测段（obs v5，向后兼容 v3/v4：版本号在 header，Python 按版本解析）
 - header：`magic 'RArO'`、`version`、`size`、`seq`（seqlock 奇偶）、`frame`、`match_id`、`in_match`、`player_index`、`filter`。
@@ -58,7 +58,7 @@ assign_group / assign_group_batch / deploy / explore / produce / auto_attack / h
 |---|---|---|
 | P0 | ✅ **已完成**：`docs/bridge-protocol.md`（obs v5 字段级布局 + 语义 + 版本策略 + ctrl v1/v2 契约 + 契约断言） | 断言通过：`SIZE=1343908`、`MAGIC=0x4F724152`、`VERSION=5`、类型 2048 / 实体 16384 / 实体字段 19 |
 | P1 | ✅ **已完成**：obs v5（类型目录 2048 + 名称/视距/弹药/载员/属性位；实体 8 个新字段；`ObsMaxEntities` 可配；身份表换哈希） | 实测见下文「P1 实测」 |
-| P2 | ctrl v2：多槽 + 逐条 status/error_text + 幂等 id | 单条命令往返 < 10ms；超时重发不双发 |
+| P2 | ✅ **已完成**（做成 ctrl **v3**：兼容视图 + 扩展视图 + 逐条 status/error/done_frame + 幂等 req） | 实测往返 1.0–2.1 ms（< 10 ms ✓）；同 req 第二次不重复执行（done_frame 相同，idempotent_hits +1） |
 | P3 | 生产/支援技能/地标/警报/矿格旁路通道（按需，先生产） | 与 `production_status` 类查询对齐 |
 | P4 | `ra_r_bridge.py`（Python 库）+（可选）NEKO 插件壳 | 第三方脚本 5 行内可读状态/下命令 |
 | P5 | 授权门（模式白名单/网络 opt-in/急停）+ 审计日志 | 误操作可回放、可急停 |

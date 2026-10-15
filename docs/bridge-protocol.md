@@ -90,7 +90,7 @@
 | 68 | max_passengers | 类型载员位 |
 | 72 | cap_flags | 位域：b0 工程师 b1 可展开 b2 可载员（与类型目录 flags 同义） |
 
-**暂缺字段**：`group`（编组号 0-9）。本版 YRpp 未声明对应成员，需要先从引擎反推偏移（计划并入 P2）；
+**暂缺字段**：`group`（编组号 0-9）。本版 YRpp 未声明对应成员，需要先从引擎反推偏移（P2 未做，改列 **P3**）；
 在此之前「编组」只能通过 ctrl 下发 `assign_group`，读侧拿不到当前编组。
 
 **写入策略**：只写前 `entity_count` 条（不写整表）。每帧写量 ≈ `96 + 4 + 320 + entity_count×76` 字节
@@ -98,13 +98,13 @@
 
 ### 2.5 读算法（参考实现 `tools/yr_observe.py`）
 
-`@python
+```python
 a = unpack(block)            # 先读一次
 if a.seq & 1: retry          # 写入中
 b = unpack(block)
 if a.seq != b.seq: retry     # 期间被写过 → 重试（最多 300 次，每次 0.5ms）
 use b                        # seq 稳定且为偶 → 一致快照
-`@
+```
 读侧**必须**按 `entity_count / type_count` 截断，不得读满容量；`max_entities` 用于确认读侧布局与游戏侧一致。
 
 ## 3. 实体 id 语义
@@ -126,22 +126,89 @@ use b                        # seq 稳定且为偶 → 一致快照
 - 旧版历史：v3 = 全知版（实体 200、类型 512、无新字段）；v4 = 同布局 + 可见性过滤。v5 = 本文件（类型 2048 + 名称/属性、实体 16384 容量、新增 8 个实体字段、头部 +2 字段）。
 - 段大小 = `sizeof(ObsBlock)`；读侧映射同样大小，若不匹配（旧 DLL）`MapViewOfFile` 会失败并明确报错。
 
-## 6. 控制通道 ctrl（v1 现状 / v2 规划）
+## 6. 控制通道 ctrl（**v3 已实现**，2026-10-15；旧 v1/v2 布局作废）
 
-- v1（已实现）：多槽命令邮箱，每槽 5 个 long（`seq, opcode, unit, p1, p2`）+ 全局 `cmd_write / cmd_done / cmd_err` 计数；已支持 move/attack/stop/deploy/produce 等；配套 `tools/yr_cmd.py`。
-- v2（**P2，未实现**，此处先定契约）：16 槽环形；每槽 `{seq, opcode, target_kind, a, b, c, type_id[24], flags}`；回写 `status`（1 接受，负值为错误码）+ `error_text[64]` + `done_frame`；错误码沿用
-  `1 接受 / -1 控制未开 / -2 模式不允许 / -3 单位无效 / -4 目标格非法 / -5 动作非法 / -6 目标不可见 / -7 单位无法执行`；
-  发送方带 8 字节 `request_id`，重复投递同 id 只执行一次（幂等）。
+映射 @@Local\RA_r_ctrl_<tag>@@，magic `0x43724152`（"RArC"），**version 3**，**sizeof(CtrlBlock) = 2432 B**。
+
+### 6.1 布局
+
+| 偏移 | 内容 |
+|---|---|
+| 0 | magic(u32) |
+| 4 | version(u32) = 3 |
+| 8 | paused / steps / framesRan / currentFrame / unused / matchId / seed / startFrame / inMatch（9×long） |
+| 44 | cmd_write / cmd_done / cmd_err（3×long） |
+| 56 | **兼容视图** `long legacy[16][5]` = `{seq, opcode, entity_id, p1, p2}` —— 偏移与历史 v1 完全一致，旧脚本（20 B 步长）继续可用 |
+| 376 | **扩展视图** `CtrlSlot slots[16]`，每槽 128 B：10×long `(seq, opcode, entity_id, p1, p2, req_lo, req_hi, type_hash, status, done_frame)` + `type_id[24]` + `error[64]` |
+| 2424 | last_status（最近一次 status） |
+| 2428 | idempotent_hits（因幂等键重复而跳过执行的命令数） |
+
+两个视图按同一下标 `cmd_write % 16` 寻址：客户端两个视图都写（基本字段一致），**DLL 永远把执行结果写进扩展视图**。
+
+### 6.2 命令与参数
+
+| opcode | 名称 | entity_id | p1 | p2 |
+|---|---|---|---|---|
+| 1 | move | 执行者实体 id | 目标格 x | 目标格 y |
+| 2 | attack | 执行者实体 id | 目标实体 id | — |
+| 3 | stop | 执行者实体 id | — | — |
+| 4 | deploy | 执行者实体 id | — | — |
+| 5 | produce | 房号（-1 = 本机玩家） | 类型名 FNV-1a hash | 房号（兼容位） |
+| 6 | place | 房号（-1 = 本机玩家） | 目标格 x | 目标格 y |
+
+### 6.3 状态码（DLL 回填 `status` + `error` + `done_frame`）
+
+| status | 含义 |
+|---|---|
+| 1 | accepted |
+| 0 | pending（尚未处理） |
+| -1 / -2 | 预留：控制未开 / 模式不允许（P5 授权门） |
+| -3 | invalid executor entity（执行者不存在/已消失） |
+| -4 | target cell is invalid |
+| -5 | action is invalid（opcode 不支持等） |
+| -6 | target object not found or not visible |
+| -7 | unit cannot perform this action |
+| -21 / -22 | type not found / house not found |
+| -23 / -24 | no factory building for this type / production request rejected |
+| -25 | factory allocation failed |
+| -26 / -27 | no building awaiting placement / no valid cell near target |
+
+### 6.4 幂等
+
+扩展视图 `req_lo/req_hi` 非 0 时构成请求键：DLL 保留最近 **64** 条 `(req → status, frame)` 记录，重复投递同键**不重复执行**，只回放上次结果并令 `idempotent_hits` +1。（兼容视图客户端不设 req，行为与旧版一致。）
+
+### 6.5 客户端
+
+@@tools/yr_cmd.py@@（`status / slots / move / attack / stop / deploy / produce / place / raw`，选项 `--unit --target --cell --type --house --req --wait --opcode`）：
+每次下发都可 `--wait` 轮询本槽 status 并打印 `latency_ms`；退出码 0 = 该命令被接受。
+
+### 6.6 P2 实测（2026-10-15，stock inst09，Barrel.mmx + UnitCount=100）
+
+| 用例 | status | 文本 | 往返 |
+|---|---|---|---|
+| stop（真实单位 id=141） | 1 | accepted | 2.106 ms |
+| move（格 77,118） | 1 | accepted | 1.427 ms |
+| raw opcode=99 | -5 | action is invalid | 1.572 ms |
+| stop（unit=99999999） | -3 | invalid executor entity | 1.402 ms |
+| attack（target=99999999） | -6 | target object not found or not visible | 1.082 ms |
+| stop + 同 req 第二次 | 1（回放） | accepted，idempotent_hits 0→1 | 1.597 ms |
+
+⇒ 全部往返 **< 2.2 ms**（验收线 10 ms）；同 req 第二次的 `done_frame` 与第一次相同（74895），证明**没有重复执行**。
+
+### 6.7 其它
+
+- 日志：`ctrl: shared memory ... ready (v3, sizeof=2432 ...)`。
+- 兼容视图的存在是为了不打断已有脚本（`.local/tools/day3_*.py` 等按 20 B 步长读写）；新代码请用扩展视图。
 
 ## 7. 契约测试（改布局必须过）
 
-`@python
+```python
 import struct, sys; sys.path.insert(0, "tools"); import yr_observe as y
 assert y.MAGIC == 0x4F724152 and y.VERSION == 5
 assert y.SIZE == 1343908                       # == 游戏侧 sizeof(ObsBlock)
 assert y.MAX_TYPE == 2048 and y.MAX_ENT == 16384
 assert len(y.ENT) == 19 and len(y.TYPE) == 6
-`@
+```
 （WARNING: 这条断言与 `yr_hook.log` 里的 `obs: shared memory ... (layout v5, sizeof=1343908 ...)` 必须一致。）
 
 ## 8. 与 mo_companion v10 的对照（为什么要这么设计）

@@ -20,7 +20,7 @@
 
 ## 1. 三层架构（实测链路）
 
-`@
+```
 gamemd.exe（MO）+ Phobos.dll（改版：内含 MOBridge 编译单元）
    │  OnGameFrame / OnScenarioEnd / Start 钩子
    │  ① 读引擎对象 → 写 4 条命名共享内存
@@ -29,7 +29,7 @@ gamemd.exe（MO）+ Phobos.dll（改版：内含 MOBridge 编译单元）
 本地 HTTP Bridge（127.0.0.1:48971，由 NEKO 侧进程内启动，real_bridge/）
    ▼
 NEKO 主进程 → 插件 mo_companion（9466 行 plugin.py + 55 个 llm_tool）
-`@
+```
 
 ## 2. 游戏侧证据（改版 Phobos）
 

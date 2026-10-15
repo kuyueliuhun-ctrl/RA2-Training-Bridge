@@ -132,14 +132,25 @@ namespace {
 void LogFmt(char const* fmt, ...);   // 前向声明：EnsureCtrl 早于其定义使用
 void FlushLog();                    // 同上：ProcessCommands 早于其定义使用
 
-// ---- 控制块（每实例一份命名共享内存；训练侧读写，无需逐帧文件 IO）--------------------
-// 训练侧命令（写入槽位后 cmd_write++；DLL 执行后 cmd_done++）
-struct CtrlCommand
+// ---- 控制块 v3（每实例一份命名共享内存；训练侧读写，无需逐帧文件 IO）-------------------
+// 命令槽有**两个视图**，都按同一个下标（cmd_write % 16）寻址：
+//   ① 兼容视图 legacy[16][5]：与历史版本逐字节一致（旧脚本按 20B 步长读写仍然有效）
+//   ② 扩展视图 slots[16]：多幂等键/类型文本，并由 DLL 回填 status/done_frame/error
+// 新客户端两个视图都写（基本字段一致）；DLL 永远把执行结果写进扩展视图。
+// 幂等：扩展视图 req_lo/req_hi 非 0 时，同一 req 只执行一次（重复投递回放上次结果）。
+struct CtrlSlot
 {
-    long seq;        // 非 0 表示该槽有效
-    long opcode;     // 1=move(格坐标 p1,p2) 2=attack(p1=目标实体 id) 3=stop 4=deploy
-    long entity_id;  // 执行者实体 id
-    long p1, p2;
+    long seq;          // 1..（非 0 表示该槽有效）
+    long opcode;       // 1=move 2=attack 3=stop 4=deploy 5=produce 6=place
+    long entity_id;    // 执行者实体 id（produce/place 时是房号；-1 = 本机玩家）
+    long p1, p2;       // 参数（move/place：格坐标 x,y；attack：目标实体 id；produce：类型哈希）
+    long req_lo;       // 幂等键低 32 位（0 = 不做幂等）
+    long req_hi;       // 幂等键高 32 位
+    long type_hash;    // 类型哈希（produce/place 便于人读；0 = 忽略）
+    long status;       // DLL 回填：0 未处理 / 1 接受 / 负值 = 错误码（见 §状态码）
+    long done_frame;   // DLL 回填：执行时的引擎帧号
+    char type_id[24];  // 类型 ID 文本（诊断用，可空）
+    char error[64];    // DLL 回填：错误文本（空 = 接受）
 };
 
 struct CtrlBlock
@@ -157,8 +168,11 @@ struct CtrlBlock
     volatile long inMatch;      // 1 = 已通过 StartScenario 进入对局
     volatile long cmd_write;    // 训练侧：已写入命令数（单调）
     volatile long cmd_done;     // DLL：已执行命令数（单调）
-    volatile long cmd_err;      // 最近一次命令执行错误码
-    CtrlCommand cmds[16];       // 命令环
+    volatile long cmd_err;      // 最近一次命令执行错误码（= status 为负时的 status）
+    long legacy[16][5];         // 兼容视图（偏移与历史版本完全一致）
+    CtrlSlot slots[16];         // v3 扩展视图
+    volatile long last_status;  // v3：最近一次 status（1 = 接受 / 负 = 错误码）
+    volatile long idempotent_hits;  // v3：因幂等键重复而跳过执行的命令数
 };
 static const unsigned int kCtrlMagic = 0x43724152u;  // "RArC"
 CtrlBlock* g_ctrl = nullptr;
@@ -205,9 +219,10 @@ void EnsureCtrl()
     if (g_ctrl->magic != kCtrlMagic) {
         memset(g_ctrl, 0, sizeof(CtrlBlock));
         g_ctrl->magic = kCtrlMagic;
-        g_ctrl->version = 2;
+        g_ctrl->version = 3;   // v3：命令槽扩展视图（status/done_frame/error + 幂等键）+ 兼容视图
     }
-    LogFmt("ctrl: shared memory '%s' ready (paused=%ld steps=%ld)", g_ctrlName, g_ctrl->paused, g_ctrl->steps);
+    LogFmt("ctrl: shared memory '%s' ready (v3, sizeof=%u, paused=%ld steps=%ld)",
+           g_ctrlName, (unsigned)sizeof(CtrlBlock), g_ctrl->paused, g_ctrl->steps);
 }
 
 // ---- 观测快照（帧边界写入；seqlock：seq 奇=写入中，偶=稳定）-------------------------
@@ -1236,6 +1251,88 @@ bool StillInGame(TechnoClass* p)
     return false;
 }
 
+// ---- 命令状态码 / 错误文本 / 幂等环（ctrl v3）------------------------------------------
+// 对外统一口径：1 = 接受，负值 = 错误码。内部历史 err 编码 → 对外 status 的映射集中在这里。
+static long StatusFromErr(long err)
+{
+    switch (err) {
+    case 0:  return 1;    // 接受
+    case 1:  return -3;   // 执行者实体无效
+    case 2:  return -4;   // 目标格非法
+    case 5:  return -5;   // 动作非法/不支持
+    case 3:  return -6;   // 目标实体不存在或不可见
+    case 4:  return -7;   // 该单位无法执行该动作
+    case 6:  return -7;   // 攻击目标设定失败（兜底）
+    case 7:  return -21;  // 类型不存在
+    case 8:  return -22;  // 房不存在
+    case 9:  return -23;  // 没有可生产该类型的建筑
+    case 10: return -24;  // 排产被拒（资金/前置/上限）
+    case 11: return -25;  // 工厂对象分配失败
+    case 12: return -26;  // 没有等待落地的建筑
+    case 13: return -27;  // 目标附近找不到可落地格
+    default: return -5;
+    }
+}
+
+static char const* ErrorText(long status)
+{
+    switch (status) {
+    case 0:   return "pending";
+    case 1:   return "accepted";
+    case -1:  return "control is disabled";
+    case -2:  return "unsupported game mode";
+    case -3:  return "invalid executor entity";
+    case -4:  return "target cell is invalid";
+    case -5:  return "action is invalid";
+    case -6:  return "target object not found or not visible";
+    case -7:  return "unit cannot perform this action";
+    case -21: return "type not found";
+    case -22: return "house not found";
+    case -23: return "no factory building for this type";
+    case -24: return "production request rejected";
+    case -25: return "factory allocation failed";
+    case -26: return "no building awaiting placement";
+    case -27: return "no valid cell near target";
+    default:  return "unknown";
+    }
+}
+
+static void SlotSetResult(CtrlSlot& s, long status, long frame)
+{
+    s.status = status;
+    s.done_frame = frame;
+    lstrcpynA(s.error, ErrorText(status), (int)sizeof(s.error));
+}
+
+// 幂等环：最近 64 个 (req_lo, req_hi) → (status, frame)。req 全 0 表示不做幂等。
+static const int kIdemSize = 64;
+static long g_idemLo[kIdemSize] = {0};
+static long g_idemHi[kIdemSize] = {0};
+static long g_idemStatus[kIdemSize] = {0};
+static long g_idemFrame[kIdemSize] = {0};
+static int  g_idemCount = 0;
+static int  g_idemNext = 0;
+
+static int IdemFind(long lo, long hi)
+{
+    if (!lo && !hi) return -1;
+    for (int i = 0; i < g_idemCount; ++i)
+        if (g_idemLo[i] == lo && g_idemHi[i] == hi)
+            return i;
+    return -1;
+}
+
+static void IdemRecord(long lo, long hi, long status, long frame)
+{
+    if (!lo && !hi) return;
+    int const i = g_idemNext;
+    g_idemLo[i] = lo; g_idemHi[i] = hi; g_idemStatus[i] = status; g_idemFrame[i] = frame;
+    g_idemNext = (g_idemNext + 1) % kIdemSize;
+    if (g_idemCount < kIdemSize) ++g_idemCount;
+}
+
+static void IdemReset() { g_idemCount = 0; g_idemNext = 0; }
+
 void ProcessCommands()
 {
     if (!g_ctrl)
@@ -1256,13 +1353,27 @@ void ProcessCommands()
     int guard = 0;
     while (g_ctrl->cmd_done < g_ctrl->cmd_write && guard++ < 32) {
         long const idx = g_ctrl->cmd_done % 16;
-        CtrlCommand const c = g_ctrl->cmds[idx];
+        long const* lc = g_ctrl->legacy[idx];      // 兼容视图：基本字段的唯一真源
+        CtrlSlot& s = g_ctrl->slots[idx];          // 扩展视图：结果回填 + 幂等键
+        long const opcode = lc[1];
+        long const entId  = lc[2];
+        long const p1     = lc[3];
+        long const p2     = lc[4];
+        long const frame  = g_ctrl->currentFrame;
+        // 幂等：同 req 重复投递时回放上次结果，不重复执行
+        int const dup = IdemFind(s.req_lo, s.req_hi);
+        if (dup >= 0) {
+            SlotSetResult(s, g_idemStatus[dup], g_idemFrame[dup]);
+            ++g_ctrl->idempotent_hits;
+            g_ctrl->cmd_done++;
+            continue;
+        }
         long err = 0;
         // 无执行者实体的命令（produce）：先处理，避免被实体查找拦下
-        if (c.opcode == 5) {
-            TechnoTypeClass* pType = FindTypeByHash(c.p1);
-            HouseClass* pOwner = (c.p2 >= 0 && c.p2 < HouseClass::Array.Count)
-                                     ? HouseClass::Array.GetItem((int)c.p2)
+        if (opcode == 5) {
+            TechnoTypeClass* pType = FindTypeByHash(p1);
+            HouseClass* pOwner = (p2 >= 0 && p2 < HouseClass::Array.Count)
+                                     ? HouseClass::Array.GetItem((int)p2)
                                      : HouseClass::CurrentPlayer;
             if (!pType) {
                 err = 7;                    // 类型不存在
@@ -1320,7 +1431,7 @@ void ProcessCommands()
                                    pFactory->GetProgress(), (int)pFactory->IsSuspended);
                             FlushLog();
                             LogFmt("produce: house %d -> %s (hash=%ld) factory=%08X",
-                                   pOwner->ArrayIndex, pType->Name, c.p1, (unsigned)(uintptr_t)pFactory);
+                                   pOwner->ArrayIndex, pType->Name, p1, (unsigned)(uintptr_t)pFactory);
                         }
                     }
                 }
@@ -1332,9 +1443,9 @@ void ProcessCommands()
         }
         // 无执行者实体的命令（place）：把已生产完成、等待落地的建筑放到地图上
         // entity_id = 房号（-1 = 本机玩家），p1/p2 = 目标格坐标（失败时在附近环形搜索）
-        if (c.opcode == 6) {
-            HouseClass* pOwner = (c.entity_id >= 0 && c.entity_id < HouseClass::Array.Count)
-                                     ? HouseClass::Array.GetItem((int)c.entity_id)
+        if (opcode == 6) {
+            HouseClass* pOwner = (entId >= 0 && entId < HouseClass::Array.Count)
+                                     ? HouseClass::Array.GetItem((int)entId)
                                      : HouseClass::CurrentPlayer;
             BuildingClass* pReady = nullptr;
             FactoryClass* pPlaceFactory = nullptr;
@@ -1374,7 +1485,7 @@ void ProcessCommands()
                 err = 12;                   // 没有等待放置的建筑
             } else {
                 int placed = 0;
-                short const bx = (short)c.p1, by = (short)c.p2;
+                short const bx = (short)p1, by = (short)p2;
                 for (int r = 0; r <= 6 && !placed; ++r) {
                     for (int dy = -r; dy <= r && !placed; ++dy) {
                         for (int dx = -r; dx <= r && !placed; ++dx) {
@@ -1410,13 +1521,13 @@ void ProcessCommands()
             continue;
         }
 
-        TechnoClass* pT = reinterpret_cast<TechnoClass*>(EntityPtrFor(c.entity_id));
+        TechnoClass* pT = reinterpret_cast<TechnoClass*>(EntityPtrFor(entId));
         if (!pT || !StillInGame(pT)) {
             err = 1;                        // 实体不存在/已消失（训练侧应视为命令失败）
         } else {
-            switch (c.opcode) {
+            switch (opcode) {
             case 1: {                       // move：目标格坐标
-                CellStruct cs{ (short)c.p1, (short)c.p2 };
+                CellStruct cs{ (short)p1, (short)p2 };
                 CellClass* pCell = MapClass::Instance.TryGetCellAt(cs);
                 if (pCell)
                     pT->SetDestination(pCell, true);
@@ -1425,7 +1536,7 @@ void ProcessCommands()
                 break;
             }
             case 2: {                       // attack：目标实体
-                TechnoClass* pTarget = reinterpret_cast<TechnoClass*>(EntityPtrFor(c.p1));
+                TechnoClass* pTarget = reinterpret_cast<TechnoClass*>(EntityPtrFor(p1));
                 if (pTarget && StillInGame(pTarget)) {
                     pT->SetTarget(pTarget);
                     pT->QueueMission(Mission::Attack, true);   // true = 立即开始该任务
@@ -1454,7 +1565,11 @@ void ProcessCommands()
                 err = 5;
             }
         }
-        g_ctrl->cmd_err = err;
+        long const status = StatusFromErr(err);
+        SlotSetResult(s, status, frame);
+        g_ctrl->last_status = status;
+        g_ctrl->cmd_err = (status < 0) ? status : 0;
+        IdemRecord(s.req_lo, s.req_hi, status, frame);
         g_ctrl->cmd_done++;
     }
 }
@@ -1827,7 +1942,11 @@ bool StartSkirmish(const char* scenarioName)
         g_ctrl->cmd_write = 0;
         g_ctrl->cmd_done = 0;
         g_ctrl->cmd_err = 0;
-        memset(g_ctrl->cmds, 0, sizeof(g_ctrl->cmds));
+        memset(g_ctrl->legacy, 0, sizeof(g_ctrl->legacy));
+    memset(g_ctrl->slots, 0, sizeof(g_ctrl->slots));
+    g_ctrl->last_status = 0;
+    g_ctrl->idempotent_hits = 0;
+    IdemReset();
         // 进局：恢复音频总开关（MuteAll 时不恢复——该实例要求全程静音）
         if (g_muteBeforeMatch && !g_muteAll) {
             *reinterpret_cast<volatile unsigned char*>(0x8464ACu) = g_voicesOrig;
