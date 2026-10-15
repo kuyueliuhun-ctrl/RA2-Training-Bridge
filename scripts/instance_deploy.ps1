@@ -32,6 +32,7 @@ param(
   [int]$PauseTestHoldMs = -1,    # -1 = 保留模板值；自测每次暂停保持的墙钟毫秒
   [int]$SwFireTest = -1,         # -1 = 保留模板值；1 = 进局后跑一次超级武器实测（本玩家超武清单 + 迷雾格/可见格 ClickFire 对照）
   [int]$SwFireTestFrame = -1,    # -1 = 保留模板值；超武实测触发帧（进局后 framesRan）
+  [int]$ObsMaxEntities = -1,     # -1 = 保留模板值；观测实体表写入上限（200..16384，v5）
   [switch]$KeepMovies,
   [string]$MapSource = 'E:\Mental Omega\spawnmap.ini',
   [string]$SpawnTemplate = 'configs\spawn.default.ini',
@@ -93,6 +94,7 @@ $out = foreach ($line in $tpl) {
   elseif ($PauseTestHoldMs -ge 0 -and $line -match '^\s*PauseTestHoldMs\s*=') { 'PauseTestHoldMs=' + $PauseTestHoldMs }
   elseif ($PauseTest -ge 0 -and $line -match '^\s*PauseTest\s*=') { 'PauseTest=' + $PauseTest }
   elseif ($SwFireTestFrame -ge 0 -and $line -match '^\s*SwFireTestFrame\s*=') { 'SwFireTestFrame=' + $SwFireTestFrame }
+  elseif ($ObsMaxEntities -ge 0 -and $line -match '^\s*ObsMaxEntities\s*=') { 'ObsMaxEntities=' + $ObsMaxEntities }
   elseif ($SwFireTest -ge 0 -and $line -match '^\s*SwFireTest\s*=') { 'SwFireTest=' + $SwFireTest }
   else { $line }
 }

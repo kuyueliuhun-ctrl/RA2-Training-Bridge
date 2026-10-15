@@ -56,12 +56,23 @@ assign_group / assign_group_batch / deploy / explore / produce / auto_attack / h
 
 | 阶段 | 交付 | 验收 |
 |---|---|---|
-| P0 | 本文件 + `docs/bridge-protocol.md`（字段级协议表，双端共用一份真源） | 字段/偏移/版本号评审通过 |
-| P1 | obs v5：加 `visible/alive/controllable/relation/group` 与类型名；实体上限提到 4096（分段写） | `tools/yr_observe.py` 能打印新字段；帧率无退化 |
+| P0 | ✅ **已完成**：`docs/bridge-protocol.md`（obs v5 字段级布局 + 语义 + 版本策略 + ctrl v1/v2 契约 + 契约断言） | 断言通过：`SIZE=1343908`、`MAGIC=0x4F724152`、`VERSION=5`、类型 2048 / 实体 16384 / 实体字段 19 |
+| P1 | ✅ **已完成**：obs v5（类型目录 2048 + 名称/视距/弹药/载员/属性位；实体 8 个新字段；`ObsMaxEntities` 可配；身份表换哈希） | 实测见下文「P1 实测」 |
 | P2 | ctrl v2：多槽 + 逐条 status/error_text + 幂等 id | 单条命令往返 < 10ms；超时重发不双发 |
 | P3 | 生产/支援技能/地标/警报/矿格旁路通道（按需，先生产） | 与 `production_status` 类查询对齐 |
 | P4 | `ra_r_bridge.py`（Python 库）+（可选）NEKO 插件壳 | 第三方脚本 5 行内可读状态/下命令 |
 | P5 | 授权门（模式白名单/网络 opt-in/急停）+ 审计日志 | 误操作可回放、可急停 |
+
+### P1 实测（2026-10-15，stock 实例 inst09，Headless + SkipRender，Seed 4242）
+
+| 检查项 | 结果 |
+|---|---|
+| 版本/尺寸 | `version=5`、`layout_size=1343908`，与游戏侧日志 `layout v5, sizeof=1343908` 一致 |
+| 类型目录 | `type_count=561`（旧版上限 512 → 不再截断），每项带 `name/sight/ammo/passengers/flags` |
+| 实体新字段 | 实局样本 `relation=1 / alive=1 / controllable=1 / visible=1 / mission=5 / veterancy_x100=0 / cap_flags=2`（b1 可展开 = MCV）；`mission` 不再是 0 占位 |
+| 关系过滤 | `--relation 1` → 11 条己方；民用单位 → `relation=4`；该局无敌方 → `relation=3` 为 0 |
+| 实体上限 | `ObsMaxEntities=200` → `entity_count=200`（截断）；`=4096` → `entity_count=259`（Barrel.mmx + `UnitCount=100`） |
+| 帧率 | cap=200：2698.8 / 2651.5 fps；cap=4096（多 59 实体）：2810.5 / 2775.0 fps ⇒ 差异在噪声内，**未见退化** |
 
 ## 4. 从对方身上值得抄 / 必须避开的
 

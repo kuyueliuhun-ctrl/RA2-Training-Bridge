@@ -211,11 +211,27 @@ void EnsureCtrl()
 }
 
 // ---- 观测快照（帧边界写入；seqlock：seq 奇=写入中，偶=稳定）-------------------------
-// 类型目录条目（训练侧用 hash 指代类型，名称对照写在 yr_hook.log）
+// ---- 观测段容量（v5）------------------------------------------------------------------
+// v5 相比 v3/v4：类型目录 512 -> 2048 且**带名称**与类型级属性；实体表上限可配（默认 4096，
+// 编译期上限 16384）；实体新增 relation/alive/controllable/visible/veterancy/passengers/cap_flags。
+// 写入策略：只写「实际数量」那部分（entity_count 条），读侧按 count 截断 —— 每帧写量正比于场上实体数。
+static const long kObsTypeCap   = 2048;
+static const long kObsEntityCap = 16384;
+static int  g_obsMaxEntities    = 4096;      // ObsMaxEntities（clamp 200..kObsEntityCap）
+static const long kObsTypeFlag_Engineer   = 1;   // 步兵：工程师
+static const long kObsTypeFlag_Deployable = 2;   // 有 DeploysInto（可展开/落地）
+static const long kObsTypeFlag_Transport  = 4;   // 可载员（type->Passengers > 0）
+
+// 类型目录条目（训练侧用 hash 指代类型，v5 起同时带名称/视距/载员等类型级属性）
 struct ObsTypeEntry
 {
     long hash;
     long kind;
+    long sight;        // 类型视距（格）
+    long ammo;         // 类型弹药（0 = 不适用）
+    long passengers;   // 类型载员位
+    long flags;        // kObsTypeFlag_*
+    char name[24];     // 类型 ID（TypeClass::Name，ASCII）
 };
 
 // 单个房屋的经济/控制状态（供多受控玩家使用）
@@ -245,6 +261,15 @@ struct ObsEntity
     long mission;     // 当前任务（Mission 枚举）
     long is_building; // 1 = 建筑
     long target_id;   // 当前目标实体 id（0 = 无 / 不在表内）
+    // ---- v5 追加（前 11 项顺序与 v4 完全一致）----
+    long relation;       // 1=self 2=ally 3=enemy 4=neutral
+    long alive;          // IsAlive && Health > 0
+    long controllable;   // 本机玩家拥有且存活（建筑同样为 1，按 is_building 区分）
+    long visible;        // 本机玩家可见（公平口径关闭时恒为 1）
+    long veterancy_x100; // Veterancy * 100（0/100/200 = 新兵/老兵/精英）
+    long passengers;     // 当前载员数
+    long max_passengers; // 类型载员位（0 = 不可载员）
+    long cap_flags;      // 位域：b0 工程师 b1 可展开 b2 可载员
 };
 
 struct ObsBlock
@@ -271,10 +296,12 @@ struct ObsBlock
     volatile long type_count;    // 类型目录条目数（catalog）
     volatile long rng1;          // 局内随机数状态（ScenarioClass::Random.Next1）
     volatile long rng2;          // 局内随机数状态（ScenarioClass::Random.Next2）
-    ObsTypeEntry types[512];     // 类型目录：{hash, kind}（kind 1=建筑 2=载具 3=步兵 4=空军）
+    volatile long obs_filter;    // v5：1 = 公平可见口径（只给本机玩家可见信息）
+    volatile long max_entities;  // v5：实体表编译期容量（读侧完整性校验用）
+    ObsTypeEntry types[kObsTypeCap];      // 类型目录（kind 1=建筑 2=载具 3=步兵 4=空军）
     volatile long obs_house_count;
     ObsHouse obs_houses[8];      // 逐房经济（受控玩家可多于一房）
-    ObsEntity entities[200];     // 实体表（帧边界重写）
+    ObsEntity entities[kObsEntityCap];    // 实体表（帧边界重写；只用前 entity_count 条）
 };
 static const unsigned int kObsMagic = 0x4F724152u;  // "RArO"
 ObsBlock* g_obs = nullptr;
@@ -307,25 +334,39 @@ void EnsureObs()
     if (g_obs->magic != kObsMagic) {
         memset(g_obs, 0, sizeof(ObsBlock));
         g_obs->magic = kObsMagic;
-        // 3 = 全知（布局 v3，含 rng1/rng2）；4 = 同一布局但已按"本机玩家可见"过滤
-        g_obs->version = g_obsFilter ? 4 : 3;
+        g_obs->version = 5;          // v5：类型目录带名称/属性 + 实体表可扩 + 新字段（旧版 3/4 见 git 历史）
     }
-    LogFmt("obs: shared memory '%s' ready", name);
+    g_obs->obs_filter = g_obsFilter ? 1 : 0;
+    g_obs->max_entities = kObsEntityCap;
+    LogFmt("obs: shared memory '%s' ready (layout v5, sizeof=%u, typeCap=%ld, entityCap=%ld, maxEntities=%d)",
+           name, (unsigned)sizeof(ObsBlock), kObsTypeCap, kObsEntityCap, g_obsMaxEntities);
 }
 
 // ---- 实体身份表（指针 -> 局内稳定 id）------------------------------------------------
-static const int kMaxEntities = 200;
-static const int kEntTableSize = 512;
-void* g_entPtr[kEntTableSize] = {nullptr};
-long  g_entId[kEntTableSize] = {0};
+// v5：512 项线性表 -> 开放寻址哈希 + id 反向索引。原来每登记/查询一次都是 O(n)，
+// 实体上限提到 4096 后会退化成 O(n²)（一帧 1600 万次比较），必须换掉。
+static const int kEntHashSize = 65536;   // 2 的幂；桶数 = 指针哈希槽位
+static const int kEntIdCap    = 65536;   // 每局最多分配这么多 id（超出则该实体不上报）
+void* g_entHashPtr[kEntHashSize] = {nullptr};
+long  g_entHashId[kEntHashSize] = {0};
+void* g_entPtrById[kEntIdCap] = {nullptr};
 int   g_entUsed = 0;
 long  g_nextEntityId = 1;
 long  g_entMatchId = -1;
 
+static inline unsigned int EntBucket(void* ptr)
+{
+    unsigned int v = (unsigned int)(uintptr_t)ptr;
+    v = (v >> 4) ^ (v >> 17);
+    v *= 2654435761u;
+    return v & (unsigned int)(kEntHashSize - 1);
+}
+
 void ResetEntityTable()
 {
-    memset(g_entPtr, 0, sizeof(g_entPtr));
-    memset(g_entId, 0, sizeof(g_entId));
+    memset(g_entHashPtr, 0, sizeof(g_entHashPtr));
+    memset(g_entHashId, 0, sizeof(g_entHashId));
+    memset(g_entPtrById, 0, sizeof(g_entPtrById));
     g_entUsed = 0;
     g_nextEntityId = 1;
 }
@@ -334,27 +375,35 @@ long EntityIdFor(void* ptr)
 {
     if (!ptr)
         return 0;
-    for (int i = 0; i < g_entUsed; ++i) {
-        if (g_entPtr[i] == ptr)
-            return g_entId[i];
+    unsigned int const b = EntBucket(ptr);
+    for (unsigned int i = 0; i < (unsigned int)kEntHashSize; ++i) {
+        unsigned int const idx = (b + i) & (unsigned int)(kEntHashSize - 1);
+        if (g_entHashPtr[idx] == ptr)
+            return g_entHashId[idx];
+        if (!g_entHashPtr[idx])
+            break;                       // 空桶：未登记
     }
-    if (g_entUsed >= kEntTableSize)
+    if (g_entUsed >= kEntHashSize * 3 / 4 || g_nextEntityId >= kEntIdCap)
         return 0;
-    g_entPtr[g_entUsed] = ptr;
-    g_entId[g_entUsed] = g_nextEntityId++;
-    ++g_entUsed;
-    return g_entId[g_entUsed - 1];
+    for (unsigned int i = 0; i < (unsigned int)kEntHashSize; ++i) {
+        unsigned int const idx = (b + i) & (unsigned int)(kEntHashSize - 1);
+        if (!g_entHashPtr[idx]) {
+            g_entHashPtr[idx] = ptr;
+            g_entHashId[idx] = g_nextEntityId;
+            g_entPtrById[g_nextEntityId] = ptr;
+            ++g_nextEntityId;
+            ++g_entUsed;
+            return g_entHashId[idx];
+        }
+    }
+    return 0;
 }
 
 void* EntityPtrFor(long id)
 {
-    if (id <= 0)
+    if (id <= 0 || id >= kEntIdCap)
         return nullptr;
-    for (int i = 0; i < g_entUsed; ++i) {
-        if (g_entId[i] == id)
-            return g_entPtr[i];
-    }
-    return nullptr;
+    return g_entPtrById[id];
 }
 
 static int g_humanHouses = 1;   // 运行期值（配置区在文件后方，避免移动定义）
@@ -1037,11 +1086,23 @@ void WriteObs()
         LogFmt("catalog: begin");
         auto addTypes = [&](auto& arr, long kind) {
             for (auto const& pT : arr) {
-                if (!pT || tn >= 512)
+                if (!pT || tn >= kObsTypeCap)
                     continue;
-                long h = (long)Fnv1a(pT->Name);
-                g_obs->types[tn].hash = h;
-                g_obs->types[tn].kind = kind;
+                ObsTypeEntry& te = g_obs->types[tn];
+                long const h = (long)Fnv1a(pT->Name);
+                te.hash = h;
+                te.kind = kind;
+                te.sight = (long)pT->Sight;
+                te.ammo = (long)pT->Ammo;
+                te.passengers = (long)pT->Passengers;
+                long flags = 0;
+                if (pT->DeploysInto) flags |= kObsTypeFlag_Deployable;
+                if (pT->Passengers > 0) flags |= kObsTypeFlag_Transport;
+                // 该 lambda 对所有类型数组实例化，只有 kind==3（步兵）时才会走到这次解读；
+                // 用 reinterpret_cast 绕过「泛型 lambda 里无法按实参类型 static_cast」的限制。
+                if (kind == 3 && reinterpret_cast<InfantryTypeClass const*>(pT)->Engineer) flags |= kObsTypeFlag_Engineer;
+                te.flags = flags;
+                lstrcpynA(te.name, pT->Name, (int)sizeof(te.name));
                 ++tn;
                 LogFmt("catalog: %ld %ld %s", h, kind, pT->Name);
             }
@@ -1055,9 +1116,10 @@ void WriteObs()
         FlushLog();
         WriteCatalogFile();
     }
+    // 实体表：帧边界重建（只写前 n 条；读侧按 entity_count 截断）
     int n = 0;
     auto& arr = TechnoClass::Array;
-    for (int i = 0; i < arr.Count && n < kMaxEntities; ++i) {
+    for (int i = 0; i < arr.Count && n < g_obsMaxEntities; ++i) {
         TechnoClass* pT = arr.GetItem(i);
         if (!pT || pT->InLimbo)
             continue;
@@ -1070,14 +1132,42 @@ void WriteObs()
             continue;
         e.whatami = (long)pT->WhatAmI();
         // 类型标识用类型名哈希（不依赖内部索引表，重开/换版本都稳定可读）
-        e.type_index = pT->GetType() ? (long)Fnv1a(pT->GetType()->Name) : -1;
-        e.house = pT->Owner ? (long)pT->Owner->ArrayIndex : -1;
+        TechnoTypeClass* const pType = static_cast<TechnoTypeClass*>(pT->GetType());   // 技术单位：类型必为 TechnoTypeClass 派生
+        e.type_index = pType ? (long)Fnv1a(pType->Name) : -1;
+        HouseClass* const own = pT->Owner;
+        e.house = own ? (long)own->ArrayIndex : -1;
         CoordStruct crd = pT->GetCoords();
         e.x = crd.X; e.y = crd.Y; e.z = crd.Z;
         e.health = pT->Health;
-        e.mission = 0;   // 当前任务字段（MissionClass 内部成员）暂不导出，见 roadmap 第 3 日
+        e.mission = (long)pT->GetCurrentMission();   // v5：Mission 枚举（原来是 0 占位）
         e.is_building = (pT->WhatAmI() == AbstractType::Building) ? 1 : 0;
         e.target_id = pT->Target ? EntityIdFor(pT->Target) : 0;
+        // ---- v5 追加字段 ----
+        long rel = 4;                                 // 4 = neutral
+        if (own && me) {
+            if (own == me)
+                rel = 1;
+            else if (own->Type && own->Type->MultiplayPassive)
+                rel = 4;                              // 平民/中立房
+            else
+                rel = me->IsAlliedWith(own) ? 2 : 3;
+        }
+        long const alive = (pT->IsAlive && pT->Health > 0) ? 1 : 0;
+        e.relation = rel;
+        e.alive = alive;
+        e.controllable = (own && own == me && alive) ? 1 : 0;
+        e.visible = (!g_obsFilter) ? 1 : ((own == me || pT->DiscoveredByCurrentPlayer) ? 1 : 0);
+        e.veterancy_x100 = (long)(pT->Veterancy.Veterancy * 100.0f);   // VeterancyStruct 内层 float（0/100/200 = 新兵/老兵/精英）
+        e.passengers = (long)pT->Passengers.NumPassengers;
+        e.max_passengers = pType ? (long)pType->Passengers : 0;
+        long cap = 0;
+        if (pType) {
+            if (pType->DeploysInto) cap |= kObsTypeFlag_Deployable;
+            if (pType->Passengers > 0) cap |= kObsTypeFlag_Transport;
+            if (e.whatami == (long)AbstractType::Infantry && static_cast<InfantryTypeClass*>(pType)->Engineer)
+                cap |= kObsTypeFlag_Engineer;
+        }
+        e.cap_flags = cap;
         ++n;
     }
     g_obs->entity_count = n;
@@ -1598,8 +1688,12 @@ void LoadSpawnConfig()
         g_muteAll           = ini->ReadInteger(S, "MuteAll", 0);
         g_hideUntilMatch    = ini->ReadInteger(S, "HideUntilMatch", 1);
         g_obsFilter         = ini->ReadInteger(S, "ObsFilter", 0);
+        g_obsMaxEntities    = ini->ReadInteger(S, "ObsMaxEntities", 4096);
+        if (g_obsMaxEntities < 200) g_obsMaxEntities = 200;
+        if (g_obsMaxEntities > (int)kObsEntityCap) g_obsMaxEntities = (int)kObsEntityCap;
         LogFmt("config(%s): Headless=%d HideUntilMatch=%d SkipRender=%d SkipLoadingScreen=%d MuteAll=%d MuteBeforeMatch=%d ObsFilter=%d HumanHouses=%d",
                g_configFile, g_cfg.Headless, g_hideUntilMatch, g_cfg.SkipRender, g_skipLoadingScreen, g_muteAll, g_muteBeforeMatch, g_obsFilter, g_cfg.HumanHouses);
+        LogFmt("config(%s): ObsMaxEntities=%d (layout v5, entityCap=%d)", g_configFile, g_obsMaxEntities, (int)kObsEntityCap);
         LogFmt("config(%s): PauseEngineMode=%d PauseTest=%d PauseTestHoldMs=%d",
                g_configFile, g_pauseEngine, g_pauseTest, g_pauseTestHoldMs);
         char buf[256] = "";

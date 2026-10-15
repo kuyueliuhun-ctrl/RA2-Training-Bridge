@@ -15,7 +15,7 @@
 | `tools/ghidra_scripts/StrXref.java` | **按字符串找引用 + 反编译**：给定子串（如 `SW.FireIntoShroud`）→ 列出所有引用点与所在函数 + 反编译 | 🆕 |
 | `tools/ghidra_scripts/FindDisp.java` | **按结构体位移找使用点**：给定偏移（如 `0x1e3`/`0x480`）→ 扫全程序指令操作数 → 定位字段读写点并反编译 | 🆕 |
 | `tools/pause_latency.py` | **暂停/恢复往返延迟测量**：写控制块 → 轮询 `frames_ran`/`current_frame` 判定“真的停/动”，多轮输出 min/中位/max | 🆕 |
-| `tools/yr_observe.py` | 读游戏共享内存观测块（帧号/实体目录/控制） | 既有 |
+| `tools/yr_observe.py` | 读观测块 **obs v5**（seqlock；类型目录带名称/属性；实体 19 字段含 relation/alive/controllable/visible/veterancy/passengers/cap_flags）；过滤 `--entities --relation --kind --house`、测速 `--fps N`；版本不符直接报错 | 更新 |
 | `tools/yr_control.py` / `yr_cmd.py` / `yr_launch.py` / `yr_stop.py` | 观测块写入、命令投递、启动、停止 | 既有 |
 | `tools/gen_patches.py` | 由补丁表生成 `patches.generated.h` | 既有 |
 | `tools/capture_window.ps1` / `window_dump*.ps1` / `window_state.ps1` | 窗口截图与状态检查 | 既有 |
@@ -25,7 +25,7 @@
 
 | 文件 | 内容 |
 |---|---|
-| `yr_hook.cpp`（80 KB） | 注入 DLL 主体。功能键（`RA_r.ini` 的 `[Settings]`）：`Headless`、`HideUntilMatch`、`SkipRender`、`SkipLoadingScreen`、`MuteAll`、**`ForceGameSpeed`**、**`DumpScenario`**、`ObsFilter`、`Seed`、**`PauseEngineMode`**、**`PauseTest`** / `PauseTestHoldMs`、**`SwFireTest`** / `SwFireTestFrame`（超武运行时自测） |
+| `yr_hook.cpp`（80 KB） | 注入 DLL 主体。功能键（`RA_r.ini` 的 `[Settings]`）：`Headless`、`HideUntilMatch`、`SkipRender`、`SkipLoadingScreen`、`MuteAll`、**`ForceGameSpeed`**、**`DumpScenario`**、`ObsFilter`、`Seed`、**`PauseEngineMode`**、**`PauseTest`** / `PauseTestHoldMs`、**`SwFireTest`** / `SwFireTestFrame`（超武运行时自测）、**`ObsMaxEntities`**（观测实体表上限 200..16384，默认 4096） |
 | `patches.generated.h` | 生成式补丁表（含 MO/原版双签名校验） |
 | `build.ps1` | 构建脚本（`CL_EXIT=0` 即成功） |
 
@@ -56,7 +56,8 @@
 | `mix-reader.md` | MIX 格式现状：自证算法、实测成功/失败包、`expandmo99` 攻坚记录与后续路径 | 🆕 |
 | `mo-companion.md` | **NEKO mo_companion 桥核验报告**：三层架构（改版 Phobos 的 MOBridge ⇄ 命名共享内存 ⇄ Python/HTTP/NEKO）、协议 v10 字段表、**21 个引擎动作码 / 11 个 HTTP 端点 / 55 个工具**、实机探针结果、9 条缺陷与风险 | 🆕 |
 | `mo-companion-operations.json` | 机读版：动作码表、端点表、状态码、容量、段布局、实测结论、风险清单 | 🆕 |
-| `read-inject-bridge-plan.md` | **自研读取/注入桥方案**：与我们 @@yr_hook@@ 现状对比、协议 v1 草案（obs v5 + ctrl v2）、P0–P5 实施与验收、抄什么/避什么 | 🆕 |
+| `bridge-protocol.md` | **读写桥协议（双端共同真源）**：obs v5 字段级布局（头部/类型目录 2048/逐房/实体 16384×76B，共 1,343,908 B）、字段语义、seqlock 读算法、版本与兼容策略、ctrl v1 现状与 v2 契约、契约测试断言 | 🆕 |
+| `read-inject-bridge-plan.md` | **自研读取/注入桥方案**：与我们 @@yr_hook@@ 现状对比、协议 v1 草案（obs v5 + ctrl v2）、P0–P5 实施与验收、抄什么/避什么（P0/P1 ✅ 已完成） | 🆕 |
 | `ghidra-workflow.md` | Ghidra 工作流：路径/命令/坑（工程目录不能以点号开头）、已有产出 | 🆕 |
 | `pause.md` | 引擎暂停：地址与机制、4 个调用点、两种暂停对比、实测耗时（自测 + 训练侧往返 + CPU）与陷阱 | 🆕 |
 | `actions.md` | **动作与非法判定地图**：三层动作（网络事件 47 / 单位任务 32 / UI 命令 45）、判定谓词地址与反编译摘录、限制与下一步 | 🆕 |
@@ -125,6 +126,7 @@
 - **关联机制**：引擎按键逐个装载触发器并就地读其 `[Events]`/`[Actions]`；无同名键的记录是编辑器死数据（游戏不读）。
 - **目标模型**：1070 个目标 / 476 个带解锁边 / 64 个纯文字叙事标记；叙事型目标的完成由**其他**触发器的 `EVA_ObjectiveComplete` 等宣布。
 - **MO 超武非法**（2026-10-14 实测）：`SW.FireIntoShroud=no` 的拒绝发生在**光标/Action 层**——Ares 闸 `+0x33EB0` 调 `MapClass::IsLocationShrouded`(0x586360)，有雾格返回 Action **0x7F（拒）**、可见格 **0x7E（准）**；MO 活目录实测 135 个类型里 62 个有差异、62/62 同向。干扰判定（`SW.Inhibitors`）在同一条光标链的动作处理器里（`Ares+0x6D900`，查 `ext+0x480`），不在 `ClickFire`/`Launch`。
+- **观测通道 obs v5**（2026-10-15 实测）：类型目录 512→**2048 且内联名称/视距/弹药/载员/属性位**（实测 `type_count=561`，旧版会被截断到 512）；实体表上限**硬上限 200 → 可配 4096（编译期 16384）**，只写实际数量那部分（`ObsMaxEntities=200` → `entity_count=200` 截断；4096 → 259 全量）；新增 `relation/alive/controllable/visible/veterancy_x100/passengers/max_passengers/cap_flags`，并修掉 `mission` 长期为 0 的占位；实体身份表从 O(n) 线性表换成 65536 桶哈希 + id 反向索引（4096 实体下不再 O(n²)）。帧率对照（Barrel.mmx + 100 单位，SkipRender）：cap=200 → 2698/2651 fps，cap=4096（259 实体）→ 2810/2775 fps ⇒ **多写 59 个实体未见退化**（差在噪声内）。
 - **NEKO mo_companion 桥**（2026-10-14 实机核验）：读取=游戏侧改版 Phobos 里的 `MOBridge` 写 4 条命名共享内存（主 v10 / 经济 v1 / 生产 v3 / 标记 v1），Python 用 `mmap` 解析；注入=改版 Phobos 里的一个编译单元（**不是** RPM/注入），全链 **ctypes 0 命中**。引擎侧动作码 **21**、状态码 **8**、NEKO 工具 **55**。本机实测：`connected=True protocol=10`、菜单态可见实体 116、非提升进程 `set_control(True)` 生效、命令邮箱回 `-3` + `invalid player object`。
 - **`expandmo99.mix`**：索引被混淆（8/12/16 字节 × 6 种字段序 + 铺满评分 + 尾部索引 + 内容锚定全部排除），内容可明文扫描但成员边界未知。
 
@@ -138,4 +140,4 @@
 6. `MEGAMISSION`(0x4) 的执行/校验入口（层 A → 层 B 的落点）；
 7. **MO 超武非法**：✅ 已闭环——实值导出（161 类型 / 95 `FireIntoShroud` / 96 `Inhibitors` / 58 干扰源对象）+ 迷雾闸运行时实测（`tested=135` / `differ=62` / `blockedPairs=62`：雾格 0x7F 拒、明格 0x7E 准）+ 干扰判定点定位（`Ares+0x6D900`，查 `ext+0x480`）。**剩余（超出 4 步）**：带干扰建筑的实局复跑、`ClickFire` 实测（需已充能超武 + 进对局）；
 8. 虚函数（`ObjectClass::CanBeSold/CanBeRepaired`、`TechnoClass::CanDeploySlashUnload`、手动开火主闸）逐个定位。
-9. **自研桥 P0–P5**（见 `read-inject-bridge-plan.md`）：协议 v1 文档 → obs v5（实体 4096 + visible/alive/controllable/relation/group + 类型名）→ ctrl v2（多槽 + 逐条 status/error_text + 幂等 id）→ 生产/支援技能旁路 → Python 库（+ 可选 NEKO 插件壳）→ 授权门与审计。
+9. **自研桥**（见 `read-inject-bridge-plan.md`）：**P0 ✅**（协议真源 `docs/bridge-protocol.md`，含契约断言，实测 `SIZE=1343908` 与游戏侧 `sizeof` 一致）、**P1 ✅**（obs v5：类型 2048+名称/属性、实体上限可配、8 个新实体字段、哈希身份表、`tools/yr_observe.py` 重写、实测无帧率退化）；**剩余**：P2 ctrl v2（多槽 + 逐条 status/error_text + 幂等 id）→ P3 生产/支援技能旁路 → P4 Python 库（+ 可选 NEKO 插件壳）→ P5 授权门与审计；门与审计。
