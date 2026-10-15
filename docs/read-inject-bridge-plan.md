@@ -59,7 +59,8 @@ assign_group / assign_group_batch / deploy / explore / produce / auto_attack / h
 | P0 | ✅ **已完成**：`docs/bridge-protocol.md`（obs v5 字段级布局 + 语义 + 版本策略 + ctrl v1/v2 契约 + 契约断言） | 断言通过：`SIZE=1343908`、`MAGIC=0x4F724152`、`VERSION=5`、类型 2048 / 实体 16384 / 实体字段 19 |
 | P1 | ✅ **已完成**：obs v5（类型目录 2048 + 名称/视距/弹药/载员/属性位；实体 8 个新字段；`ObsMaxEntities` 可配；身份表换哈希） | 实测见下文「P1 实测」 |
 | P2 | ✅ **已完成**（做成 ctrl **v3**：兼容视图 + 扩展视图 + 逐条 status/error/done_frame + 幂等 req） | 实测往返 1.0–2.1 ms（< 10 ms ✓）；同 req 第二次不重复执行（done_frame 相同，idempotent_hits +1） |
-| P3 | 生产/支援技能/地标/警报/矿格旁路通道（按需，先生产） | 与 `production_status` 类查询对齐 |
+| P3a | ✅ **已完成**：地形通道（obs **v6** 地形区：逐格 LandType/覆盖物/地表物 + 类型字典（hash/名称/flags/强度）+ 可破坏物 HP + 变化环）；**口径 = 只编码类型身份与真属性，不做「可碾/挡路」人工判定，交给模型学** | 实测 Death.mmx：124×132=16,368 格、地表物 360（Tree 354 + Tiberium Tree 6）、石块 8、矿石 298、遮蔽 8,459 格；变化环抓到矿石蔓延（old=0x800000 → 含 tiberium overlay）；与独立探针（`DumpTerrain`）逐项吻合；`sizeof(ObsBlock)=2431452` 与读侧契约一致 |
+| P3b | 生产/支援技能/地标/警报/矿格旁路通道（按需，先生产） | 与 `production_status` 类查询对齐 |
 | P4 | `ra_r_bridge.py`（Python 库）+（可选）NEKO 插件壳 | 第三方脚本 5 行内可读状态/下命令 |
 | P5 | 授权门（模式白名单/网络 opt-in/急停）+ 审计日志 | 误操作可回放、可急停 |
 
