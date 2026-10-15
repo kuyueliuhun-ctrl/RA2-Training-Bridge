@@ -137,6 +137,68 @@ def read_slot(p, idx: int) -> dict:
             "error": f[11].split(b"\0", 1)[0].decode("latin1", "replace")}
 
 
+def send(p, cmd, unit=0, target=0, cell=(0, 0), type_name="", house=-1, req="", wait=0.0,
+         opcode=0) -> dict:
+    """下一条命令（库入口）。返回 {status, status_text, error, done_frame, latency_ms, ...}。
+
+    cmd: move/attack/stop/deploy/produce/place/raw（raw 时要给 opcode）
+    """
+    d = load(p)
+    if d["magic"] != MAGIC:
+        return {"error": "ctrl block not initialised"}
+    if d["version"] != VERSION:
+        return {"error": "ctrl 块版本不符：游戏侧 %d，本工具期望 %d（需重新部署 yr_hook.dll）"
+                         % (d["version"], VERSION)}
+    op = opcode if cmd == "raw" else OPCODES.get(cmd)
+    if not op:
+        return {"error": "未知命令: %s" % cmd}
+    p1 = p2 = 0
+    type_id = ""
+    if cmd == "move":
+        p1, p2 = cell
+    elif cmd == "attack":
+        p1 = target
+    elif cmd == "produce":
+        if not type_name:
+            return {"error": "produce 需要 type_name"}
+        p1 = signed32(fnv1a(type_name))
+        p2 = house
+        type_id = type_name
+    elif cmd == "place":
+        p1, p2 = cell
+        type_id = type_name
+
+    seq = d["cmd_write"] + 1
+    idx = d["cmd_write"] % SLOTS
+    legacy5 = [seq, op, unit, p1, p2]
+    lo, hi = req_key(req) if req else (0, 0)
+    slot = {"seq": seq, "opcode": op, "entity_id": unit, "p1": p1, "p2": p2,
+            "req_lo": lo, "req_hi": hi, "type_hash": signed32(fnv1a(type_name)) if type_name else 0,
+            "type_id": type_id}
+    t0 = time.perf_counter()
+    write_slot(p, idx, legacy5, slot)
+    ctypes.memmove(p + 8 + 4 * (FLDS.index("cmd_write") - 2), struct.pack("<l", seq), 4)
+    result = {"queued": cmd, "opcode": op, "unit": unit, "p1": p1, "p2": p2,
+              "slot": idx, "seq": seq, "req": req or None, "cmd_write": seq}
+    if wait > 0:
+        deadline = time.perf_counter() + wait
+        st = 0
+        while time.perf_counter() < deadline:
+            st = read_slot(p, idx)["status"]
+            if st != 0:
+                break
+            time.sleep(0.0005)
+        s = read_slot(p, idx)
+        result.update({"status": s["status"], "status_text": STATUS_TEXT.get(s["status"], "?"),
+                       "error": s["error"], "done_frame": s["done_frame"],
+                       "latency_ms": round((time.perf_counter() - t0) * 1000.0, 3)})
+    else:
+        after = read_slot(p, idx)
+        result.update({"status": after["status"], "status_text": STATUS_TEXT.get(after["status"], "?")})
+    result["idempotent_hits"] = load(p)["idempotent_hits"]
+    return result
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--instance", required=True)
@@ -144,7 +206,7 @@ def main() -> int:
     ap.add_argument("--unit", type=int, default=0)
     ap.add_argument("--target", type=int, default=0)
     ap.add_argument("--cell", type=int, nargs=2, default=[0, 0])
-    ap.add_argument("--type", type=str, default="", help="produce/place：类型名（如 GAPOWR），按 FNV-1a 转 hash")
+    ap.add_argument("--type", type=str, default="", help="produce/place：类型名（yr_catalog.txt 里的显示名，或 Type->Name）")
     ap.add_argument("--house", type=int, default=-1, help="produce/place：目标房号（默认本机玩家）")
     ap.add_argument("--opcode", type=int, default=0, help="raw：直接给 opcode")
     ap.add_argument("--req", type=str, default="", help="幂等键（同键重复投递只执行一次）")
@@ -167,59 +229,16 @@ def main() -> int:
                           "last_status": d["last_status"], "idempotent_hits": d["idempotent_hits"],
                           "slots": rows}, ensure_ascii=False, indent=1))
         return 0
-    if d["version"] != VERSION:
-        raise SystemExit("ctrl 块版本不符：游戏侧 %d，本工具期望 %d（需重新部署 yr_hook.dll）" % (d["version"], VERSION))
-
-    op = ns.opcode if ns.cmd == "raw" else OPCODES[ns.cmd]
-    p1 = p2 = 0
-    type_id = ""
-    if ns.cmd == "move":
-        p1, p2 = ns.cell
-    elif ns.cmd == "attack":
-        p1 = ns.target
-    elif ns.cmd in ("produce",):
-        if not ns.type:
-            raise SystemExit("produce 需要 --type <类型名>")
-        p1 = signed32(fnv1a(ns.type))
-        p2 = ns.house
-        type_id = ns.type
-    elif ns.cmd == "place":
-        p1, p2 = ns.cell
-        type_id = ns.type
-    elif ns.cmd == "raw" and not ns.opcode:
+    if ns.cmd == "raw" and not ns.opcode:
         raise SystemExit("raw 需要 --opcode N")
 
-    seq = d["cmd_write"] + 1
-    idx = d["cmd_write"] % SLOTS
-    legacy5 = [seq, op, ns.unit, p1, p2]
-    lo, hi = req_key(ns.req) if ns.req else (0, 0)
-    slot = {"seq": seq, "opcode": op, "entity_id": ns.unit, "p1": p1, "p2": p2,
-            "req_lo": lo, "req_hi": hi, "type_hash": signed32(fnv1a(ns.type)) if ns.type else 0,
-            "type_id": type_id}
-    t0 = time.perf_counter()
-    write_slot(p, idx, legacy5, slot)
-    # cmd_write++（放到内容之后写：即使中途失败也不会让 DLL 读到半截命令）
-    ctypes.memmove(p + 8 + 4 * (FLDS.index("cmd_write") - 2), struct.pack("<l", seq), 4)
-    result = {"queued": ns.cmd, "opcode": op, "unit": ns.unit, "p1": p1, "p2": p2,
-              "slot": idx, "seq": seq, "req": ns.req or None, "cmd_write": seq}
-    if ns.wait > 0:
-        deadline = time.perf_counter() + ns.wait
-        st = 0
-        while time.perf_counter() < deadline:
-            st = read_slot(p, idx)["status"]
-            if st != 0:
-                break
-            time.sleep(0.0005)
-        s = read_slot(p, idx)
-        result.update({"status": s["status"], "status_text": STATUS_TEXT.get(s["status"], "?"),
-                       "error": s["error"], "done_frame": s["done_frame"],
-                       "latency_ms": round((time.perf_counter() - t0) * 1000.0, 3)})
-    else:
-        after = read_slot(p, idx)
-        result.update({"status": after["status"], "status_text": STATUS_TEXT.get(after["status"], "?")})
-    result["idempotent_hits"] = load(p)["idempotent_hits"]
-    print(json.dumps(result, ensure_ascii=False))
-    return 0 if result.get("status", 1) == 1 else 1
+    res = send(p, ns.cmd, unit=ns.unit, target=ns.target, cell=tuple(ns.cell), type_name=ns.type,
+               house=ns.house, req=ns.req, wait=ns.wait, opcode=ns.opcode)
+    if "error" in res and "status" not in res:
+        print(json.dumps(res, ensure_ascii=False))
+        return 2
+    print(json.dumps(res, ensure_ascii=False))
+    return 0 if res.get("status", 1) == 1 else 1
 
 
 if __name__ == "__main__":

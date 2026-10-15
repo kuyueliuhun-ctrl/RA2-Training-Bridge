@@ -30,6 +30,12 @@
   terrCells[262144]（4 B/项）: 见下方位域
   格阵位域: [0:3] LandType [4] 有覆盖物 [5:12] 覆盖物下标 [13] 有地表物 [14:21] 地表物下标
           [22] 桥 [23] 遮蔽 [24] 建筑 [25] 载具 [26] 步兵 [27] 飞行器 [28] 箱子 [29] 墙类 [30] 岩石
+  ---- v7 生产/支援技能 ----
+  4×long: prod_count prod_cap super_count super_cap
+  prod[256]（24 B/项）: house kind type_hash progress_x1000 queued flags（kind 1 建筑 2 载具 3 步兵 4 飞行器；
+          flags b0 完工待放 b1 本机玩家）
+  supers[128]（24 B/项）: house type_hash ready charge_left recharge_time flags（flags b0 IsPresent b1 挂起
+          b2 一次性 b3 需电）
 """
 import argparse
 import ctypes
@@ -47,7 +53,7 @@ k32.MapViewOfFile.restype = ctypes.c_void_p
 k32.MapViewOfFile.argtypes = [wt.HANDLE, wt.DWORD, wt.DWORD, wt.DWORD, ctypes.c_size_t]
 
 MAGIC = 0x4F724152
-VERSION = 6
+VERSION = 7
 HEADER = ["magic", "version", "seq", "frame", "match_id", "seed", "in_match", "player_index",
           "money", "power_output", "power_drain", "owned_units", "owned_buildings",
           "owned_infantry", "owned_aircraft", "owned_navy", "defeated", "houses", "entity_count",
@@ -58,6 +64,10 @@ MAX_TYPE = 2048
 HOUSE = ["index", "is_human", "money", "power_output", "power_drain", "units", "buildings",
          "infantry", "aircraft", "defeated"]
 MAX_HOUSE = 8
+PROD = ["house", "kind", "type_hash", "progress_x1000", "queued", "flags"]
+PROD_CAP = 256
+SUPER = ["house", "type_hash", "ready", "charge_left", "recharge_time", "flags"]
+SUPER_CAP = 128
 ENT = ["id", "whatami", "type_hash", "house", "x", "y", "z", "health", "mission", "is_building",
        "target_id", "relation", "alive", "controllable", "visible", "veterancy_x100",
        "passengers", "max_passengers", "cap_flags"]
@@ -103,7 +113,8 @@ FMT = ("<II" + "l" * (len(HEADER) - 2)
        + "l"
        + "l" * (MAX_HOUSE * len(HOUSE))
        + "l" * (MAX_ENT * len(ENT)))
-SIZE_BASE = struct.calcsize(FMT)
+FMT_SIZE = struct.calcsize(FMT)            # 基础段字节数（地形区/生产段按偏移单独读）
+SIZE_BASE = FMT_SIZE
 TERR_OFF = SIZE_BASE
 TERR_HDR_SIZE = 4 * len(TERR_HDR)
 DICT_OFF = TERR_OFF + TERR_HDR_SIZE
@@ -112,7 +123,42 @@ TERR_OFF_TERRAIN = DICT_OFF + TERR_DICT_CAP * TERR_DICT_SIZE
 TERR_OFF_HP = TERR_OFF_TERRAIN + TERR_DICT_CAP * TERR_DICT_SIZE
 TERR_OFF_CHANGES = TERR_OFF_HP + TERR_HP_CAP * 8
 TERR_OFF_CELLS = TERR_OFF_CHANGES + TERR_CHANGE_CAP * 16
-SIZE = TERR_OFF_CELLS + TERR_CELL_CAP * 4
+SIZE = TERR_OFF_CELLS + TERR_CELL_CAP * 4 + 4 * 4 + 4 * (PROD_CAP * len(PROD) + SUPER_CAP * len(SUPER))
+
+# 生产/支援技能段（v7）：位于地形区之后，按偏移单独读（主 seq 保护）
+PROD_OFF = TERR_OFF_CELLS + TERR_CELL_CAP * 4
+PROD_SIZE = 4 * 4 + PROD_CAP * 4 * len(PROD) + SUPER_CAP * 4 * len(SUPER)
+
+
+def prodsupers(p, tries=300, types=None):
+    """生产队列 + 支援技能（读前后各取一次 seq，保证一致）"""
+    seq1 = seq2 = None
+    for _ in range(tries):
+        seq1 = ctypes.c_int.from_address(p + 8).value
+        if seq1 & 1:
+            time.sleep(0.0005); continue
+        buf = ctypes.string_at(p + PROD_OFF, PROD_SIZE)
+        seq2 = ctypes.c_int.from_address(p + 8).value
+        if seq1 == seq2:
+            break
+        time.sleep(0.0005)
+    vals = struct.unpack("<%dl" % (PROD_SIZE // 4), buf)
+    out = {"prod_count": vals[0], "prod_cap": vals[1], "super_count": vals[2], "super_cap": vals[3]}
+    b = 4
+    out["prod"] = [dict(zip(PROD, vals[b + i * len(PROD): b + (i + 1) * len(PROD)]))
+                   for i in range(min(max(out["prod_count"], 0), PROD_CAP))]
+    b += PROD_CAP * len(PROD)
+    out["supers"] = [dict(zip(SUPER, vals[b + i * len(SUPER): b + (i + 1) * len(SUPER)]))
+                     for i in range(min(max(out["super_count"], 0), SUPER_CAP))]
+    if types:
+        name_of = {}
+        for e in types:
+            name_of[e["hash"]] = e["name"]
+            name_of[e["hash"] & 0xFFFFFFFF] = e["name"]
+        for e in out["prod"] + out["supers"]:
+            hk = e["type_hash"]
+            e["type_name"] = name_of.get(hk) or name_of.get(hk & 0xFFFFFFFF) or name_of.get((hk + (1 << 32)) & 0xFFFFFFFF) or "?"
+    return out
 FILE_MAP_ALL_ACCESS = 0xF001F
 
 RELATION = {1: "self", 2: "ally", 3: "enemy", 4: "neutral"}
@@ -156,10 +202,10 @@ def _split_types(tuple_slice, base):
 def snapshot(p, tries=300):
     a = b = None
     for _ in range(tries):
-        a = struct.unpack(FMT, ctypes.string_at(p, SIZE_BASE))
+        a = struct.unpack(FMT, ctypes.string_at(p, FMT_SIZE))
         if a[2] & 1:
             time.sleep(0.0005); continue
-        b = struct.unpack(FMT, ctypes.string_at(p, SIZE_BASE))
+        b = struct.unpack(FMT, ctypes.string_at(p, FMT_SIZE))
         if a[2] == b[2]:
             break
         time.sleep(0.0005)
@@ -388,6 +434,7 @@ def main():
     ap.add_argument("--fps", type=float, default=0.0, help="先采样 N 秒算帧率")
     ap.add_argument("--loop", type=int, default=0)
     ap.add_argument("--interval", type=float, default=0.5)
+    ap.add_argument("--production", action="store_true", help="生产队列 + 支援技能表（v7）")
     ap.add_argument("--terrain", action="store_true", help="地形摘要")
     ap.add_argument("--terrain-kinds", action="store_true", help="类型字典全表")
     ap.add_argument("--terrain-cell", type=int, nargs=2, default=None, metavar=("X", "Y"))
@@ -406,6 +453,10 @@ def main():
         print(json.dumps({"error": "obs layout mismatch: 期望 v%d，实际 v%d（需用新版 yr_hook.dll 重新部署实例）" % (VERSION, snap["version"]),
                           "name": name, "size_expected": SIZE}, ensure_ascii=False))
         return 3
+
+    if ns.production:
+        print(json.dumps(prodsupers(p, types=snap["types"]), ensure_ascii=False, indent=1))
+        return 0
 
     want_terrain = bool(ns.terrain or ns.terrain_kinds or ns.terrain_cell or ns.terrain_box
                         or ns.terrain_changes or ns.terrain_ppm)
@@ -482,6 +533,9 @@ def main():
         s = snapshot(p)
         out = {k: s[k] for k in HEADER}
         out["obs_houses"] = s["obs_houses"]
+        ps2 = prodsupers(p)
+        out["prod_count"] = ps2["prod_count"]
+        out["super_count"] = ps2["super_count"]
         out["layout_size"] = SIZE
         if fps is not None:
             out["fps_sample"] = fps

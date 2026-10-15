@@ -43,6 +43,8 @@
 #include <CellClass.h>
 #include <OverlayTypeClass.h>
 #include <TerrainClass.h>       // 内含 TerrainTypeClass.h（树/岩石等地表物）
+#include <FactoryClass.h>       // 生产队列（v7；已在别处包含，这里显式声明依赖）
+#include <SuperClass.h>         // v7：支援技能（就绪/剩余充能帧）
 #include <Memory.h>
 
 // ---- 窗口控制：启动阶段隐藏、进局显示（只按本进程 PID 找窗口，不依赖窗口标题）------------
@@ -289,6 +291,39 @@ struct ObsEntity
     long cap_flags;      // 位域：b0 工程师 b1 可展开 b2 可载员
 };
 
+// ---- 生产队列 / 支援技能（v7）----------------------------------------------------------
+// 生产：把 FactoryClass 的当前产物 + 进度 + 队列长度摊出来（训练侧不用去猜侧栏状态）。
+// 支援技能：逐房列出 SuperClass（类型 hash + 就绪 + 剩余充能帧），配合 ctrl 的 SW 触发即可闭环。
+static const long kObsProdCap  = 256;
+static const long kObsSuperCap = 128;
+static const long kObsProdFlag_Suspended = 1;   // 已完工待放（IsSuspended）
+static const long kObsProdFlag_Mine      = 2;   // 该房是本机玩家
+static const long kObsSuperFlag_Present   = 1;
+static const long kObsSuperFlag_Suspended = 2;
+static const long kObsSuperFlag_OneTime   = 4;
+static const long kObsSuperFlag_Powered   = 8;
+static int g_obsProduction = 1;   // ObsProduction
+static int g_obsProdDebug  = 0;   // ObsProdDebug（1 = 每 300 帧打一行生产来源诊断）
+
+struct ObsProdEntry
+{
+    long house;          // 房号
+    long kind;           // 1 建筑 2 载具 3 步兵 4 飞行器（与类型目录 kind 同口径）
+    long type_hash;      // 产物类型 hash（0 = 未知）
+    long progress_x1000; // 进度（0..1000；54 步制换算）
+    long queued;         // 该工厂队列里还排着几件
+    long flags;          // kObsProdFlag_*
+};
+
+struct ObsSuperEntry
+{
+    long house;
+    long type_hash;      // 超武类型 hash（SuperWeaponTypeClass::Name）
+    long ready;          // 1 = 可发射
+    long charge_left;    // 剩余充能帧（RechargeTimer 剩余）
+    long recharge_time;  // 类型充能总帧数
+    long flags;          // kObsSuperFlag_*
+};
 // ---- 地形区（v6）----------------------------------------------------------------------
 // 逐格地形：地板类型 + 覆盖物（沙袋/围墙/石块/矿石/箱子）+ 地表物（树/装饰）+ 占位对象 + 桥 + 遮蔽。
 // 设计口径（用户定）：**不做人工语义判定**（既不猜「可碾」也不猜「挡路」），而是把引擎解析出的
@@ -393,6 +428,13 @@ struct ObsBlock
     ObsTerrHpEntry   terrHp[kObsTerrHpCap];
     ObsTerrChange    terrChanges[kObsTerrChangeCap];
     unsigned int     terrCells[kObsTerrMax];
+    // ---- v7：生产队列 + 支援技能（逐帧重写，量很小）----
+    volatile long prod_count;
+    volatile long prod_cap;
+    volatile long super_count;
+    volatile long super_cap;
+    ObsProdEntry  prod[kObsProdCap];
+    ObsSuperEntry supers[kObsSuperCap];
 };
 static const unsigned int kObsMagic = 0x4F724152u;  // "RArO"
 ObsBlock* g_obs = nullptr;
@@ -425,12 +467,12 @@ void EnsureObs()
     if (g_obs->magic != kObsMagic) {
         memset(g_obs, 0, sizeof(ObsBlock));
         g_obs->magic = kObsMagic;
-        g_obs->version = 6;          // v6：v5 全部内容 + 地形区（逐格 LandType/覆盖物/地表物 + 类型字典 + 变化环 + 可破坏物 HP）
+        g_obs->version = 7;          // v7：v6 全部内容 + 生产队列（进度/队列）+ 支援技能（就绪/剩余充能）
     }
     g_obs->obs_filter = g_obsFilter ? 1 : 0;
     g_obs->max_entities = kObsEntityCap;
-    LogFmt("obs: shared memory '%s' ready (layout v6, sizeof=%u, typeCap=%ld, entityCap=%ld, maxEntities=%d, terrCap=%ld)",
-           name, (unsigned)sizeof(ObsBlock), kObsTypeCap, kObsEntityCap, g_obsMaxEntities, kObsTerrMax);
+    LogFmt("obs: shared memory '%s' ready (layout v7, sizeof=%u, typeCap=%ld, entityCap=%ld, maxEntities=%d, terrCap=%ld, prodCap=%ld, superCap=%ld)",
+           name, (unsigned)sizeof(ObsBlock), kObsTypeCap, kObsEntityCap, g_obsMaxEntities, kObsTerrMax, kObsProdCap, kObsSuperCap);
 }
 
 // ---- 实体身份表（指针 -> 局内稳定 id）------------------------------------------------
@@ -1185,6 +1227,7 @@ void WriteCatalogFile()
     dump(UnitTypeClass::Array, 2);
     dump(InfantryTypeClass::Array, 3);
     dump(AircraftTypeClass::Array, 4);
+    dump(SuperWeaponTypeClass::Array, 5);   // v7：超武类型（读侧把 super.type_hash 解析成名字）
     CloseHandle(h);
 }
 
@@ -1367,6 +1410,194 @@ static void WriteTerrain(bool force)
     FlushLog();
 }
 
+// ---- 生产 / 支援技能写入（v7）----------------------------------------------------------
+static long ProdKindOf(AbstractType what)
+{
+    switch (what) {
+    case AbstractType::Building: return 1;
+    case AbstractType::Unit:     return 2;
+    case AbstractType::Infantry: return 3;
+    case AbstractType::Aircraft: return 4;
+    default: return 0;
+    }
+}
+
+// 自建工厂登记表：ctrl produce 拿到的 FactoryClass 指针（引擎后续会不会清 building->Factory 不可靠，
+// 我们自己留着指针，每帧读进度/队列，生产表就不会因为引擎字段变化而丢数据）。
+static const int kOwnFactoryCap = 64;
+static FactoryClass* g_ownFactory[kOwnFactoryCap] = {nullptr};
+static long g_ownFactoryHouse[kOwnFactoryCap] = {0};
+static long g_ownFactoryType[kOwnFactoryCap] = {0};
+static long g_ownFactoryFrame[kOwnFactoryCap] = {0};
+
+static void RegisterOwnFactory(FactoryClass* pF, long house, long typeHash, long frame)
+{
+    if (!pF)
+        return;
+    for (int i = 0; i < kOwnFactoryCap; ++i)
+        if (g_ownFactory[i] == pF) { g_ownFactoryType[i] = typeHash; g_ownFactoryFrame[i] = frame; return; }
+    for (int i = 0; i < kOwnFactoryCap; ++i)
+        if (!g_ownFactory[i]) {
+            g_ownFactory[i] = pF;
+            g_ownFactoryHouse[i] = house;
+            g_ownFactoryType[i] = typeHash;
+            g_ownFactoryFrame[i] = frame;
+            LogFmt("reg-factory: slot=%d p=%08X house=%ld hash=%ld frame=%ld", i, (unsigned)(uintptr_t)pF, house, typeHash, frame);
+            FlushLog();
+            return;
+        }
+}
+
+static void WriteProdSupers()
+{
+    if (!g_obs || !g_obsProduction || !g_obs->in_match)
+        return;
+    HouseClass* const me = HouseClass::CurrentPlayer;
+    long const meIdx = me ? (long)me->ArrayIndex : -1;
+    long pn = 0;
+    static FactoryClass* seen[kObsProdCap];
+    for (long k = 0; k < kObsProdCap; ++k)
+        seen[k] = nullptr;
+
+    // 生产来源：① 逐房建筑上的 Factory（含 ctrl produce 自建的）② 逐房 Primary_For*（引擎自己认的
+    // 生产主工厂）。两来源按指针去重；FactoryClass::Array 在实测里不含活工厂（Count 恒 0），不用它。
+    auto addFactory = [&](FactoryClass* pF, HouseClass* pHouse) {
+        if (!pF || !pHouse || pn >= kObsProdCap)
+            return;
+        for (long k = 0; k < pn; ++k)
+            if (seen[k] == pF)
+                return;
+        TechnoClass* const pObj = pF->Object;
+        TechnoTypeClass* pType = nullptr;
+        long kind = 0;
+        if (pObj) {
+            kind = ProdKindOf(pObj->WhatAmI());
+            pType = static_cast<TechnoTypeClass*>(pObj->GetType());
+        } else if (pF->QueuedObjects.Count > 0) {
+            TechnoTypeClass* const pQ = pF->QueuedObjects.GetItem(0);
+            if (pQ) {
+                pType = pQ;
+                kind = ProdKindOf(pQ->WhatAmI());
+            }
+        }
+        long const qn = pF->QueuedObjects.Count;
+        if (!pType && qn <= 0)
+            return;                              // 空工厂不上报
+        seen[pn] = pF;
+        ObsProdEntry& e = g_obs->prod[pn];
+        e.house = (long)pHouse->ArrayIndex;
+        e.kind = kind;
+        e.type_hash = pType ? (long)Fnv1a(pType->Name) : 0;
+        e.progress_x1000 = pObj ? (long)((double)pF->GetProgress() * 1000.0 / 54.0) : 0;
+        e.queued = qn;
+        long f = 0;
+        if (pF->IsSuspended)   f |= kObsProdFlag_Suspended;
+        if (e.house == meIdx)  f |= kObsProdFlag_Mine;
+        e.flags = f;
+        ++pn;
+    };
+
+    for (int h = 0; h < HouseClass::Array.Count; ++h) {
+        HouseClass* const pHouse = HouseClass::Array.GetItem(h);
+        if (!pHouse)
+            continue;
+        for (auto const& pBld : pHouse->Buildings) {
+            if (pBld)
+                addFactory(pBld->Factory, pHouse);
+        }
+        addFactory(pHouse->Primary_ForBuildings, pHouse);
+        addFactory(pHouse->Primary_ForVehicles,  pHouse);
+        addFactory(pHouse->Primary_ForInfantry,  pHouse);
+        addFactory(pHouse->Primary_ForAircraft,  pHouse);
+        addFactory(pHouse->Primary_ForShips,     pHouse);
+        addFactory(pHouse->Primary_ForDefenses,  pHouse);
+    }
+    // 来源③：我们自建的工厂（指针自己留着，不依赖 building->Factory 是否被引擎保留）
+    for (int i = 0; i < kOwnFactoryCap; ++i) {
+        if (!g_ownFactory[i])
+            continue;
+        HouseClass* const pHouse = (g_ownFactoryHouse[i] >= 0 && g_ownFactoryHouse[i] < HouseClass::Array.Count)
+                                       ? HouseClass::Array.GetItem((int)g_ownFactoryHouse[i]) : me;
+        addFactory(g_ownFactory[i], pHouse);
+    }
+    {   // 诊断（ObsProdDebug=1 时每 300 帧一行）
+        static long lastProdLog = -1000;
+        long const f = g_ctrl ? g_ctrl->currentFrame : 0;
+        if (g_obsProdDebug && f - lastProdLog >= 300) {
+            lastProdLog = f;
+            long bldTotal = 0, withFactory = 0, objs = 0, queued = 0, prim = 0;
+            for (int h = 0; h < HouseClass::Array.Count; ++h) {
+                HouseClass* const hp = HouseClass::Array.GetItem(h);
+                if (!hp)
+                    continue;
+                for (auto const& pb : hp->Buildings) {
+                    ++bldTotal;
+                    if (pb && pb->Factory) { ++withFactory; if (pb->Factory->Object) ++objs; queued += pb->Factory->QueuedObjects.Count; }
+                }
+                if (hp->Primary_ForBuildings) ++prim;
+                if (hp->Primary_ForVehicles) ++prim;
+                if (hp->Primary_ForInfantry) ++prim;
+            }
+            long own = 0; for (int q = 0; q < kOwnFactoryCap; ++q) if (g_ownFactory[q]) ++own;
+            LogFmt("prod-scan: frame=%ld bldTotal=%ld withFactory=%ld objects=%ld queued=%ld primaries=%ld own=%ld prod=%ld",
+                   f, bldTotal, withFactory, objs, queued, prim, own, pn);
+            FlushLog();
+        }
+    }
+    g_obs->prod_count = pn;
+    g_obs->prod_cap = kObsProdCap;
+   long sn = 0;
+    for (int h = 0; h < HouseClass::Array.Count && sn < kObsSuperCap; ++h) {
+        HouseClass* const pH = HouseClass::Array.GetItem(h);
+        if (!pH)
+            continue;
+        for (int i = 0; i < pH->Supers.Count && sn < kObsSuperCap; ++i) {
+            SuperClass* const pS = pH->Supers.GetItem(i);
+            if (!pS || !pS->Type)
+                continue;
+            ObsSuperEntry& e = g_obs->supers[sn++];
+            e.house = (long)pH->ArrayIndex;
+            e.type_hash = (long)Fnv1a(pS->Type->Name);
+            e.ready = pS->IsReady ? 1 : 0;
+            e.charge_left = pS->RechargeTimer.GetTimeLeft();
+            e.recharge_time = pS->Type->RechargeTime;
+            long f = 0;
+            if (pS->IsPresent)   f |= kObsSuperFlag_Present;
+            if (pS->IsSuspended) f |= kObsSuperFlag_Suspended;
+            if (pS->IsOneTime)   f |= kObsSuperFlag_OneTime;
+            if (pS->Type->IsPowered) f |= kObsSuperFlag_Powered;
+            e.flags = f;
+        }
+    }
+    {   // 诊断：每 300 帧打一次生产表来源计数（排查「表为空」）
+        static long lastProdLog = -1000;
+        long const f = g_ctrl ? g_ctrl->currentFrame : 0;
+        if (f - lastProdLog >= 300) {
+            lastProdLog = f;
+            long bldTotal = 0, withFactory = 0, objs = 0, queued = 0;
+            for (int h = 0; h < HouseClass::Array.Count; ++h) {
+                HouseClass* const hp = HouseClass::Array.GetItem(h);
+                if (!hp)
+                    continue;
+                for (auto const& pb : hp->Buildings) {
+                    ++bldTotal;
+                    if (!pb)
+                        continue;
+                    if (pb->Factory) {
+                        ++withFactory;
+                        if (pb->Factory->Object) ++objs;
+                        queued += pb->Factory->QueuedObjects.Count;
+                    }
+                }
+            }
+        }
+    }
+    g_obs->prod_count = pn;
+    g_obs->prod_cap = kObsProdCap;
+    g_obs->super_count = sn;
+    g_obs->super_cap = kObsSuperCap;
+}
+
 void WriteObs()
 {
     if (!g_obs)
@@ -1514,6 +1745,20 @@ void WriteObs()
         addTypes(UnitTypeClass::Array, 2);
         addTypes(InfantryTypeClass::Array, 3);
         addTypes(AircraftTypeClass::Array, 4);
+        // v7：超武类型也进目录（kind=5，flags b3 = 需电），读侧据此把 super.type_hash 解成名字
+        for (auto const& pS : SuperWeaponTypeClass::Array) {
+            if (!pS || tn >= kObsTypeCap)
+                continue;
+            ObsTypeEntry& te = g_obs->types[tn];
+            te.hash = (long)Fnv1a(pS->Name);
+            te.kind = 5;
+            te.sight = 0;
+            te.ammo = 0;
+            te.passengers = 0;
+            te.flags = pS->IsPowered ? 8 : 0;
+            lstrcpynA(te.name, pS->Name, (int)sizeof(te.name));
+            ++tn;
+        }
         g_obs->type_count = tn;
         LogFmt("catalog: end (count=%d)", tn);
         FlushLog();
@@ -1611,6 +1856,7 @@ void WriteObs()
         g_obs->rng2 = scen ? (long)scen->Random.Next2 : 0;
     }
 
+    WriteProdSupers();                       // v7：生产队列 + 支援技能（在主 seqlock 窗口内写，读侧一致）
     g_obs->seq += 1;                         // 变偶：完成（seq 单调 +2，读侧按「奇=写入中」重试）
 }
 
@@ -1818,14 +2064,20 @@ void ProcessCommands()
                             LogFmt("produce: H Unsuspend ok (progress=%d susp=%d)",
                                    pFactory->GetProgress(), (int)pFactory->IsSuspended);
                             FlushLog();
-                            LogFmt("produce: house %d -> %s (hash=%ld) factory=%08X",
-                                   pOwner->ArrayIndex, pType->Name, p1, (unsigned)(uintptr_t)pFactory);
+                            LogFmt("produce: house %d -> %s (hash=%ld) factory=%08X backptr=%08X",
+                                   pOwner->ArrayIndex, pType->Name, p1, (unsigned)(uintptr_t)pFactory,
+                                   (unsigned)(uintptr_t)pBld->Factory);
+                            RegisterOwnFactory(pFactory, (long)pOwner->ArrayIndex, p1, frame);
                         }
                     }
                 }
                 FlushLog();
             }
-            g_ctrl->cmd_err = err;
+            long const status = StatusFromErr(err);
+            SlotSetResult(s, status, frame);
+            g_ctrl->last_status = status;
+            g_ctrl->cmd_err = (status < 0) ? status : 0;
+            IdemRecord(s.req_lo, s.req_hi, status, frame);
             g_ctrl->cmd_done++;
             continue;
         }
@@ -1904,7 +2156,11 @@ void ProcessCommands()
                     FlushLog();
                 }
             }
-            g_ctrl->cmd_err = err;
+            long const status = StatusFromErr(err);
+            SlotSetResult(s, status, frame);
+            g_ctrl->last_status = status;
+            g_ctrl->cmd_err = (status < 0) ? status : 0;
+            IdemRecord(s.req_lo, s.req_hi, status, frame);
             g_ctrl->cmd_done++;
             continue;
         }
@@ -2195,6 +2451,8 @@ void LoadSpawnConfig()
         g_obsMaxEntities    = ini->ReadInteger(S, "ObsMaxEntities", 4096);
         g_obsTerrain        = ini->ReadInteger(S, "ObsTerrain", 1);
         g_obsTerrainPeriod  = ini->ReadInteger(S, "ObsTerrainPeriod", 4);
+        g_obsProduction     = ini->ReadInteger(S, "ObsProduction", 1);
+        g_obsProdDebug      = ini->ReadInteger(S, "ObsProdDebug", 0);
         if (g_obsTerrainPeriod < 1) g_obsTerrainPeriod = 1;
         if (g_obsMaxEntities < 200) g_obsMaxEntities = 200;
         if (g_obsMaxEntities > (int)kObsEntityCap) g_obsMaxEntities = (int)kObsEntityCap;
@@ -2734,7 +2992,7 @@ DEFINE_HOOK(0x55DED5, YRHook_FrameStep_End, 0x6)
     }
     PauseSelfTestFrameEnd();   // 引擎暂停自测：恢复判定（PauseTest>0 时动作）
     SwFireTestTick();          // 超级武器实测（SwFireTest>0 时动作一次）
-    WriteObs();          // 帧边界快照（实体/头部）
+    WriteObs();          // 帧边界快照（实体/头部/生产/支援技能）
     WriteTerrain(false); // v6：地形区（按 ObsTerrainPeriod 节流；换图立即全写）
     return 0;
 }

@@ -130,6 +130,22 @@ use b                        # seq 稳定且为偶 → 一致快照
 **写入策略**：换图/换局**全写**（含字典刷新）；之后每 @@ObsTerrainPeriod@@ 帧（默认 4）扫一遍，**只写变化的格**并追加变化环；
 完全无变化则**不动 @@terr_seq@@**（读侧无需重读）。地图超过 512×512 时截断并置 @@terr_truncated@@。
 
+### 2.7 生产队列 / 支援技能（v7，偏移 2,431,452；主 `seq` 保护）
+
+**生产 `prod[256]`（24 B/项）**：`house, kind, type_hash, progress_x1000, queued, flags`
+（kind 1 建筑 2 载具 3 步兵 4 飞行器；flags b0 完工待放 `IsSuspended`、b1 本机玩家）。
+来源：逐房建筑上的 `BuildingClass::Factory` + 逐房 `Primary_For*` + **本 DLL 自建工厂登记表**（三源按指针去重）。
+
+**支援技能 `supers[128]`（24 B/项）**：`house, type_hash, ready, charge_left, recharge_time, flags`
+（flags b0 `IsPresent`、b1 `IsSuspended`、b2 `IsOneTime`、b3 `IsPowered`；
+`charge_left` = `RechargeTimer.GetTimeLeft()` 剩余充能帧，`recharge_time` = `SuperWeaponTypeClass::RechargeTime`）。
+
+头部：`prod_count / prod_cap / super_count / super_cap`（4×long）。超武类型名可从类型目录解析（目录里 kind=5 的条目 = 超武类型）。
+
+**已知限制（诚实记账）**：ctrl `produce` 能成功建起 `FactoryClass` 且 `DemandProduction/Unsuspend` 返回成功（日志 `produce: house 0 -> ...`），
+但引擎随后清掉该工厂的 `Object/QueuedObjects`（实测 `withFactory=0`，建筑未出现在地图上）⇒ **外部驱动生产还差原版侧栏那套记账**，列为待办；
+**引擎原生生产（AI/正常侧栏流程）读数正常**：实测 AI 房 `house=1` 在造 `Allied Power Plant`，`progress_x1000=759` ✓。
+
 ## 3. 实体 id 语义
 
 - id 由本 DLL 分配（`EntityIdFor(ptr)`：指针 → id 的开放寻址哈希，65536 桶；`EntityPtrFor(id)` 用 id 直接索引，O(1)）。
@@ -146,7 +162,7 @@ use b                        # seq 稳定且为偶 → 一致快照
 ## 5. 版本与兼容策略
 
 - 布局版本写在头部 `version`。**读侧遇到非本版本直接报错**（`tools/yr_observe.py` 会打印期望/实际版本），不猜布局。
-- 旧版历史：v3 = 全知版（实体 200、类型 512、无新字段）；v4 = 同布局 + 可见性过滤；v5 = 类型 2048 + 名称/属性、实体 16384 容量、8 个新实体字段。**v6 = v5 + 地形区（§2.6）**，本文件即 v6。
+- 旧版历史：v3 = 全知版（实体 200、类型 512、无新字段）；v4 = 同布局 + 可见性过滤；v5 = 类型 2048 + 名称/属性、实体 16384 容量、8 个新实体字段；v6 = v5 + 地形区（§2.6）。**v7 = v6 + 生产队列/支援技能（§2.7）**，本文件即 v7。
 - **seqlock 极性**（v6 修正）：``seq` / `terr_seq` 为**奇 = 写入中、偶 = 稳定**，每次写入单调 +2。旧版实现里主 seq 实际恒为偶（写入期间不置奇），读侧只能靠「两次读值相等」兜底；v6 起双端都按标准极性走。
 - 段大小 = `sizeof(ObsBlock)`；读侧映射同样大小，若不匹配（旧 DLL）`MapViewOfFile` 会失败并明确报错。
 

@@ -15,8 +15,8 @@ import yr_observe as y   # noqa: E402
 
 EXPECT = {
     "MAGIC": 0x4F724152,
-    "VERSION": 6,
-    "SIZE": 2431452,          # == 游戏侧 sizeof(ObsBlock)（v6 = v5 + 地形区）
+    "VERSION": 7,
+    "SIZE": 2440684,          # == 游戏侧 sizeof(ObsBlock)（v7 = v6 + 生产/支援技能）
     "MAX_TYPE": 2048,
     "MAX_ENT": 16384,
     "len(TYPE)": 6,
@@ -44,7 +44,8 @@ def check_static() -> list:
             bad.append("%s: 期望 %r，实际 %r" % (k, v, got[k]))
     # 结构尺寸自洽：96 + 2048*48 + 4 + 8*40 + 16384*76
     calc = y.SIZE_BASE + 4 * len(y.TERR_HDR) + 2 * y.TERR_DICT_CAP * y.TERR_DICT_SIZE \
-        + y.TERR_HP_CAP * 8 + y.TERR_CHANGE_CAP * 16 + y.TERR_CELL_CAP * 4
+        + y.TERR_HP_CAP * 8 + y.TERR_CHANGE_CAP * 16 + y.TERR_CELL_CAP * 4 \
+        + 4 * 4 + 4 * (y.PROD_CAP * len(y.PROD) + y.SUPER_CAP * len(y.SUPER))
     if calc != y.SIZE:
         bad.append("FMT 尺寸自洽失败：%d != %d" % (calc, y.SIZE))
     return bad
