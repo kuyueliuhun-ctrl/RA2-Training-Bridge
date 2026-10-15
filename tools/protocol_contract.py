@@ -46,6 +46,23 @@ def check_static() -> list:
     return bad
 
 
+CTRL_EXPECT = {
+    "SIZE": 2432,          # == 游戏侧 sizeof(CtrlBlock)（ctrl v3）
+    "SLOT_SIZE": 128,
+    "legacy_off": 56,      # 兼容视图：与历史 v1 完全一致的偏移
+    "slots_off": 376,
+    "VERSION": 3,
+}
+
+
+def check_ctrl() -> list:
+    """ctrl v3 布局契约（tools/yr_cmd.py 与 native/yr_hook/yr_hook.cpp 必须一致）。"""
+    import yr_cmd as c
+    got = {"SIZE": c.SIZE, "SLOT_SIZE": c.SLOT_SIZE, "legacy_off": c.off_legacy(),
+           "slots_off": c.off_slots(), "VERSION": c.VERSION}
+    return ["%s: 期望 %r，实际 %r" % (k, v, got[k]) for k, v in CTRL_EXPECT.items() if got[k] != v]
+
+
 def check_live(instance: str) -> list:
     name, p = y.attach(instance)
     s = y.snapshot(p)
@@ -66,7 +83,7 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--instance", default=None, help="实例目录（给了就顺带校验活段）")
     ns = ap.parse_args()
-    bad = check_static()
+    bad = check_static() + check_ctrl()
     if ns.instance:
         bad += check_live(ns.instance)
     if bad:
@@ -74,8 +91,9 @@ def main() -> int:
         for b in bad:
             print("  - " + b)
         return 1
-    print("契约测试通过：SIZE=%d VERSION=%d 类型 %d / 实体 %d（%d 字段）"
-          % (y.SIZE, y.VERSION, y.MAX_TYPE, y.MAX_ENT, len(y.ENT)))
+    import yr_cmd as c
+    print("契约测试通过：obs SIZE=%d VERSION=%d 类型 %d / 实体 %d（%d 字段）；ctrl SIZE=%d VERSION=%d 槽 %d B"
+          % (y.SIZE, y.VERSION, y.MAX_TYPE, y.MAX_ENT, len(y.ENT), c.SIZE, c.VERSION, c.SLOT_SIZE))
     return 0
 
 
