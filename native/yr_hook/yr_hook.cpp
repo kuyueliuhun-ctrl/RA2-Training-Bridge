@@ -41,6 +41,8 @@
 #include <AircraftTypeClass.h>
 #include <UnitClass.h>
 #include <CellClass.h>
+#include <OverlayTypeClass.h>
+#include <TerrainClass.h>       // 内含 TerrainTypeClass.h（树/岩石等地表物）
 #include <Memory.h>
 
 // ---- 窗口控制：启动阶段隐藏、进局显示（只按本进程 PID 找窗口，不依赖窗口标题）------------
@@ -428,6 +430,7 @@ static int g_skipRender = 0;
 // 背景：战役任务开局会把速度写成固定档（玩家传的 GameSpeed 传参不生效），所以用每帧强制覆盖来夺回控制权。
 static int g_forceGameSpeed = -1;
 static int g_dumpScenario = 0;      // 1 = 开局打印任务信息（简报文本 + 非零全局/局部变量）
+static int g_dumpTerrain  = 0;      // 1 = 开局打印地形/覆盖物/地表物直方图（P3 地形通道前置探测）；2 = 另打印逐格样本
 
 // ---- ScenarioClass 布局（已验证：dump 实测 FileName/UIName + 静态引用点 + 头文件锚点三方吻合）----
 //   Instance 指针的地址 = 0xA8B230；以下均为"相对实例指针"的偏移：
@@ -800,6 +803,134 @@ static bool ProbeString(unsigned addr, char* out, int cap)
 
 // 触发器对象 dump：TEventClass::Array(0xB0F1A0) / TActionClass::Array(0xB0E658) 是 DynamicVectorClass<T*>
 // （Items +0, Capacity +4, Count +8）。本关全部事件/动作都在里面，含操作数（TechnoID/Text 等）。
+// ---- 地形探测（P3 地形通道前置）：逐格读 LandType / OverlayTypeIndex / Terrain ----
+static char const* LandTypeName(int lt)
+{
+    switch (lt) {
+    case 0: return "Clear";   case 1: return "Road";   case 2: return "Water";
+    case 3: return "Rock";    case 4: return "Wall";   case 5: return "Tiberium";
+    case 6: return "Beach";   case 7: return "Rough";  case 8: return "Ice";
+    case 9: return "Railroad"; case 10: return "Tunnel"; case 11: return "Weeds";
+    default: return "?";
+    }
+}
+
+// 直方图条目：类型名哈希 + 名字 + 计数 + 属性位 + 附带值（覆盖物=Strength，地表物=Health）
+struct TerrainHistEntry { unsigned long hash; char name[24]; long count; long flags; long extra; };
+
+static int HistFind(TerrainHistEntry* tab, int n, unsigned long hash)
+{
+    for (int i = 0; i < n; ++i)
+        if (tab[i].hash == hash)
+            return i;
+    return -1;
+}
+
+static void DumpTerrainProbe()
+{
+    RectangleStruct const& r = MapClass::Instance.MapRect;
+    int const w = r.Width, h = r.Height;
+    long landCount[16] = {0};
+    static const int kHistMax = 64;
+    static TerrainHistEntry ovHist[kHistMax] = {};
+    static TerrainHistEntry teHist[kHistMax] = {};
+    int ovN = 0, teN = 0;
+    long cells = 0, ovTotal = 0, teTotal = 0, crateCells = 0, smudgeCells = 0, bridgeCells = 0;
+    long rockOv = 0, wallOv = 0, rubbleOv = 0, tibOv = 0, crateOv = 0;
+    long flamTe = 0, waterTe = 0;
+    int const sampleMax = (g_dumpTerrain >= 2) ? 60 : 0;
+    int samples = 0;
+    for (int y = r.Y; y < r.Y + h; ++y) {
+        for (int x = r.X; x < r.X + w; ++x) {
+            CellStruct cs{ (short)x, (short)y };
+            CellClass* pC = MapClass::Instance.GetCellAt(cs);
+            if (!pC)
+                continue;
+            ++cells;
+            int const lt = (int)pC->LandType;
+            if (lt >= 0 && lt < 16)
+                ++landCount[lt];
+            if (pC->ContainsBridge())
+                ++bridgeCells;
+
+            if (pC->SmudgeTypeIndex >= 0)
+                ++smudgeCells;
+            char ovName[24] = "";
+            long ovFlags = 0, ovStr = 0;
+            if (pC->OverlayTypeIndex >= 0) {
+                OverlayTypeClass* pO = OverlayTypeClass::Array.GetItem(pC->OverlayTypeIndex);
+                if (pO) {
+                    ++ovTotal;
+                    lstrcpynA(ovName, pO->Name, 24);
+                    if (pO->Wall)          { ovFlags |= 1; ++wallOv; }
+                    if (pO->IsARock)       { ovFlags |= 2; ++rockOv; }
+                    if (pO->IsRubble)      { ovFlags |= 4; ++rubbleOv; }
+                    if (pO->Tiberium)      { ovFlags |= 8; ++tibOv; }
+                    if (pO->Crate)         { ovFlags |= 16; ++crateOv; }
+                    ovStr = pO->Strength;
+                    unsigned long const hh = Fnv1a(pO->Name);
+                    int const k = HistFind(ovHist, ovN, hh);
+                    if (k >= 0) { ovHist[k].count++; }
+                    else if (ovN < kHistMax) { ovHist[ovN].hash = hh; lstrcpynA(ovHist[ovN].name, pO->Name, 24); ovHist[ovN].count = 1; ovHist[ovN].flags = ovFlags; ovHist[ovN].extra = ovStr; ++ovN; }
+                }
+            }
+            char teName[24] = "";
+            long teHp = 0, teFlags = 0;
+            TerrainClass* pTer = pC->GetTerrain(false);
+            if (pTer) {
+                TerrainTypeClass* const pTT = pTer->Type;
+                if (pTT) {
+                    ++teTotal;
+                    lstrcpynA(teName, pTT->Name, 24);
+                    teHp = pTer->Health;
+                    if (pTT->IsFlammable) { teFlags |= 1; ++flamTe; }
+                    if (pTT->WaterBound)  { teFlags |= 2; ++waterTe; }
+                    if (pTT->SpawnsTiberium) teFlags |= 4;
+                    unsigned long const hh = Fnv1a(pTT->Name);
+                    int const k = HistFind(teHist, teN, hh);
+                    if (k >= 0) { teHist[k].count++; }
+                    else if (teN < kHistMax) { teHist[teN].hash = hh; lstrcpynA(teHist[teN].name, pTT->Name, 24); teHist[teN].count = 1; teHist[teN].flags = teFlags; teHist[teN].extra = teHp; ++teN; }
+                }
+            }
+            if (samples < sampleMax && (ovName[0] || teName[0])) {
+                ++samples;
+                LogFmt("terrain-cell (%d,%d): land=%s overlay=%s[flags=%ld,str=%ld] terrain=%s[flags=%ld,hp=%ld] smudge=%d tile=%d h=%d",
+                       x, y, LandTypeName(lt), ovName[0] ? ovName : "-", ovFlags, ovStr,
+                       teName[0] ? teName : "-", teFlags, teHp, pC->SmudgeTypeIndex,
+                       pC->IsoTileTypeIndex, (int)pC->Height);
+            }
+        }
+    }
+    LogFmt("terrain: map=(%d,%d)+%dx%d cells=%ld bridges=%ld smudges=%ld",
+           r.X, r.Y, w, h, cells, bridgeCells, smudgeCells);
+    for (int i = 0; i < 16; ++i)
+        if (landCount[i])
+            LogFmt("terrain-land: %s=%ld", LandTypeName(i), landCount[i]);
+    LogFmt("terrain-overlay: total=%ld rocks=%ld walls=%ld rubble=%ld tiberium=%ld crates=%ld kinds=%d",
+           ovTotal, rockOv, wallOv, rubbleOv, tibOv, crateOv, ovN);
+    for (int i = 0; i < ovN; ++i)
+        LogFmt("terrain-overlay-kind: %s count=%ld flags=%ld strength=%ld", ovHist[i].name, ovHist[i].count, ovHist[i].flags, ovHist[i].extra);
+    LogFmt("terrain-object: total=%ld flammable=%ld water=%ld kinds=%d", teTotal, flamTe, waterTe, teN);
+    for (int i = 0; i < teN; ++i)
+        LogFmt("terrain-object-kind: %s count=%ld flags=%ld hp=%ld", teHist[i].name, teHist[i].count, teHist[i].flags, teHist[i].extra);
+    // 覆盖物类型总表（分类器真源：不看地图上有没有，先把引擎解析出的属性列全）
+    LogFmt("terrain-overlay-types: count=%d", OverlayTypeClass::Array.Count);
+    for (int i = 0; i < OverlayTypeClass::Array.Count; ++i) {
+        OverlayTypeClass* const pO = OverlayTypeClass::Array.GetItem(i);
+        if (!pO)
+            continue;
+        bool const interesting = pO->Wall || pO->IsARock || pO->IsRubble || pO->Crate || pO->Tiberium
+            || pO->Explodes || pO->ChainReaction || pO->IsVeinholeMonster || pO->IsVeins || pO->Overrides;
+        if (!interesting)
+            continue;
+        LogFmt("overlay-type: idx=%d name=%s land=%s str=%ld wall=%d rock=%d rubble=%d crate=%d tib=%d explodes=%d chain=%d veins=%d veinhole=%d overrides=%d flat=%d",
+               i, pO->Name, LandTypeName((int)pO->LandType), pO->Strength, (int)pO->Wall, (int)pO->IsARock,
+               (int)pO->IsRubble, (int)pO->Crate, (int)pO->Tiberium, (int)pO->Explodes, (int)pO->ChainReaction,
+               (int)pO->IsVeins, (int)pO->IsVeinholeMonster, (int)pO->Overrides, (int)pO->DrawFlat);
+    }
+    FlushLog();
+}
+
 static void DumpTriggers()
 {
     // 单独写文件：行数可达数百，走主日志会被滚动冲掉
@@ -1023,10 +1154,15 @@ void WriteObs()
         }
     }
 
-    if (g_dumpScenario) {
+    if (g_dumpScenario || g_dumpTerrain) {
         static bool dumped = false;
         // 注意：MO 上我们的开局钩子不触发，inMatch 恒为 0（开局走 Ares），所以按帧号判断
-        if (!dumped && g_ctrl && g_ctrl->currentFrame > 60) { dumped = true; DumpScenarioStructure(); if (g_dumpScenario >= 2) DumpTriggers(); }
+        if (!dumped && g_ctrl && g_ctrl->currentFrame > 60) {
+            dumped = true;
+            if (g_dumpTerrain) DumpTerrainProbe();
+            if (g_dumpScenario) DumpScenarioStructure();
+            if (g_dumpScenario >= 2) DumpTriggers();
+        }
     }
 
     if (g_headless) {
@@ -1789,6 +1925,7 @@ void LoadSpawnConfig()
         g_skipRender        = g_cfg.SkipRender;
     g_forceGameSpeed    = ini->ReadInteger(S, "ForceGameSpeed", -1);
     g_dumpScenario      = ini->ReadInteger(S, "DumpScenario", 0);
+    g_dumpTerrain       = ini->ReadInteger(S, "DumpTerrain", 0);
     g_pauseEngine       = ini->ReadInteger(S, "PauseEngineMode", 0);
     g_pauseTest         = ini->ReadInteger(S, "PauseTest", 0);
     g_pauseTestHoldMs   = ini->ReadInteger(S, "PauseTestHoldMs", 400);
