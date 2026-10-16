@@ -55,6 +55,13 @@ MO 的 spawn 流程会**重写 `spawn.ini`**（实测：写进去的 `Headless=1
 
 另：`Scenario/Seed/AIPlayers` 这类**开局键在 MO 上无效**。MO 的开局由 Ares 的 spawn 流程负责，我们的两处开局调用点补丁在 MO 上会签名失配（`E8 08 57 73 6B` 已被 Ares/Phobos 改写）而**安全跳过**——这是预期行为，不是故障。
 
+> **2026-10-16 更新（重要）**：这两处补丁失效曾连带一个真故障——`in_match`/`match_id` 原先是"我们开局路径"里置位的，
+> 于是 MO 上恒为 0，**ctrl 命令被静默丢弃**、生产/支援技能区不写、地形区不因换局重建。
+> 现已改为「引擎 `ScenarioClass::StartScenario`(0x683AB0) 入口运行时钩子 + 帧边界场景键」双源检测
+> （见 `bridge-protocol.md` §2.8）。MO 活目录实测：`match: StartScenario entered #1 (hook=1)`、
+> `match: begin #1 via scenario-start frame=1 id=2133742637 scen=SHEART.MAP houses=14`，obs/ctrl 双端
+> `in_match=1`、`match_id=2133742637`（此前恒为 0）。开局键（`Scenario/Seed/AIPlayers`）仍由 MO 自己决定，不由我们指定。
+
 ## 4. 多实例：每实例一个克隆 + 每个克隆一个任务
 
 ```powershell

@@ -8,16 +8,16 @@
 
 | 通道 | 映射名 | 方向 | 状态 |
 |---|---|---|---|
-| 观测 obs | `Local\RA_r_obs_<tag>` | 游戏 → 外部 | **v5（本次）** |
-| 控制 ctrl | `Local\RA_r_ctrl_<tag>` | 外部 → 游戏 | v1（多槽邮箱，见 §6，P2 升级为 v2） |
+| 观测 obs | `Local\RA_r_obs_<tag>` | 游戏 → 外部 | **v7（现役）** |
+| 控制 ctrl | `Local\RA_r_ctrl_<tag>` | 外部 → 游戏 | **v3（现役，见 §6）** |
 
 - `<tag>` = `Fnv1a(实例目录绝对路径，大写转小写、/ 转 \)` 的 8 位十六进制（同一实例的 obs/ctrl 用同一个 tag）。
 - 段内**只由游戏进程写**；外部只读（obs）或写"命令槽 + 序号"（ctrl）。seqlock 约定：`seq` 为奇数 = 正在写，偶数 = 稳定可读。
 - 公平口径：`ObsFilter=1` 时只上报"本机玩家可见"的实体（未探明的敌方单位/建筑不出现），并在头部 `obs_filter=1` 自证。
 
-## 2. obs v5 段布局（**权威**）
+## 2. obs v7 段布局（**权威**）
 
-- `magic = 0x4F724152`（"RArO" 小端）；`version = 5`；`sizeof(ObsBlock) = 1343908` 字节。
+- `magic = 0x4F724152`（"RArO" 小端）；`version = 7`；`sizeof(ObsBlock) = 2440684` 字节（v6 起含地形区，v7 起含生产/支援技能）。
 - 全部字段 4 字节；字符串为定长 ASCII（含 NUL 填充）。段 = 结构体**原样**平铺，无对齐空洞（x86/4 字节对齐）。
 
 ### 2.1 头部（`HEADER`，96 B）
@@ -25,12 +25,12 @@
 | 偏移 | 字段 | 含义 |
 |---|---|---|
 | 0 | magic (u32) | `0x4F724152` |
-| 4 | version (u32) | `5` |
+| 4 | version (u32) | `7` |
 | 8 | seq | seqlock 序号（奇=写入中） |
 | 12 | frame | 引擎帧号（`Unsorted::CurrentFrame` 0xA8ED84） |
-| 16 | match_id | 局身份（本 DLL 分配；变化 = 换局，实体 id 全部重置） |
+| 16 | match_id | 局身份（本 DLL 分配；变化 = 换局，实体 id / 地形缓存 / 命令环全部重置）。来源见 §2.8 |
 | 20 | seed | `Game::Seed` |
-| 24 | in_match | 1 = 已进对局 |
+| 24 | in_match | 1 = 已进对局（命令闸：为 0 时 ctrl 命令被丢弃，生产/支援技能区不写）。来源见 §2.8 |
 | 28 | player_index | 本机玩家房号（ArrayIndex） |
 | 32 | money | 本机玩家余额 |
 | 36 | power_output | 电力输出 |
@@ -146,6 +146,50 @@ use b                        # seq 稳定且为偶 → 一致快照
 但引擎随后清掉该工厂的 `Object/QueuedObjects`（实测 `withFactory=0`，建筑未出现在地图上）⇒ **外部驱动生产还差原版侧栏那套记账**，列为待办；
 **引擎原生生产（AI/正常侧栏流程）读数正常**：实测 AI 房 `house=1` 在造 `Allied Power Plant`，`progress_x1000=759` ✓。
 
+### 2.8 局身份检测（`in_match` / `match_id` 的来源与不变式）
+
+**为什么重要**：`match_id` 是「换局即作废」的总开关——实体 id 表、地形区缓存、命令环都靠它识别新一局；
+`in_match` 是命令闸（`ProcessCommands` 在它为 0 时**直接返回**，命令被静默丢弃）与生产/支援技能区（§2.7）的开关。
+
+**旧实现的缺陷（在 MO 上暴露）**：这两个字段原先只在「我们自己的开局路径」里置位（`Spawn_StartGame` →
+`ScenarioClass::StartScenario` 返回后）。而 MO 的开局由 Ares 的 spawn 流程负责，`WinMain` 的两处开局调用点
+已被 Ares 改写（实测字节 `E8 08 57 73 6B`，我们按原字节做签名校验的补丁会 `FAIL` 并安全跳过）
+⇒ 在 MO 上 `in_match` / `match_id` **恒为 0**，并连带：所有 ctrl 命令被丢弃、生产/支援技能区不写、
+地形区不会因换局重建。
+
+**现实现（三个来源，一处记账 `BeginMatch()`）**：
+
+| 来源 | 触发 | 说明 |
+|---|---|---|
+| `scenario-start` | 引擎 `ScenarioClass::StartScenario` 入口（VA `0x683AB0`，入口 6 字节 `81 EC EC 00 00 00`） | **运行时**挂钩（先校验字节，不匹配就只记日志、不写），覆盖任何开局路径，含 MO/Ares |
+| `scenario-observed` | 帧边界发现「场景键」变化 | 兜底：即使上面那处被别的 DLL 占用（签名失配）也能识别 |
+| `spawn` | 我们自己的 `Spawn_StartGame`（原版路径） | 等价路径：只置 pending，提交仍由帧边界做 |
+
+**场景键**（识别「同一进程内换了局/换了图」）：`Fnv1a(ScenarioClass::FileName 或 Game::ScenarioName)`
+⊕ `Width×131+Height`（仅在为正时）⊕ `HouseClass::Array.Count`；房屋数为 0 时键 = 0（= 不在对局）。
+
+**两个实测教训**（都踩过）：
+1. `ScenarioClass::UniqueID` 看着像「每局盐」，其实**局内会变**（实测 1043973 → 1047438），绝不能进键——早期版本把它算进去，
+   结果每帧都判定为新局，`match_id` 每帧翻新、命令环每帧被清空；
+2. `Width/Height` 在 spawn 生成图上实测是 `-1`（无效值），所以只在为正时参与键。
+
+**提交动作**：`BeginMatch()` 生成新 `match_id`、写 `seed`/`startFrame`、`inMatch = 1`，并**清空**命令环 +
+幂等环 + 地形缓存（`g_terrPrevMatch = -1`）；换局时训练侧只需盯 `match_id` 是否变化。
+
+**实测（2026-10-16）**：
+- 原版实例（Barrel.mmx + 10 单位）：`match: begin #1 via scenario-start frame=1 id=2037308120`；6 秒后复查 `match_id` 不变、
+  `stop` 命令 `1 accepted`（1.6 ms）、`cmd_done=1`（命令通道在检测生效后照常工作）。
+- **MO 活目录**（`E:\Mental Omega`，走 `VOLKNET-MO-Launch`）：
+  `spawn: call-site patches: 0x48CDD3=FAIL 0x48CFAA=FAIL`（根因仍在）+ `match: StartScenario(0x683AB0) entry hook installed` +
+  `match: StartScenario entered #1 (hook=1)` + `match: begin #1 via scenario-start frame=1 id=2133742637 scen=SHEART.MAP houses=14`；
+  obs/ctrl 双端 `in_match=1`、`match_id=2133742637`（此前恒为 0），地形区与生产/支援技能区随之开始写入。
+
+**已知限制（诚实记账）**：
+1. `in_match` 目前只表达「已进对局」：回到菜单/换局时若场景键不变（同图同房数），它不会回落为 0——
+   训练侧应以 `match_id` 变化（而非 `in_match` 跳变）判断换局；
+2. 若 `0x683AB0` 被别的 DLL 占用（日志会打印 `SKIPPED (signature mismatch)`）**且**同一进程内同图同房数重开一局，
+   兜底键可能不变 ⇒ 该局不会被识别为新局；
+3. 配置 `MatchDetect`：1 = 开（默认）、0 = 关（退回旧行为，A/B 排查用）、2 = 另打诊断行。
 ## 3. 实体 id 语义
 
 - id 由本 DLL 分配（`EntityIdFor(ptr)`：指针 → id 的开放寻址哈希，65536 桶；`EntityPtrFor(id)` 用 id 直接索引，O(1)）。
@@ -158,11 +202,13 @@ use b                        # seq 稳定且为偶 → 一致快照
 |---|---|---|
 | `ObsFilter` | 0 | 1 = 公平可见口径（只给本机玩家可见信息） |
 | `ObsMaxEntities` | 4096 | 实体表写入上限（200..16384） |
+| `MatchDetect` | 1 | 局身份检测：1 = 开 / 0 = 关 / 2 = 另打诊断行（见 §2.8） |
 
 ## 5. 版本与兼容策略
 
 - 布局版本写在头部 `version`。**读侧遇到非本版本直接报错**（`tools/yr_observe.py` 会打印期望/实际版本），不猜布局。
 - 旧版历史：v3 = 全知版（实体 200、类型 512、无新字段）；v4 = 同布局 + 可见性过滤；v5 = 类型 2048 + 名称/属性、实体 16384 容量、8 个新实体字段；v6 = v5 + 地形区（§2.6）。**v7 = v6 + 生产队列/支援技能（§2.7）**，本文件即 v7。
+- **v7 之后的行为变更（不改布局）**：局身份检测改为「引擎 `StartScenario` 入口运行时钩子 + 帧边界场景键」双源（§2.8）——MO/Ares 开局路径下 `in_match`/`match_id` 不再是 0。**布局未变**，读侧无需改动。
 - **seqlock 极性**（v6 修正）：``seq` / `terr_seq` 为**奇 = 写入中、偶 = 稳定**，每次写入单调 +2。旧版实现里主 seq 实际恒为偶（写入期间不置奇），读侧只能靠「两次读值相等」兜底；v6 起双端都按标准极性走。
 - 段大小 = `sizeof(ObsBlock)`；读侧映射同样大小，若不匹配（旧 DLL）`MapViewOfFile` 会失败并明确报错。
 

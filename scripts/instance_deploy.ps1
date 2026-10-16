@@ -35,6 +35,7 @@ param(
   [int]$ObsMaxEntities = -1,     # -1 = 保留模板值；观测实体表写入上限（200..16384，v5）
   [int]$ObsTerrain = -1,         # -1 = 保留模板值；地形区开关（0/1，v6）
   [int]$ObsTerrainPeriod = -1,   # -1 = 保留模板值；地形扫描周期（帧，v6）
+  [int]$MatchDetect = -1,        # -1 = 保留模板值；局身份检测（1 = 开 / 0 = 关 / 2 = 诊断）
   [switch]$KeepMovies,
   [string]$MapSource = 'E:\Mental Omega\spawnmap.ini',
   [string]$SpawnTemplate = 'configs\spawn.default.ini',
@@ -99,6 +100,7 @@ $out = foreach ($line in $tpl) {
   elseif ($ObsMaxEntities -ge 0 -and $line -match '^\s*ObsMaxEntities\s*=') { 'ObsMaxEntities=' + $ObsMaxEntities }
   elseif ($ObsTerrain -ge 0 -and $line -match '^\s*ObsTerrain\s*=') { 'ObsTerrain=' + $ObsTerrain }
   elseif ($ObsTerrainPeriod -ge 0 -and $line -match '^\s*ObsTerrainPeriod\s*=') { 'ObsTerrainPeriod=' + $ObsTerrainPeriod }
+  elseif ($MatchDetect -ge 0 -and $line -match '^\s*MatchDetect\s*=') { 'MatchDetect=' + $MatchDetect }
   elseif ($SwFireTest -ge 0 -and $line -match '^\s*SwFireTest\s*=') { 'SwFireTest=' + $SwFireTest }
   else { $line }
 }

@@ -378,6 +378,21 @@ static long g_terrPrevCells = 0;
 static long g_terrPrevMatch = -1;
 static long g_terrChangeWrite = 0;   // 变化环写入计数（单调）
 
+// ---- 局身份检测（v7.1）：不依赖"我们自己开局"这条路径 --------------------------------------
+// 背景：MO 上开局走 Ares 的 spawn 流程，WinMain 两处开局调用点已被 Ares 改写
+// （实测字节 E8 08 57 73 6B），我们的补丁签名失配跳过 ⇒ Spawn_StartGame 不运行
+// ⇒ ctrl->inMatch 恒 0 ⇒ obs 的 in_match/match_id 恒 0，且 ProcessCommands 直接返回
+// （命令被静默丢弃）、生产/支援技能区不写。
+// 办法：在引擎自己的 ScenarioClass::StartScenario(0x683AB0) 入口挂**运行时**钩子
+// （先校验字节，不匹配就只记日志不写），并在帧边界用"场景键变化"兜底；
+// 身份提交统一走 BeginMatch()，三个来源（开局路径 / 钩子 / 观测）共用同一处记账。
+static int  g_matchDetect   = 1;         // MatchDetect（0 = 关掉检测，退回旧行为）
+static long g_matchScenHook = 0;         // 0=未尝试 1=已装 -1=签名失配跳过
+static long g_scenStartSeen = 0;         // StartScenario 入口进入次数（裸钩子内自增）
+static long volatile g_scenPending = 0;  // 已进入 StartScenario，等场景就绪再提交身份
+static long g_scenKey       = 0;         // 当前场景键（0 = 无场景）
+static long g_matchBegin    = 0;         // 本进程已提交的局数
+
 struct ObsBlock
 {
     unsigned int magic;          // 'RArO'
@@ -888,6 +903,52 @@ bool PatchJump5(unsigned int va, unsigned int target, unsigned char const* expec
     FlushInstructionCache(GetCurrentProcess(), p, 5);
     LogFmt("%s: patched 0x%08X -> 0x%08X", name, va, target);
     return true;
+}
+
+// 变长版本：跳过的整条入口指令 > 5 字节时用（多出的字节填 NOP，不劈开指令边界）
+bool PatchJumpN(unsigned int va, void const* target, unsigned char const* expect, int n, char const* name)
+{
+    if (n < 5 || n > 8)
+        return false;
+    unsigned char* p = reinterpret_cast<unsigned char*>(va);
+    if (memcmp(p, expect, n) != 0) {
+        LogFmt("%s: signature MISMATCH at 0x%08X (expect %02X %02X %02X %02X %02X, got %02X %02X %02X %02X %02X %02X)",
+               name, va, expect[0], expect[1], expect[2], expect[3], expect[4],
+               p[0], p[1], p[2], p[3], p[4], p[5]);
+        return false;
+    }
+    unsigned char code[8];
+    code[0] = 0xE9;
+    int rel = (int)((unsigned int)target - (va + 5));
+    memcpy(code + 1, &rel, 4);
+    for (int i = 5; i < n; ++i)
+        code[i] = 0x90;
+    DWORD old = 0;
+    if (!VirtualProtect(p, n, PAGE_EXECUTE_READWRITE, &old)) {
+        LogFmt("%s: VirtualProtect failed at 0x%08X (err %lu)", name, va, GetLastError());
+        return false;
+    }
+    memcpy(p, code, n);
+    VirtualProtect(p, n, old, &old);
+    FlushInstructionCache(GetCurrentProcess(), p, n);
+    LogFmt("%s: patched 0x%08X -> 0x%08X (%d bytes)", name, va, (unsigned int)target, n);
+    return true;
+}
+
+// ---- 局身份：ScenarioClass::StartScenario(0x683AB0) 入口钩子 ------------------------------
+// 入口第 1 条指令 6 字节：81 EC EC 00 00 00（sub esp,0xEC）。裸桩 = 置 pending → 执行原入口
+// 指令 → 跳回 0x683AB6（原函数第 2 条指令），不进/不出栈，调用者无感。
+// 为什么不放进 .inj（Syringe 静态挂钩清单）：Ares 在同一函数体内已有站点（0x683C70/0x683D05），
+// 静态清单冲突时谁覆盖谁不可控；运行时挂钩能先做字节校验，不匹配就不写（自愈，且可诊断）。
+extern "C" __declspec(naked) void Hook_StartScenario_Entry()
+{
+    __asm {
+        inc  dword ptr [g_scenStartSeen]
+        mov  dword ptr [g_scenPending], 1
+        sub  esp, 0x0EC              // 被跳过的原入口指令
+        mov  eax, 0x683AB6           // 原函数第 2 条指令处
+        jmp  eax
+    }
 }
 
 // ---- 跳过绘制：把 TacticalClass::Render(0x6D3D10) 的 vtable 槽位换成桩函数 -----------------
@@ -1546,8 +1607,19 @@ static void WriteProdSupers()
     }
     g_obs->prod_count = pn;
     g_obs->prod_cap = kObsProdCap;
-   long sn = 0;
-    for (int h = 0; h < HouseClass::Array.Count && sn < kObsSuperCap; ++h) {
+    long sn = 0;
+    // 枚举顺序：本机玩家优先，再其它房。MO 上实测 house 0 一家就有 ≥128 条超武（正好吃满上限），
+    // 顺序枚举会把"我们自己的超武"整段挤出表外——训练侧最关心的恰恰是那部分。
+    int order[32];
+    int on = 0;
+    if (meIdx >= 0 && meIdx < HouseClass::Array.Count && on < 32)
+        order[on++] = (int)meIdx;
+    for (int h = 0; h < HouseClass::Array.Count && on < 32; ++h) {
+        if (h != meIdx)
+            order[on++] = h;
+    }
+    for (int oi = 0; oi < on && sn < kObsSuperCap; ++oi) {
+        int const h = order[oi];
         HouseClass* const pH = HouseClass::Array.GetItem(h);
         if (!pH)
             continue;
@@ -1598,11 +1670,111 @@ static void WriteProdSupers()
     g_obs->super_cap = kObsSuperCap;
 }
 
+// ---- 局身份：一处记账（开局路径 / StartScenario 钩子 / 观测兜底都走这里）--------------------
+static void IdemReset();   // 定义在后面；新局要清空幂等环
+
+// 场景键：识别"同一进程内换了局/换了图"。要求地图与房屋都就绪，避免载入中途误判为对局。
+static long ScenarioKey()
+{
+    ScenarioClass* sc = ScenarioClass::Instance;
+    if (!sc || HouseClass::Array.Count <= 0)
+        return 0;   // 房屋没建起来 = 还没进局（也用于识别"回到菜单"）
+    // 场景名来源可能不止一处：ScenarioClass::FileName（地图文件名）→ Game::ScenarioName（开局写的）
+    char const* nm = sc->FileName[0] ? sc->FileName : nullptr;
+    if (!nm) {
+        char* gn = *reinterpret_cast<char**>(0xA8B8E0u);
+        if (gn && gn[0]) nm = gn;
+    }
+    // 注意：UniqueID 看着像"每局盐"，实测**局内会变**（不是稳定标识），绝不能进键。
+    // 另外 width/height 在 spawn 生成图上实测是 -1（无效值），只在其为正时参与。
+    unsigned int h = nm ? Fnv1a(nm) : 0x811C9DC5u;
+    if (sc->Width > 0 && sc->Height > 0)
+        h ^= (unsigned int)(sc->Width * 131 + sc->Height) * 3266489917u;
+    h ^= (unsigned int)(HouseClass::Array.Count + 1) * 668265263u;
+    h &= 0x7FFFFFFFu;
+    return h ? (long)h : 1;
+}
+
+static void BeginMatch(char const* why)
+{
+    if (!g_ctrl)
+        return;
+    ScenarioClass* sc = ScenarioClass::Instance;
+    long const frame = *reinterpret_cast<volatile long*>(0xA8ED84u);
+    unsigned long m = GetTickCount() ^ (unsigned long)GetCurrentProcessId() ^ (unsigned long)(frame << 7);
+    m = m * 2654435761u + 12345u;
+    g_ctrl->matchId = (long)(m & 0x7FFFFFFF);
+    g_ctrl->seed = Game::Seed;
+    g_ctrl->startFrame = frame;
+    g_ctrl->inMatch = 1;
+    // 新局开始：命令环与幂等环清零（共享内存跨进程存活，旧命令绝不能在新局里重放）
+    g_ctrl->cmd_write = 0;
+    g_ctrl->cmd_done = 0;
+    g_ctrl->cmd_err = 0;
+    memset(g_ctrl->legacy, 0, sizeof(g_ctrl->legacy));
+    memset(g_ctrl->slots, 0, sizeof(g_ctrl->slots));
+    g_ctrl->last_status = 0;
+    g_ctrl->idempotent_hits = 0;
+    IdemReset();
+    g_terrPrevMatch = -1;   // 换局：强制地形区全写（含类型字典刷新）
+    g_terrPrevCells = 0;
+    g_terrChangeWrite = 0;
+    g_scenPending = 0;
+    ++g_matchBegin;
+    LogFmt("match: begin #%ld via %s frame=%ld id=%ld seed=%ld scen='%.64s' uniq=%d dims=%dx%d houses=%d",
+           g_matchBegin, why, frame, g_ctrl->matchId, g_ctrl->seed,
+           sc ? sc->FileName : "", sc ? sc->UniqueID : 0,
+           sc ? sc->Width : 0, sc ? sc->Height : 0, HouseClass::Array.Count);
+    FlushLog();
+}
+
 void WriteObs()
 {
     if (!g_obs)
         return;
     g_obs->seq += 1;                         // 变奇：开始写（seqlock：奇 = 写入中，偶 = 稳定）
+
+    // 局身份检测（v7.1）：MO/Ares 下我们的开局调用点补丁不生效，但引擎自己的 StartScenario
+    // 一定会跑；这里每帧核对"场景键"，变了就提交一局新身份（obs 的 in_match/match_id 与
+    // ProcessCommands 的门同源，所以命令通道在 MO 上同样恢复）
+    if (g_ctrl && g_matchDetect) {
+        static long lastSeen = 0;
+        if (g_scenStartSeen != lastSeen) {
+            lastSeen = g_scenStartSeen;
+            LogFmt("match: StartScenario entered #%ld (hook=%ld)", g_scenStartSeen, g_matchScenHook);
+        }
+        long const key = ScenarioKey();
+        if (g_matchDetect >= 2) {   // MatchDetect=2：诊断模式（键变化/键为 0 时记一行）
+            static long dbgN = 0;
+            static long dbgLastKey = -1;
+            if (key != dbgLastKey || (key == 0 && (dbgN % 240) == 0)) {
+                dbgLastKey = key;
+                ScenarioClass* dsc = ScenarioClass::Instance;
+                LogFmt("match: probe key=%ld sc=%08X file='%.40s' name='%S' dims=%dx%d uniq=%d houses=%d pending=%ld inMatch=%ld",
+                       key, (unsigned)(uintptr_t)dsc, dsc ? dsc->FileName : "(null)",
+                       dsc ? dsc->Name : L"(null)", dsc ? dsc->Width : 0, dsc ? dsc->Height : 0,
+                       dsc ? dsc->UniqueID : 0, HouseClass::Array.Count, g_scenPending, g_ctrl->inMatch);
+                FlushLog();
+            }
+            ++dbgN;
+        }
+        if (key != g_scenKey) {
+            bool const wasLive = (g_scenKey != 0);
+            g_scenKey = key;
+            if (key)
+                BeginMatch(g_scenPending ? "scenario-start" : "scenario-observed");
+            else {
+                g_ctrl->inMatch = 0;
+                g_scenPending = 0;
+                LogFmt("match: left scenario (wasLive=%d)", wasLive ? 1 : 0);
+                FlushLog();
+            }
+        }
+        else if (key && g_scenPending) {
+            BeginMatch("scenario-start-same-key");   // 同图重开：StartScenario 又跑了一次
+        }
+    }
+
     g_obs->frame = *reinterpret_cast<volatile long*>(0xA8ED84u);
     g_obs->match_id = g_ctrl ? g_ctrl->matchId : 0;
     g_obs->seed = Game::Seed;
@@ -2218,7 +2390,9 @@ void ProcessCommands()
     }
 }
 
-char g_log[32768];
+// 日志缓冲：MO 的类型目录一次就 ~1858 行（≈100 KB），32 KB 缓冲会把"关键结论行"（如 match: begin）
+// 在几秒内滚掉——实测吃过这个亏，所以放大到 256 KB，滚动时保留最近一半。
+char g_log[262144];
 unsigned int g_logLen = 0;
 CRITICAL_SECTION g_logLock;
 volatile long g_logLockInit = 0;
@@ -2453,6 +2627,7 @@ void LoadSpawnConfig()
         g_obsTerrainPeriod  = ini->ReadInteger(S, "ObsTerrainPeriod", 4);
         g_obsProduction     = ini->ReadInteger(S, "ObsProduction", 1);
         g_obsProdDebug      = ini->ReadInteger(S, "ObsProdDebug", 0);
+        g_matchDetect       = ini->ReadInteger(S, "MatchDetect", 1);   // 0 = 关掉局身份检测
         if (g_obsTerrainPeriod < 1) g_obsTerrainPeriod = 1;
         if (g_obsMaxEntities < 200) g_obsMaxEntities = 200;
         if (g_obsMaxEntities > (int)kObsEntityCap) g_obsMaxEntities = (int)kObsEntityCap;
@@ -2580,34 +2755,18 @@ bool StartSkirmish(const char* scenarioName)
     FlushLog();
     if (g_cfg.Headless || g_hideUntilMatch)
         SetOwnWindowVisible(false, "before StartScenario");   // 载入阶段全程不可见
+    if (g_ctrl && g_matchDetect)
+        g_scenPending = 1;   // 局身份提交统一交给 WriteObs 的检测（见 BeginMatch）——MO/Ares 路径同样适用
     const bool ok = ScenarioClass::StartScenario(scenarioName, false, -1);
+    if (!ok && g_ctrl)
+        g_scenPending = 0;   // 没开成：不留 pending
     if (ok && g_ctrl) {
-        // 局身份：每次开局重新生成；旧局标识对训练侧立即失效
-        unsigned long m = GetTickCount() ^ (unsigned long)GetCurrentProcessId() ^ (unsigned long)(g_ctrl->currentFrame << 7);
-        m = m * 2654435761u + 12345u;
-        g_ctrl->matchId = (long)(m & 0x7FFFFFFF);
-        g_ctrl->seed = Game::Seed;
-        g_ctrl->startFrame = *reinterpret_cast<volatile long*>(0xA8ED84u);
-        g_ctrl->inMatch = 1;
-        // 新局开始：命令环清零（共享内存跨进程存活，旧命令绝不能在新局里重放）
-        g_ctrl->cmd_write = 0;
-        g_ctrl->cmd_done = 0;
-        g_ctrl->cmd_err = 0;
-        memset(g_ctrl->legacy, 0, sizeof(g_ctrl->legacy));
-    memset(g_ctrl->slots, 0, sizeof(g_ctrl->slots));
-    g_ctrl->last_status = 0;
-    g_ctrl->idempotent_hits = 0;
-    IdemReset();
-    g_terrPrevMatch = -1;   // 换局：强制地形区全写（含类型字典刷新）
-    g_terrPrevCells = 0;
-    g_terrChangeWrite = 0;
         // 进局：恢复音频总开关（MuteAll 时不恢复——该实例要求全程静音）
         if (g_muteBeforeMatch && !g_muteAll) {
             *reinterpret_cast<volatile unsigned char*>(0x8464ACu) = g_voicesOrig;
             *reinterpret_cast<volatile unsigned char*>(0xA8EC74u) = g_scoresOrig;
             LogFmt("audio: restored after match start (voices=%d scores=%d)", (int)g_voicesOrig, (int)g_scoresOrig);
         }
-        LogFmt("spawn: match identity: id=%ld seed=%ld startFrame=%ld (cmd ring reset)", g_ctrl->matchId, g_ctrl->seed, g_ctrl->startFrame);
     }
     LogFmt("spawn: StartScenario returned %s", ok ? "TRUE" : "FALSE");
     FlushLog();
@@ -3041,6 +3200,21 @@ DEFINE_HOOK(0x6BD7CB, YRHook_WinMain_InstallSpawn, 0x5)
         const bool a = PatchCallRel32(0x48CDD3u, (void*)&Spawn_StartGame, expectA);
         const bool b = PatchCallRel32(0x48CFAAu, (void*)&Spawn_StartGame, expectB);
         LogFmt("spawn: call-site patches: 0x48CDD3=%s 0x48CFAA=%s", a ? "ok" : "FAIL", b ? "ok" : "FAIL");
+
+        // 局身份：MO/Ares 下上面两处调用点已被 Ares 改写（签名失配），开局不经过我们，
+        // 所以另在引擎自己的 ScenarioClass::StartScenario 入口挂运行时钩子。
+        // 位置：0x683AB0，入口 6 字节 = 81 EC EC 00 00 00（sub esp,0xEC）；Ares 的站点在函数体内
+        // （0x683C70/0x683D05），不抢同一处。先校验字节，不匹配就不写（自愈）。
+        if (g_matchDetect) {
+            static const unsigned char expectScen[6] = { 0x81, 0xEC, 0xEC, 0x00, 0x00, 0x00 };
+            const bool sc = PatchJumpN(0x683AB0u, (void*)&Hook_StartScenario_Entry, expectScen, 6, "MatchDetect(StartScenario)");
+            g_matchScenHook = sc ? 1 : -1;
+            LogFmt("match: StartScenario(0x683AB0) entry hook %s", sc ? "installed" : "SKIPPED (signature mismatch)");
+        }
+        else {
+            g_matchScenHook = -2;
+            LogFmt("match: detection disabled (MatchDetect=0)");
+        }
     }
     FlushLog();
     return 0;
