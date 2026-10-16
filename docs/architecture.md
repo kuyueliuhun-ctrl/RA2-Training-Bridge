@@ -61,7 +61,7 @@ E:\RA2YR                     原版安装：只读，永不被修改
 | 命令行解析 | 0x52F639 | `33 DB 83 FF 01 88 1D …` | `-SPAWN/-CD/-DumpTypes` 解析处 |
 | **对局逻辑帧起点** | 0x55D360 | `a0 a0 e9 a8 00 …`（恰 5 字节合法边界） | Phobos `MainLoop_FrameStep_Begin`，第 2 日按步推进挂钩点 |
 | 对局逻辑帧结束 | 0x55DED5 / 0x55D871 / 0x55DEC1 | `81 C4 B4 01 00 00 C3`（add esp,0x1b4;ret） | 帧结束点；停帧跳转 0x55DEDB |
-| 直进对局 | Main_Game 0x48CDD3 / 0x48CFAA | `E8 …（call rel32）` | 改跳自研 StartScenario（**MO 上被 Ares 改写 → 签名失配跳过**） |
+| 直进对局 | Main_Game 0x48CDD3 / 0x48CFAA | `E8 …（call rel32）` | 改跳自研 StartScenario（**MO 上被 cncnet5.dll 改写 → 签名失配跳过**，见 `mental-omega.md` §3.1） |
 | 局身份检测 | 0x683AB0（`ScenarioClass::StartScenario` 入口） | `81 EC EC 00 00 00` | **运行时**挂钩（不在 .inj 里）：置 pending → 执行原入口指令 → 回 0x683AB6；覆盖 MO/Ares 开局路径 |
 | 渲染后主循环 | 0x55DDA0 | `B9 60 BC A8 00 E8 86 66 07 00 …` | 绘制相关，第 4 日跳过图形时使用 |
 
@@ -108,7 +108,7 @@ plan 点名的两个风险（撕裂、串局）都已消除，差异只在传输
 `WinMain_LoadSettings(0x6BC0D7)` 读工作目录的 `SPAWN.INI` → `WinMain_NoCDDecision(0x6BD7CB)` 安装 E8 调用点补丁（0x48CDD3 / 0x48CFAA → `Spawn_StartGame`）→
 Main_Game 首次调用进入 `Spawn_StartGame` → 设置对局状态 → `ScenarioClass::StartScenario(name, 0, -1)`（VA 0x683AB0）→ 第二次调用返回假结束菜单循环。
 
-**MO/Ares 分支**：MO 上那两处调用点补丁被 Ares 改写（实测 `E8 08 57 73 6B`）⇒ `FAIL` 跳过，开局完全由 Ares 走；因此局身份改用
+**MO 分支**：MO 上那两处调用点补丁被 **cncnet5.dll** 改写（实测 `E8 08 57 73 6B`；它是 cncnet 的"从 SPAWN.INI 开一局"入口，`mental-omega.md` §3.1）⇒ `FAIL` 跳过，开局完全由该 shim 走；因此局身份改用
 `ScenarioClass::StartScenario` 入口的**运行时**钩子（+ 帧边界场景键兜底）识别，见 `bridge-protocol.md` §2.8。
 
 **状态设置顺序（`StartSkirmish`）**：ScenarioName → ReadScenarioDescriptions → MPGameMode → GameModeOptions（Money/Bases/AISlots…）→ Game::Seed/TechLevel/PlayerColor →

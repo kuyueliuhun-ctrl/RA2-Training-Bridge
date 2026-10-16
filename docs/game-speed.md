@@ -48,5 +48,7 @@ speed: GameSpeed was 4 -> forced 0 (write #1)
 
 顺带两条环境结论（排查踩坑）：
 - MO 的直进场景**依赖 cncnet5 shim**：我们自己的注入器启动时没人应用 `spawn.ini` 的 `Scenario`（实测 `Scenario ini load failed`，场景名为空），所以 MO 的场景直进无法绕开该 shim。
+  根因已于 2026-10-16 定位：`cncnet5.dll` 用自己的补丁表把引擎主循环的两处调用点（`0x48CDD3`/`0x48CFAA`）改写到它的
+  "从 SPAWN.INI 开一局"入口 `0x6BBC24E0`——**它才是开局者**（见 `mental-omega.md` §3.1）。
 - 该 shim 在**代理程序（iKuuuVPN）运行时会在加载期崩**（`0xC0000005`，撤下我们的 DLL、换配置都照样崩）；彻底退出代理后立即恢复。
 

@@ -379,7 +379,8 @@ static long g_terrPrevMatch = -1;
 static long g_terrChangeWrite = 0;   // 变化环写入计数（单调）
 
 // ---- 局身份检测（v7.1）：不依赖"我们自己开局"这条路径 --------------------------------------
-// 背景：MO 上开局走 Ares 的 spawn 流程，WinMain 两处开局调用点已被 Ares 改写
+// 背景：MO 上开局走 cncnet5.dll（其 .patch 表把 WinMain 两处开局调用点改写到 0x6BBC24E0，
+//       即它自己的 "从 SPAWN.INI 开一局" 入口——不是 Ares；证据见 docs/mental-omega.md §3.1）
 // （实测字节 E8 08 57 73 6B），我们的补丁签名失配跳过 ⇒ Spawn_StartGame 不运行
 // ⇒ ctrl->inMatch 恒 0 ⇒ obs 的 in_match/match_id 恒 0，且 ProcessCommands 直接返回
 // （命令被静默丢弃）、生产/支援技能区不写。
@@ -1811,7 +1812,7 @@ void WriteObs()
 
     if (g_dumpScenario || g_dumpTerrain) {
         static bool dumped = false;
-        // 注意：MO 上我们的开局钩子不触发，inMatch 恒为 0（开局走 Ares），所以按帧号判断
+        // 注意：MO 上我们的开局钩子不触发（开局走 cncnet5 的 spawn shim），所以按帧号判断
         if (!dumped && g_ctrl && g_ctrl->currentFrame > 60) {
             dumped = true;
             if (g_dumpTerrain) DumpTerrainProbe();
@@ -3201,7 +3202,7 @@ DEFINE_HOOK(0x6BD7CB, YRHook_WinMain_InstallSpawn, 0x5)
         const bool b = PatchCallRel32(0x48CFAAu, (void*)&Spawn_StartGame, expectB);
         LogFmt("spawn: call-site patches: 0x48CDD3=%s 0x48CFAA=%s", a ? "ok" : "FAIL", b ? "ok" : "FAIL");
 
-        // 局身份：MO/Ares 下上面两处调用点已被 Ares 改写（签名失配），开局不经过我们，
+        // 局身份：MO 下上面两处调用点已被 cncnet5.dll 改写（签名失配；见 docs/mental-omega.md §3.1），开局不经过我们，
         // 所以另在引擎自己的 ScenarioClass::StartScenario 入口挂运行时钩子。
         // 位置：0x683AB0，入口 6 字节 = 81 EC EC 00 00 00（sub esp,0xEC）；Ares 的站点在函数体内
         // （0x683C70/0x683D05），不抢同一处。先校验字节，不匹配就不写（自愈）。

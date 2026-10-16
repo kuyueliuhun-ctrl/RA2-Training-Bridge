@@ -152,8 +152,9 @@ use b                        # seq 稳定且为偶 → 一致快照
 `in_match` 是命令闸（`ProcessCommands` 在它为 0 时**直接返回**，命令被静默丢弃）与生产/支援技能区（§2.7）的开关。
 
 **旧实现的缺陷（在 MO 上暴露）**：这两个字段原先只在「我们自己的开局路径」里置位（`Spawn_StartGame` →
-`ScenarioClass::StartScenario` 返回后）。而 MO 的开局由 Ares 的 spawn 流程负责，`WinMain` 的两处开局调用点
-已被 Ares 改写（实测字节 `E8 08 57 73 6B`，我们按原字节做签名校验的补丁会 `FAIL` 并安全跳过）
+`ScenarioClass::StartScenario` 返回后）。而 MO 的开局由 `cncnet5.dll` 的 spawn 流程负责（不是 Ares），`WinMain` 的两处开局调用点
+已被 **cncnet5.dll** 改写（实测字节 `E8 08 57 73 6B` → 重定向到它自己的 `0x6BBC24E0`；归属证据见 `docs/mental-omega.md` §3.1）。
+我们按原字节做签名校验的补丁会 `FAIL` 并安全跳过
 ⇒ 在 MO 上 `in_match` / `match_id` **恒为 0**，并连带：所有 ctrl 命令被丢弃、生产/支援技能区不写、
 地形区不会因换局重建。
 

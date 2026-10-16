@@ -38,7 +38,7 @@
 | MO 能否加载我们的 DLL | **可以**：Ares 3.0 + Phobos 0.4.0.2 + `yr_hook` 三方共存（见 docs/mental-omega.md 的注入命令与冲突账） |
 | 无窗口 | **达成**：进局前隐藏本进程所有可见窗口（含 MO 的模态对话框），后台 400 ms 清扫线程；实测双实例所有窗口 `visible=False` |
 | 多实例 | **达成**：mo01/mo02 同时运行（各 64 MB，独立共享内存）；关键是我们独有的 AppMutex 补丁（Ares 不管这一处） |
-| 直进对局 | **不走我们的直进**：MO 的开局由 Ares 的 spawn 流程负责（我们的两处开局调用点补丁在 MO 上被 Ares 改写、签名失配后安全跳过，属预期）。用你们既有的计划任务通道即可进对局 |
+| 直进对局 | **不走我们的直进**：MO 的开局由 `cncnet5.dll` 的 spawn 流程负责（两处开局调用点被它改写、签名失配后安全跳过，属预期；见 `mental-omega.md` §3.1）。用你们既有的计划任务通道即可进对局 |
 | 无声音 / 无图形（MO） | **达成**：`RA_r.ini` 里 `MuteAll=1`（音效+音乐总开关置 0，不恢复）、`SkipRender=1`（`TacticalClass::Render` → `ret 12`）、`SkipLoadingScreen=1`、`Headless=1`；实测走 `VOLKNET-MO-Launch` 时窗口全隐藏、日志有 `render-stub`/`audio: muted for good`、对局照常推进 |
 | 多实例（MO） | **机制就绪**：任务默认 `MultipleInstances=IgnoreNew` + MO 需提升运行 ⇒ 每实例一个克隆 + 一个任务；`scripts/mo_cluster_prepare.ps1`（克隆、含钩子与配置）与 `scripts/mo_cluster_tasks.ps1`（打印/注册每实例任务，注册需一次提权）已就绪 |
 | 速度实测（MO） | **达成**：遭遇战 `GameSpeed=0` 下关绘制 **1294.7** / 开绘制窗口隐藏 **624.5** / 开绘制窗口可见 **452.3** 帧每秒（×2.07、×2.86），均约 1 核；复现配方见 docs/mental-omega.md §6 |

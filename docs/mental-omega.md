@@ -53,7 +53,7 @@ render-stub: TacticalClass::Render(0x6D3D10) -> ret 12 (战术视图绘制已跳
 
 MO 的 spawn 流程会**重写 `spawn.ini`**（实测：写进去的 `Headless=1` 被覆盖成 0，`Scenario/AIPlayers/Seed` 也被换成它自己的值）。所以我们的键一律放 `RA_r.ini`——DLL 先找 `RA_r.ini`，找不到才回落到 `SPAWN.INI`（原版路径沿用后者）。
 
-另：`Scenario/Seed/AIPlayers` 这类**开局键在 MO 上无效**。MO 的开局由 Ares 的 spawn 流程负责，我们的两处开局调用点补丁在 MO 上会签名失配（`E8 08 57 73 6B` 已被 Ares/Phobos 改写）而**安全跳过**——这是预期行为，不是故障。
+另：`Scenario/Seed/AIPlayers` 这类**开局键在 MO 上无效**。MO 的开局由 `cncnet5.dll` 的 spawn 流程负责（**不是 Ares**——2026-10-16 复核改正，证据见 §3.1），我们的两处开局调用点补丁在 MO 上会签名失配（`E8 08 57 73 6B` 已被 cncnet5 改写）而**安全跳过**——这是预期行为，不是故障。
 
 > **2026-10-16 更新（重要）**：这两处补丁失效曾连带一个真故障——`in_match`/`match_id` 原先是"我们开局路径"里置位的，
 > 于是 MO 上恒为 0，**ctrl 命令被静默丢弃**、生产/支援技能区不写、地形区不因换局重建。
@@ -62,6 +62,51 @@ MO 的 spawn 流程会**重写 `spawn.ini`**（实测：写进去的 `Headless=1
 > `match: begin #1 via scenario-start frame=1 id=2133742637 scen=SHEART.MAP houses=14`，obs/ctrl 双端
 > `in_match=1`、`match_id=2133742637`（此前恒为 0）。开局键（`Scenario/Seed/AIPlayers`）仍由 MO 自己决定，不由我们指定。
 
+> **同日复核（归因改正）**：抢掉开局点的不是 Ares，而是 **`cncnet5.dll`**——见 §3.1。修法本身与"谁开局"无关，
+> 所以不受这条更正影响。
+
+### 3.1 谁抢了 MO 的开局点：是 `cncnet5.dll`，不是 Ares（2026-10-16 复核，改正 2026-10-13 的归因）
+
+`WinMain` 的两处调用点（`0x48CDD3` / `0x48CFAA`）原本调用**引擎主循环 `Main_Game`（`0x52D9A0`，社区名；本仓库早先记作「菜单循环」）**。
+MO 活目录里这两处是 `E8 08 57 73 6B` / `E8 31 55 73 6B` —— 改它们的是 **`cncnet5.dll`**：
+
+| 证据 | 内容 |
+|---|---|
+| 运行时光斑 | 两处 rel32 按**有符号**读是 `+0x6B735708` / `+0x6B735531`，站点 +5 相加后都 = **`0x6BBC24E0`**（先前把它按无符号读成 `0xB4016BE0` 是算错） |
+| 模块归属 | `cncnet5.dll`：ImageBase `0x6BBC0000`、SizeOfImage `0xF000`（61,440）⇒ `0x6BBC24E0` = 其 `.text` 的 RVA `0x24E0` |
+| **`.patch` 段 = 它自己的补丁表** | 67 条记录（`VA 4B + 长度 4B + 补丁字节`），第 19/20 条正是 `0x48CDD3` / `0x48CFAA`，写入的 5 字节与运行时读到的**逐字节相同** ⇒ 归属闭合 |
+| 常量分布 | `0x48CDD3` / `0x48CFAA` 在 `cncnet5.dll` 各出现 1 次；`cncnet5mo.dll` / `Ares.dll` / `Phobos.dll` 各 0 次 |
+| 字符串 | `cncnet5.dll` 内含 `SPAWN.INI` / `Scenario` / `GameSpeed` / `SpawnLocations` / `GameID` / `ShortGame` / `-SPAWN` |
+| 加载方式 | `gamemd.exe` 的导入表里**没有** `cncnet5.dll` ⇒ 由 Syringe 以 Shim 方式加载（`syringe.log`：`Shim recognized DLL: "cncnet5.dll"`） |
+
+反汇编 `0x6BBC24E0`（它的「从 SPAWN.INI 开一局」入口）：
+
+```asm
+6BBC24E0  push ebp / mov ebp,esp / sub esp,18h
+6BBC24E6  call 6BBC254D            ; cncnet5 自己的 spawn 处理（读 spawn.ini → 开局）
+6BBC24EE  cmp  [ebp-0Ch],-1
+6BBC24F2  jne  6BBC24F9            ; 处理成功 → 直接返回它的结果
+6BBC24F4  call 0052D9A6            ; 失败 → 回退引擎主循环（入口+6 ⇒ 见下方疑点）
+6BBC24FD  ret
+```
+
+由此解释三件此前只能猜的事：
+
+1. **`RA_r.ini` 的开局键在 MO 上无效** —— 真正开局的是 cncnet5，它读 **`spawn.ini`**。实测本机：`spawn.ini` 里 `Scenario=SHEART.MAP`，而我们观测到的局面就是 `SHEART.MAP`（地形通道实测 **106×130** 格）；`RA_r.ini` 里根本没有 `Scenario` 键（DLL 回落到默认 `spawnmap.ini`）。**一处待澄清**：本机两份 `spawnmap.ini`（活目录 + 实例副本）都是 `[Map] Size=0,0,61,65`，对不上「117×59」这个数字 —— 记为待查，不影响本条结论。
+2. **MO 的场景直进依赖这个 shim** —— shim 本身就是开局者（`game-speed.md` 里那条 `Scenario ini load failed` 实测的同因）。
+3. **我们的调用点补丁必然签名失配** —— 位置被 cncnet5 在 Syringe 加载期先写掉了。
+
+**安全核查**：我们 `.inj` 里的 16 个挂钩站点与 cncnet5 的 67 条补丁记录**逐条比对：零重叠**（例：它补 `0x6BC0DC`、我们钩 `0x6BC0D7`，相邻但不重叠）。
+
+**疑点（有静态证据、未在实机触发；不要当「已发生故障」记账）**：回退分支 `call 0x52D9A6` 跳过入口的 `sub esp,0x110`
+（入口字节 `81 EC 10 01 00 00`），而该函数的三个出口都是 `pop esi/ebp/ebx; add esp,0x110; ret`
+（`0x52E810` / `0x52E858` / `0x52E871`）⇒ 一旦走到回退，栈会多退 0x110，`ret` 从错位处弹返回地址。
+可达条件（静态）：`0x6BBC254D` 开头即检查 `[0x6BBC9616]`，为 0 就直接 `mov eax,-1` 返回（cncnet 模式未开）；
+或其 spawn 处理 `0x6BBC23D4` 返回假。`-SPAWN` 实测该分支不执行（`[0x6BBC9616]=1`，局面确实开起来了）。
+
+**给未来的提醒**：2026-10-13 把这条写成「已被 Ares 改写」是错的 —— `Ares.dll.inj` 里没有这两个站点，`Phobos` 也没有；
+正确归属是 `cncnet5.dll`。修 `in_match`/`match_id` 时改用的是「引擎自己的 `ScenarioClass::StartScenario` 入口」，
+与谁开局无关，因此不受这条更正影响（见 `bridge-protocol.md` §2.8）。
 ## 4. 多实例：每实例一个克隆 + 每个克隆一个任务
 
 ```powershell
