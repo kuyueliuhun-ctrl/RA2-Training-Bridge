@@ -25,7 +25,9 @@ MO  ：Syringe.exe gamemd.exe -i=Ares.dll -i=Phobos.dll -i=yr_hook.dll --args="g
 
 | 键 | 默认 | 含义 |
 |---|---|---|
-| `Headless` | `0` | `1` = 隐藏游戏窗口 |
+| `Headless` | `0` | `1` = 隐藏游戏窗口（`NoWindow`/`NoSound` 的缺省值跟随它） |
+| `NoWindow` | 跟随 `Headless` | `1` = **窗口任何时刻都不出现**：导入表补丁摘掉 `WS_VISIBLE`、`ShowWindow` 一律转 `SW_HIDE`、`SetWindowPos` 去掉 `SWP_SHOWWINDOW`（无闪窗；载入画面那张窗口也不出现）。`0` = 正常显示 |
+| `NoSound` | 跟随 `Headless` | `1` = **全程无声**：Bink 视频音轨不接（`BinkSetSoundSystem`/`BinkOpenDirectSound`/`BinkSetVolume`）、`DirectSoundCreate` 直接回 `DSERR_NODRIVER`（引擎按无音频设备运行）、引擎两个音频总开关一直为 0。`0` = 正常出声 |
 | `HideUntilMatch` | `1` | `1` = 进局前隐藏窗口，进局立即显示（配 `Headless=0` 才能看到窗口） |
 | `SkipRender` | `0` | `1` = 跳过战术视图绘制（速度提升最大的一项） |
 | `SkipLoadingScreen` | `1` | `1` = 不绘制遭遇战载入画面 |

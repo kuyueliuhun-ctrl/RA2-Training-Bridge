@@ -123,6 +123,7 @@
 
 ## 7. 已验证的结论
 
+- **无窗口 / 无声的彻底版（2026-10-17）**：窗口与音频都改成**导入表（IAT）补丁**，在游戏入口点（`0x7CD810`）就装好 —— 窗口在**创建那一刻**就被摘掉 `WS_VISIBLE`（`CreateWindowExA`/`ShowWindow`/`SetWindowPos`/`SetWindowLongA` 四个 thunk），不再出现"先显示再被藏起来"的闪窗；声音掐三层：Bink 视频音轨不接、`DirectSoundCreate` 回 `DSERR_NODRIVER`（引擎按无音频设备运行）、引擎两个总开关在安装点置 0。配置 `NoWindow`/`NoSound`（缺省跟随 `Headless`）。**踩坑记录**：Syringe 是以"调试宿主"方式跑游戏的，`GetModuleHandleA(nullptr)` 拿到的是 **Syringe.exe**（实测 `impRVA=0xC326C`、无 binkw32/dsound），必须显式 `GetModuleHandleA("gamemd.exe")`；另外 `ThemeClass::ScoresPresen`（`0xA8EC74`）所在页在引擎自身初始化前**尚未提交**，在 handshake 阶段写它会 AV 把游戏打死（`syringe.log` 停在 `Handshake: Calling`），所以写入前一律 `VirtualQuery` 判可写、不可写就延后到安装点。证据与实测见 `architecture.md`「启动阶段」。
 - **建筑放置查询（obs v8 / ctrl opcode 7，2026-10-17）**：把引擎自己的 `BuildingTypeClass::CanPlaceHere`（`0x464AC0`，与 `place` 同源）逐格问一遍，摊成 1 B/格掩码。实测：Barrel 70×73 = 5110 格全扫 0–15 ms；水中 0 格可放、地形标为占位（建筑/载具）的格 0/186 可放；三种建筑掩码互不相同（785 / 622 / 390）；判定**不看视野**（390 个可放格全在未点亮格上）。MO `SHEART.MAP` 106×130 = 13,780 格 62 ms、`Power Plant` 290 格；MO 上非提升会话也能下发（26.9 ms）。详见 bridge-protocol §2.9。
 
 - **速度**：战役默认钉在 2 档；强制 0 档 → 196.5 帧/秒，强制 6 档 → 10.4 帧/秒（×18.9）；遭遇战 `GameSpeed=0` 下关绘制 1294.7 帧/秒。

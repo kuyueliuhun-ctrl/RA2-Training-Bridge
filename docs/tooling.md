@@ -7,7 +7,9 @@
 
 | 目的 | 命令 |
 |---|---|
-| 装配实例（拷贝 SyringeEx+DLL、写 SPAWN.INI、影片置空） | `pwsh scripts/instance_deploy.ps1 -InstanceDir .local/instances/instXX -Side 2 -Color 7 -Scenario Barrel.mmx -AIPlayers 0 -HumanHouses 1 -UnitCount 4 -Headless 1 -SkipRender 1 -Seed 4242 -SkipLogoLoad 1 [-ProbeBeginProd 1] [-ShortGame 1]` |
+| 装配实例（拷贝 SyringeEx+DLL、写 SPAWN.INI、影片置空） | `pwsh scripts/instance_deploy.ps1 -InstanceDir .local/instances/instXX -Side 2 -Color 7 -Scenario Barrel.mmx -AIPlayers 0 -HumanHouses 1 -UnitCount 4 -Headless 1 -SkipRender 1 -Seed 4242 -SkipLogoLoad 1 [-NoWindow 1 -NoSound 1] [-ProbeBeginProd 1] [-ShortGame 1]`
+
+`-NoWindow` / `-NoSound` 缺省**跟随 `-Headless`**（Headless 实例默认既无窗口也无声音）；要硬件解码/录音、或想看到窗口时显式给 `-NoWindow 0 -NoSound 0`。`-NoSound 1` 还会把实例 `RA2.INI`/`RA2MD.INI` 的 `[Audio]` 三个音量写 0（引擎启动时会按 INI 设自己的音量，只挡设备可能晚一拍）。 |
 | 启动实例 | `Start-Process (Join-Path $inst 'Syringe.exe') -ArgumentList 'gamemd.exe','-i=yr_hook.dll','--handshakes','--detach' -WorkingDirectory $inst` |
 | 观测 | `py -3 tools/yr_observe.py --instance .local/instances/instXX [--entities]` |
 | 命令 | `py -3 tools/yr_cmd.py --instance … move/attack/stop/deploy/produce [-p1 … -p2 …]` |

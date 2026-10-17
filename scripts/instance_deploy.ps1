@@ -25,6 +25,9 @@ param(
   [int]$SkipLoadingScreen = -1,  # -1 = 保留模板值；1 = 不绘制遭遇战载入画面
   [int]$MuteBeforeMatch = -1,    # -1 = 保留模板值；1 = 进局前静音（进局自动恢复）
   [int]$HideUntilMatch = -1,     # -1 = 保留模板值；1 = 进局前隐藏窗口（进局显示）
+  [int]$NoWindow = -1,           # -1 = 跟随 Headless；1 = 窗口**任何时刻都不出现**（导入表补丁，无闪窗）
+  [int]$NoSound = -1,            # -1 = 跟随 Headless；1 = 全程无声（Bink 音轨 + 声卡设备 + 引擎总开关 + [Audio] 置 0）
+  [int]$MuteAll = -1,            # -1 = 保留模板值；1 = 引擎两个音频总开关一直为 0（不恢复）
   [int]$ForceGameSpeed = -1,     # -1 = 关；0..6 = 每帧把 GameOptionsClass::GameSpeed 钉在该档（战役模式钉档用这个）
   [int]$GameSpeed = -1,          # -1 = 保留模板值；0..6 = 开局写入的 GameSpeed（0 最快）
   [int]$PauseEngineMode = -1,    # -1 = 保留模板值；1 = 控制通道 paused=1 用引擎真实暂停（0x684060/0x684180）
@@ -71,6 +74,9 @@ if (-not $KeepMovies) {
 }
 
 # SPAWN.INI：模板 + 本实例覆盖
+# NoWindow/NoSound 缺省跟随 Headless（训练实例默认既无窗口也无声音）
+$effNoWindow = if ($NoWindow -ge 0) { $NoWindow } else { $Headless }
+$effNoSound  = if ($NoSound  -ge 0) { $NoSound  } else { $Headless }
 $tpl = Get-Content (Join-Path $repo $SpawnTemplate) -Encoding UTF8
 $out = foreach ($line in $tpl) {
   if ($line -match '^\s*Scenario\s*=') { 'Scenario=' + $Scenario }
@@ -91,6 +97,9 @@ $out = foreach ($line in $tpl) {
   elseif ($SkipLoadingScreen -ge 0 -and $line -match '^\s*SkipLoadingScreen\s*=') { 'SkipLoadingScreen=' + $SkipLoadingScreen }
   elseif ($MuteBeforeMatch -ge 0 -and $line -match '^\s*MuteBeforeMatch\s*=') { 'MuteBeforeMatch=' + $MuteBeforeMatch }
   elseif ($HideUntilMatch -ge 0 -and $line -match '^\s*HideUntilMatch\s*=') { 'HideUntilMatch=' + $HideUntilMatch }
+  elseif ($line -match '^\s*NoWindow\s*=') { 'NoWindow=' + $effNoWindow }
+  elseif ($line -match '^\s*NoSound\s*=')  { 'NoSound=' + $effNoSound }
+  elseif ($MuteAll -ge 0 -and $line -match '^\s*MuteAll\s*=') { 'MuteAll=' + $MuteAll }
   elseif ($line -match '^\s*ForceGameSpeed\s*=') { 'ForceGameSpeed=' + $ForceGameSpeed }
   elseif ($GameSpeed -ge 0 -and $line -match '^\s*GameSpeed\s*=') { 'GameSpeed=' + $GameSpeed }
   elseif ($PauseEngineMode -ge 0 -and $line -match '^\s*PauseEngineMode\s*=') { 'PauseEngineMode=' + $PauseEngineMode }
@@ -106,4 +115,16 @@ $out = foreach ($line in $tpl) {
 }
 # 用 UTF-8 无 BOM：保留模板里的中文注释（游戏只解析键值，注释无所谓），避免写成问号
 Set-Content -Path (Join-Path $dir 'SPAWN.INI') -Value $out -Encoding utf8NoBOM
-[pscustomobject]@{ Instance=$dir; Scenario=$Scenario; Color=$Color; Side=$Side; UnitCount=$UnitCount; AIPlayers=$AIPlayers; AIDifficulty=$AIDifficulty; Syringe=(Test-Path (Join-Path $dir 'Syringe.exe')); Hook=(Test-Path (Join-Path $dir 'yr_hook.dll')) } | Format-List
+# [Audio] 音量置 0：引擎启动时会按 INI 设自己的音量，光靠运行期开会话可能晚一拍（实测"开局响一会儿"）。
+# 这些 INI 是 ANSI(GBK)，用 .NET 按 936 往返读写，避免 PowerShell 默认编码把中文注掉。
+if ($effNoSound) {
+  $enc = [System.Text.Encoding]::GetEncoding(936)
+  foreach ($ini in 'RA2.INI','RA2MD.INI','RA2MO.ini','RA2MD.INI') {
+    $f = Join-Path $dir $ini
+    if (-not (Test-Path $f)) { continue }
+    $text = [System.IO.File]::ReadAllText($f, $enc)
+    $new = [regex]::Replace($text, '(?m)^(\s*(?:SoundVolume|VoiceVolume|ScoreVolume)\s*=\s*)[0-9.]+', '10.000000')
+    if ($new -ne $text) { [System.IO.File]::WriteAllText($f, $new, $enc) }
+  }
+}
+[pscustomobject]@{ Instance=$dir; Scenario=$Scenario; Color=$Color; Side=$Side; UnitCount=$UnitCount; AIPlayers=$AIPlayers; AIDifficulty=$AIDifficulty; NoWindow=$effNoWindow; NoSound=$effNoSound; Syringe=(Test-Path (Join-Path $dir 'Syringe.exe')); Hook=(Test-Path (Join-Path $dir 'yr_hook.dll')) } | Format-List

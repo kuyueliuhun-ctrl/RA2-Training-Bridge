@@ -95,6 +95,31 @@ plan 点名的两个风险（撕裂、串局）都已消除，差异只在传输
 
 注意：**隐藏的窗口仍会被 `PrintWindow` 抓到内容**，所以验证"看不见"必须查 `IsWindowVisible`（`tools/window_state.ps1`），不能只看截图。
 
+### 更彻底的一版：导入表补丁（2026-10-17，`NoWindow` / `NoSound`）
+
+上面那版是「先生出来再藏起来」：窗口创建时带 `WS_VISIBLE`、引擎还会 `ShowWindow`，靠 400ms 清扫线程追着隐藏 ⇒ 启动时能看到**闪一下**（实测残留 1 次可见采样，`class='Yuri's Revenge'`，t≈1.25s，约 50ms），声音也是「先响一会儿再被总开关掐掉」。这一版把两件事都改到**源头**：
+
+| 目标 | 手段 | 细节 |
+|---|---|---|
+| 窗口永不可见 | 给**所有已加载模块**的导入表打补丁：`CreateWindowExA/W`（摘掉 `WS_VISIBLE`，创建后立刻 `SW_HIDE`）、`ShowWindow`/`ShowWindowAsync`（一律转 `SW_HIDE`）、`SetWindowPos`（去掉 `SWP_SHOWWINDOW`）、`SetWindowLongA/W`（改 `GWL_STYLE` 时摘掉 `WS_VISIBLE`） | 实测命中模块数：CreateWindowExA=4 / ShowWindow=6 / SetWindowPos=5 / SetWindowLongA=2 / CreateWindowExW=4 / SetWindowLongW=5 —— **只补 `gamemd.exe` 不够**：那次残留可见就是 `ddraw.dll`（cnc-ddraw 包装）这类「别的模块」去 Show 的 |
+| 全程无声 | ① Bink 视频音轨：`_BinkSetSoundSystem@8` / `_BinkOpenDirectSound@4` / `_BinkSetVolume@8` → 不接音轨 ② **声卡设备**：`DSOUND.dll` 序号 1（`DirectSoundCreate`）→ 直接回 `DSERR_NODRIVER`（引擎走「没有音频设备」分支；实测引擎确实会调它，日志有 `nosound: DirectSoundCreate blocked`）③ 引擎两个总开关 `VocClass::VoicesEnabled`(0x8464AC) / `ThemeClass::ScoresPresen`(0xA8EC74) 在安装点置 0 | 三层都不依赖「进局后恢复」；`NoSound=1` 时 `ThemeClass::Play/Queue` 兜底 hook 也一直挡 |
+
+安装时机：**游戏入口点** `0x7CD810`（`YRHook_ExeRun`）就装好；另外在配置读取点、安装点各兜一次（幂等）。
+
+**踩坑（都是实测踩出来的）**：
+
+1. **Syringe 是以「调试宿主」方式跑游戏的**：进程映像其实是 `Syringe.exe`，`gamemd.exe` 只是被它映射进来的模块 —— 在 `SyringeHandshake` 里 `GetModuleHandleA(nullptr)` 拿到的是 **Syringe.exe**（导入表里没有 `USER32.CreateWindowExA`/`binkw32`/`DSOUND`，实测 `impRVA=0xC326C`，前几个 DLL 是 KERNEL32/USER32/SHELL32/COMCTL32）。必须显式 `GetModuleHandleA("gamemd.exe")`；而 handshake 阶段它**还没**映射（返回 0）⇒ 打补丁必须允许「稍后重试」。
+2. **`ThemeClass::ScoresPresen`(0xA8EC74) 所在页在引擎自身初始化前尚未提交**：在 handshake 阶段直接写会 AV 把游戏打死（现象：`syringe.log` 停在 `Handshake: Calling "yr_hook.dll"`，`yr_hook.log` 只到 IAT 那两行，随后进程消失）。所以写之前一律 `VirtualQuery` 判「已提交且可写」，不可写就打 `audio: master switches deferred at ...` 留给安装点。
+3. 启动阶段的 `LogFmt` 会丢（主日志缓冲那时还没落盘）⇒ 启动阶段诊断单独写实例目录的 `yr_quiet.log`（`QuietLog()`，直写文件、不走缓冲区）。
+
+实测（原版实例 `Barrel.mmx`，`NoWindow=1 NoSound=1`，Headless）：
+
+- 从启动到进局每 50ms 采样窗口可见性：**156 次采样 0 次可见**（改前：16 次采样里 5 次可见、首次可见 t≈0.6–1.3s）；
+- 日志：`nowindow: IAT patched CreateWindowExA=1 ShowWindow=1 SetWindowPos=1 SetWindowLongA=1 (exe-run)`、`nowindow: ShowWindow(cmd=1) -> SW_HIDE`、`nosound: DirectSoundCreate blocked -> DSERR_NODRIVER`；
+- 对局照常：进局 ≈8s，帧 8280→24361（3s 内 +16081），`canplace` 等既有功能不受影响；
+- 对照（同一份 DLL，`NoWindow=0 NoSound=0`）：窗口在 t≈0.7s 起可见、进局时 `audio: restored after match start` ⇒ 开关是活的，正常带画面/带声音的运行不受影响。
+
+
 ## 运行与清理约定
 
 - **只按登记表终止进程，且终止前校验映像路径**：`tools/yr_launch.py` 把每次启动的 `{instance,pid,exe}` 写入 `.local/state/instances.json`；

@@ -48,7 +48,7 @@
 #include <Memory.h>
 
 // ---- 窗口控制：启动阶段隐藏、进局显示（只按本进程 PID 找窗口，不依赖窗口标题）------------
-namespace { void LogFmt(char const* fmt, ...); }
+namespace { void LogFmt(char const* fmt, ...); void FlushLog(); }   // 定义在后面；窗口/静音 thunk 也用它
 namespace {
 struct FindWndCtx { DWORD pid; HWND titled; HWND any; };
 BOOL CALLBACK FindWndProc(HWND h, LPARAM lp)
@@ -125,6 +125,396 @@ static void SetOwnWindowVisible(bool visible, char const* why)
         ShowWindow(h, SW_HIDE);
     }
     LogFmt("window: %s (%s)", visible ? "shown" : "hidden", why);
+}
+
+// ---- 无窗口 / 无声：导入表（IAT）补丁（2026-10-17）-----------------------------------------
+// 目标：训练实例"从来没有过"窗口与声音，而不是"先生出来再藏起来"。
+//   · 窗口：把 gamemd.exe 导入表里的 CreateWindowExA / ShowWindow / SetWindowPos / SetWindowLongA
+//     换成 thunk —— 创建时摘掉 WS_VISIBLE、Show 一律转 SW_HIDE、SetWindowPos 去掉 SWP_SHOWWINDOW、
+//     改样式时也摘掉 WS_VISIBLE。DDraw/输入需要的那个 HWND 照旧创建（隐藏态一直跑得好好的），
+//     但**任何时刻都不会变可见** ⇒ 没有闪窗，载入画面/进度条那张窗口也不会出现。
+//   · 声音：三层一起掐 ——
+//     ① Bink 视频音轨：_BinkSetSoundSystem@8 / _BinkOpenDirectSound@4 / _BinkSetVolume@8
+//     ② 声卡设备：DSOUND 序号 1（DirectSoundCreate）→ 直接回 DSERR_NODRIVER，引擎走"没有音频设备"分支
+//     ③ 引擎总开关：VocClass::VoicesEnabled (0x8464AC) / ThemeClass::ScoresPresen (0xA8EC74) 在
+//        **进程启动**（SyringeHandshake）就置 0，不再等到 WinMain 中途的安装点
+// 开关：NoWindow / NoSound（-1 = 跟随 Headless）。thunk 里查运行期标志，配置说"不要"时原样透传，
+//      所以带画面/带声音的正常运行不受影响。
+// 启动阶段专用日志：直接写文件，不经过主日志缓冲（handshake 阶段主缓冲还没落盘，实测会丢）
+static void QuietLog(char const* fmt, ...)
+{
+    char path[MAX_PATH]{};
+    HMODULE self = nullptr;
+    if (!GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                            reinterpret_cast<LPCSTR>(&QuietLog), &self) ||
+        !GetModuleFileNameA(self, path, MAX_PATH))
+        return;
+    for (int i = (int)lstrlenA(path) - 1; i >= 0; --i)
+        if (path[i] == 92) { path[i + 1] = 0; break; }
+    lstrcatA(path, "yr_quiet.log");
+    char line[512]{};
+    va_list ap;
+    va_start(ap, fmt);
+    int n = _vsnprintf_s(line, sizeof(line) - 3, _TRUNCATE, fmt, ap);
+    va_end(ap);
+    if (n < 0)
+        return;
+    line[n++] = 13;
+    line[n++] = 10;
+    HANDLE h = CreateFileA(path, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                           OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE)
+        return;
+    DWORD w = 0;
+    WriteFile(h, line, (DWORD)n, &w, nullptr);
+    CloseHandle(h);
+}
+
+static int  g_noWindow = 1;          // 1 = 窗口永不可见（配置读到之前先按训练口径挡住）
+static int  g_noSound  = 1;          // 1 = 全程无声
+static bool g_iatPatched = false;
+static long g_winCreated = 0, g_winCreateBlocked = 0, g_winShowBlocked = 0, g_winPosBlocked = 0, g_winStyleBlocked = 0;
+static long g_binkBlocked = 0, g_dsBlocked = 0;
+static unsigned char g_voicesOrig = 1, g_scoresOrig = 1;   // 引擎两个音频总开关的启动原值（用于恢复）
+
+// 在已加载模块的导入表里把某个函数（或序号）换成 repl，返回原函数地址
+static void* PatchImport(HMODULE mod, char const* dllName, char const* funcName, int ordinal, void* repl)
+{
+    if (!mod)
+        return nullptr;
+    unsigned char* base = reinterpret_cast<unsigned char*>(mod);
+    IMAGE_DOS_HEADER* dos = reinterpret_cast<IMAGE_DOS_HEADER*>(base);
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE)
+        return nullptr;
+    IMAGE_NT_HEADERS* nt = reinterpret_cast<IMAGE_NT_HEADERS*>(base + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE)
+        return nullptr;
+    DWORD rva = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].VirtualAddress;
+    if (!rva)
+        return nullptr;
+    for (IMAGE_IMPORT_DESCRIPTOR* imp = reinterpret_cast<IMAGE_IMPORT_DESCRIPTOR*>(base + rva); imp->Name; ++imp) {
+        char const* name = reinterpret_cast<char const*>(base + imp->Name);
+        if (lstrcmpiA(name, dllName) != 0)
+            continue;
+        DWORD ofsRva = imp->OriginalFirstThunk ? imp->OriginalFirstThunk : imp->FirstThunk;
+        IMAGE_THUNK_DATA* oft = reinterpret_cast<IMAGE_THUNK_DATA*>(base + ofsRva);
+        IMAGE_THUNK_DATA* iat = reinterpret_cast<IMAGE_THUNK_DATA*>(base + imp->FirstThunk);
+        for (; oft->u1.Function; ++oft, ++iat) {
+            bool match = false;
+            if (oft->u1.Ordinal & IMAGE_ORDINAL_FLAG)
+                match = (ordinal > 0) && ((int)(oft->u1.Ordinal & 0xFFFF) == ordinal);
+            else if (funcName) {
+                IMAGE_IMPORT_BY_NAME* n = reinterpret_cast<IMAGE_IMPORT_BY_NAME*>(base + oft->u1.AddressOfData);
+                match = (lstrcmpA(reinterpret_cast<char const*>(n->Name), funcName) == 0);
+            }
+            if (!match)
+                continue;
+            void** slot = reinterpret_cast<void**>(&iat->u1.Function);
+            DWORD old = 0;
+            if (!VirtualProtect(slot, sizeof(void*), PAGE_EXECUTE_READWRITE, &old))
+                return nullptr;
+            void* orig = *slot;
+            *slot = repl;
+            VirtualProtect(slot, sizeof(void*), old, &old);
+            return orig;
+        }
+    }
+    return nullptr;
+}
+
+// --- 窗口 thunk（user32）---
+typedef HWND (WINAPI *PFN_CreateWindowExA)(DWORD, LPCSTR, LPCSTR, DWORD, int, int, int, int, HWND, HMENU, HINSTANCE, LPVOID);
+typedef BOOL (WINAPI *PFN_ShowWindow)(HWND, int);
+typedef BOOL (WINAPI *PFN_SetWindowPos)(HWND, HWND, int, int, int, int, UINT);
+typedef LONG (WINAPI *PFN_SetWindowLongA)(HWND, int, LONG);
+static PFN_CreateWindowExA Real_CreateWindowExA = nullptr;
+static PFN_ShowWindow      Real_ShowWindow = nullptr;
+static PFN_SetWindowPos    Real_SetWindowPos = nullptr;
+static PFN_SetWindowLongA  Real_SetWindowLongA = nullptr;
+typedef HWND (WINAPI *PFN_CreateWindowExW)(DWORD, LPCWSTR, LPCWSTR, DWORD, int, int, int, int, HWND, HMENU, HINSTANCE, LPVOID);
+typedef BOOL (WINAPI *PFN_ShowWindowAsync)(HWND, int);
+static PFN_CreateWindowExW   Real_CreateWindowExW = nullptr;
+static PFN_ShowWindowAsync   Real_ShowWindowAsync = nullptr;
+// 全模块打补丁：游戏窗口也可能由 ddraw.dll（cnc-ddraw 包装）之类的**别的模块**去 Show/SetWindowPos，
+// 只改 gamemd.exe 的导入表挡不住（实测残留 1 次可见：class='Yuri's Revenge'，t≈1.25s，约 50ms）。
+typedef BOOL (WINAPI *PFN_EnumProcessModules)(HANDLE, HMODULE*, DWORD, LPDWORD);
+static int PatchEverywhere(char const* dllName, char const* funcName, int ordinal, void* repl, void** origOut)
+{
+    HMODULE self = nullptr;
+    if (!GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                            reinterpret_cast<LPCSTR>(&PatchEverywhere), &self))
+        return 0;
+    HMODULE k32 = GetModuleHandleA("kernel32.dll");
+    PFN_EnumProcessModules pEnum = k32
+        ? reinterpret_cast<PFN_EnumProcessModules>(GetProcAddress(k32, "K32EnumProcessModules")) : nullptr;
+    if (!pEnum) {
+        HMODULE psapi = LoadLibraryA("psapi.dll");
+        if (psapi)
+            pEnum = reinterpret_cast<PFN_EnumProcessModules>(GetProcAddress(psapi, "EnumProcessModules"));
+    }
+    if (!pEnum)
+        return 0;
+    HMODULE mods[512]{};
+    DWORD needed = 0;
+    if (!pEnum(GetCurrentProcess(), mods, sizeof(mods), &needed))
+        return 0;
+    int hits = 0;
+    for (DWORD i = 0; i < needed / sizeof(HMODULE) && i < 512; ++i) {
+        if (!mods[i] || mods[i] == self)
+            continue;
+        if (void* o = PatchImport(mods[i], dllName, funcName, ordinal, repl)) {
+            if (origOut && !*origOut)
+                *origOut = o;
+            ++hits;
+        }
+    }
+    return hits;
+}
+
+HWND WINAPI T_CreateWindowExA(DWORD exStyle, LPCSTR cls, LPCSTR title, DWORD style,
+                              int x, int y, int w, int h, HWND parent, HMENU menu, HINSTANCE inst, LPVOID param)
+{
+    DWORD const requested = style;
+    if (g_noWindow)
+        style &= ~(DWORD)WS_VISIBLE;
+    HWND hwnd = Real_CreateWindowExA(exStyle, cls, title, style, x, y, w, h, parent, menu, inst, param);
+    ++g_winCreated;
+    if (g_noWindow && (requested & WS_VISIBLE)) {
+        ++g_winCreateBlocked;
+        if (g_winCreateBlocked <= 4) {
+            char cname[64] = { 0 };
+            lstrcpynA(cname, cls ? cls : "?", sizeof(cname));
+            LogFmt("nowindow: CreateWindowExA class='%s' style=%08X -> WS_VISIBLE stripped (hwnd=%08X)",
+                   cname, (unsigned)requested, (unsigned)(uintptr_t)hwnd);
+            FlushLog();
+        }
+        if (hwnd)
+            Real_ShowWindow(hwnd, SW_HIDE);
+    }
+    return hwnd;
+}
+HWND WINAPI T_CreateWindowExW(DWORD exStyle, LPCWSTR cls, LPCWSTR title, DWORD style,
+                              int x, int y, int w, int h, HWND parent, HMENU menu, HINSTANCE inst, LPVOID param)
+{
+    DWORD const requested = style;
+    if (g_noWindow)
+        style &= ~(DWORD)WS_VISIBLE;
+    HWND hwnd = Real_CreateWindowExW(exStyle, cls, title, style, x, y, w, h, parent, menu, inst, param);
+    ++g_winCreated;
+    if (g_noWindow && (requested & WS_VISIBLE)) {
+        ++g_winCreateBlocked;
+        if (g_winCreateBlocked <= 4) {
+            LogFmt("nowindow: CreateWindowExW style=%08X -> WS_VISIBLE stripped (hwnd=%08X)",
+                   (unsigned)requested, (unsigned)(uintptr_t)hwnd);
+            FlushLog();
+        }
+        if (hwnd)
+            Real_ShowWindow(hwnd, SW_HIDE);
+    }
+    return hwnd;
+}
+BOOL WINAPI T_ShowWindowAsync(HWND hwnd, int cmd)
+{
+    if (g_noWindow && cmd != SW_HIDE) {
+        ++g_winShowBlocked;
+        cmd = SW_HIDE;
+    }
+    return Real_ShowWindowAsync ? Real_ShowWindowAsync(hwnd, cmd) : TRUE;
+}
+BOOL WINAPI T_ShowWindow(HWND hwnd, int cmd)
+{
+    if (g_noWindow && cmd != SW_HIDE) {
+        ++g_winShowBlocked;
+        if (g_winShowBlocked <= 4) {
+            LogFmt("nowindow: ShowWindow(cmd=%d) -> SW_HIDE", cmd);
+            FlushLog();
+        }
+        cmd = SW_HIDE;
+    }
+    return Real_ShowWindow(hwnd, cmd);
+}
+BOOL WINAPI T_SetWindowPos(HWND hwnd, HWND after, int x, int y, int cx, int cy, UINT flags)
+{
+    if (g_noWindow && (flags & SWP_SHOWWINDOW)) {
+        ++g_winPosBlocked;
+        flags &= ~(UINT)SWP_SHOWWINDOW;
+    }
+    return Real_SetWindowPos(hwnd, after, x, y, cx, cy, flags);
+}
+LONG WINAPI T_SetWindowLongA(HWND hwnd, int index, LONG value)
+{
+    if (g_noWindow && index == GWL_STYLE && (value & WS_VISIBLE)) {
+        ++g_winStyleBlocked;
+        value &= ~(LONG)WS_VISIBLE;
+    }
+    return Real_SetWindowLongA(hwnd, index, value);
+}
+
+// --- 声音 thunk（binkw32 视频音轨 + dsound 设备）---
+typedef int   (__stdcall *PFN_BinkSetSoundSystem)(void*, unsigned);
+typedef void* (__stdcall *PFN_BinkOpenDirectSound)(unsigned);
+typedef void  (__stdcall *PFN_BinkSetVolume)(void*, int);
+static PFN_BinkSetSoundSystem Real_BinkSetSoundSystem = nullptr;
+static PFN_BinkOpenDirectSound Real_BinkOpenDirectSound = nullptr;
+static PFN_BinkSetVolume Real_BinkSetVolume = nullptr;
+typedef HRESULT (WINAPI *PFN_DirectSoundCreate)(void const*, void**, void*);
+static PFN_DirectSoundCreate Real_DirectSoundCreate = nullptr;
+
+int __stdcall T_BinkSetSoundSystem(void* a, unsigned b)
+{
+    if (!g_noSound)
+        return Real_BinkSetSoundSystem ? Real_BinkSetSoundSystem(a, b) : 0;
+    if (++g_binkBlocked <= 2) {
+        LogFmt("nosound: BinkSetSoundSystem(%p,%u) blocked (视频音轨不接)", a, b);
+        FlushLog();
+    }
+    return 1;   // 假装成功，但不接任何音轨
+}
+void* __stdcall T_BinkOpenDirectSound(unsigned flags)
+{
+    if (!g_noSound)
+        return Real_BinkOpenDirectSound ? Real_BinkOpenDirectSound(flags) : nullptr;
+    if (++g_binkBlocked <= 2)
+        LogFmt("nosound: BinkOpenDirectSound(%u) -> NULL", flags);
+    return nullptr;
+}
+void __stdcall T_BinkSetVolume(void* bink, int volume)
+{
+    if (!g_noSound) {
+        if (Real_BinkSetVolume)
+            Real_BinkSetVolume(bink, volume);
+        return;
+    }
+    if (Real_BinkSetVolume)
+        Real_BinkSetVolume(bink, -100000);   // 静音（Bink 允许设成很小的音量）
+}
+HRESULT WINAPI T_DirectSoundCreate(void const* guid, void** out, void* outer)
+{
+    if (!g_noSound)
+        return Real_DirectSoundCreate(guid, out, outer);
+    if (out)
+        *out = nullptr;
+    if (++g_dsBlocked <= 2) {
+        LogFmt("nosound: DirectSoundCreate blocked -> DSERR_NODRIVER (引擎按无音频设备运行)");
+        FlushLog();
+    }
+    return (HRESULT)0x88780078;   // DSERR_NODRIVER
+}
+
+// 进程启动时安装（SyringeHandshake 调用；早于 WinMain，所以窗口从一开始就不可见）
+static void InstallQuietPatches(char const* where)
+{
+    if (g_iatPatched)
+        return;
+    // 注意（2026-10-17 实测）：Syringe 是以"调试宿主"方式跑游戏的 —— 进程映像其实是 Syringe.exe，
+    // gamemd.exe 作为被加载模块存在。所以不能拿 GetModuleHandleA(nullptr)，必须显式取 "gamemd.exe"。
+    HMODULE exe = GetModuleHandleA("gamemd.exe");
+    QuietLog("quiet: called (where=%s) gamemdMod=%08X", where, (unsigned)(uintptr_t)exe);
+    if (!exe) {
+        char selfPath[MAX_PATH]{};
+        GetModuleFileNameA(nullptr, selfPath, MAX_PATH);
+        QuietLog("quiet: gamemd.exe not mapped yet (process image='%s') -> retry later", selfPath);
+        return;   // 还没映射：留给后面的调用点重试（ExeRun / 配置读取 / 安装点）
+    }
+    // 诊断：把导入目录前几个描述符打出来（IAT 走查失败时用来定位）
+    {
+        unsigned char* base = reinterpret_cast<unsigned char*>(exe);
+        IMAGE_DOS_HEADER* dos = reinterpret_cast<IMAGE_DOS_HEADER*>(base);
+        if (dos->e_magic == IMAGE_DOS_SIGNATURE) {
+            IMAGE_NT_HEADERS* nt = reinterpret_cast<IMAGE_NT_HEADERS*>(base + dos->e_lfanew);
+            DWORD rva = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].VirtualAddress;
+            QuietLog("quiet: diag mod=%08X impRVA=%08X firstDLL='%s'",
+                     (unsigned)(uintptr_t)exe, (unsigned)rva,
+                     rva ? reinterpret_cast<char const*>(base + reinterpret_cast<IMAGE_IMPORT_DESCRIPTOR*>(base + rva)->Name) : "(none)");
+            if (rva) {
+                int shown = 0;
+                for (IMAGE_IMPORT_DESCRIPTOR* d = reinterpret_cast<IMAGE_IMPORT_DESCRIPTOR*>(base + rva);
+                     d->Name && shown < 20; ++d, ++shown)
+                    QuietLog("quiet:   import[%d]='%s'", shown, reinterpret_cast<char const*>(base + d->Name));
+            }
+        } else {
+            QuietLog("quiet: bad DOS magic=%04X at mod=%08X", (unsigned)dos->e_magic, (unsigned)(uintptr_t)exe);
+        }
+    }
+    void* c1 = (void*)PatchEverywhere("USER32.dll", "CreateWindowExA", 0, (void*)&T_CreateWindowExA, (void**)&Real_CreateWindowExA);
+    void* c2 = (void*)PatchEverywhere("USER32.dll", "ShowWindow", 0, (void*)&T_ShowWindow, (void**)&Real_ShowWindow);
+    void* c3 = (void*)PatchEverywhere("USER32.dll", "SetWindowPos", 0, (void*)&T_SetWindowPos, (void**)&Real_SetWindowPos);
+    void* c4 = (void*)PatchEverywhere("USER32.dll", "SetWindowLongA", 0, (void*)&T_SetWindowLongA, (void**)&Real_SetWindowLongA);
+    void* c5 = (void*)PatchEverywhere("USER32.dll", "CreateWindowExW", 0, (void*)&T_CreateWindowExW, (void**)&Real_CreateWindowExW);
+    void* c6 = (void*)PatchEverywhere("USER32.dll", "ShowWindowAsync", 0, (void*)&T_ShowWindowAsync, (void**)&Real_ShowWindowAsync);
+    void* c7 = (void*)PatchEverywhere("USER32.dll", "SetWindowLongW", 0, (void*)&T_SetWindowLongA, (void**)&Real_SetWindowLongA);
+    QuietLog("quiet: user32 CreateWindowExA=%08X ShowWindow=%08X SetWindowPos=%08X SetWindowLongA=%08X",
+             (unsigned)(uintptr_t)c1, (unsigned)(uintptr_t)c2, (unsigned)(uintptr_t)c3, (unsigned)(uintptr_t)c4);
+    QuietLog("quiet: win patches (modules hit) CreateWindowExA=%d ShowWindow=%d SetWindowPos=%d SetWindowLongA=%d CreateWindowExW=%d ShowWindowAsync=%d SetWindowLongW=%d",
+             (int)(uintptr_t)c1, (int)(uintptr_t)c2, (int)(uintptr_t)c3, (int)(uintptr_t)c4,
+             (int)(uintptr_t)c5, (int)(uintptr_t)c6, (int)(uintptr_t)c7);
+    g_iatPatched = ((int)(uintptr_t)c1 > 0 && (int)(uintptr_t)c2 > 0) ? true : false;   // 视频/声卡那几项见下方
+    QuietLog("quiet: install done where=%s patched=%d", where, g_iatPatched ? 1 : 0);
+    LogFmt("nowindow: IAT patched CreateWindowExA=%d ShowWindow=%d SetWindowPos=%d SetWindowLongA=%d (%s)",
+           c1 ? 1 : 0, c2 ? 1 : 0, c3 ? 1 : 0, c4 ? 1 : 0, where);
+
+    void* b1 = (void*)PatchEverywhere("binkw32.dll", "_BinkSetSoundSystem@8", 0, (void*)&T_BinkSetSoundSystem, (void**)&Real_BinkSetSoundSystem);
+    void* b2 = (void*)PatchEverywhere("binkw32.dll", "_BinkOpenDirectSound@4", 0, (void*)&T_BinkOpenDirectSound, (void**)&Real_BinkOpenDirectSound);
+    void* b3 = (void*)PatchEverywhere("binkw32.dll", "_BinkSetVolume@8", 0, (void*)&T_BinkSetVolume, (void**)&Real_BinkSetVolume);
+    void* b4 = (void*)PatchEverywhere("DSOUND.dll", nullptr, 1, (void*)&T_DirectSoundCreate, (void**)&Real_DirectSoundCreate);
+    QuietLog("quiet: sound patches (modules hit) BinkSetSoundSystem=%d BinkOpenDirectSound=%d BinkSetVolume=%d DirectSoundCreate=%d",
+             (int)(uintptr_t)b1, (int)(uintptr_t)b2, (int)(uintptr_t)b3, (int)(uintptr_t)b4);
+    QuietLog("quiet: bink SetSoundSystem=%08X OpenDirectSound=%08X SetVolume=%08X | dsound#1=%08X",
+             (unsigned)(uintptr_t)b1, (unsigned)(uintptr_t)b2, (unsigned)(uintptr_t)b3, (unsigned)(uintptr_t)b4);
+    LogFmt("nosound: IAT patched BinkSetSoundSystem=%d BinkOpenDirectSound=%d BinkSetVolume=%d DirectSoundCreate(ord1)=%d (%s)",
+           b1 ? 1 : 0, b2 ? 1 : 0, b3 ? 1 : 0, b4 ? 1 : 0, where);
+    FlushLog();
+}
+
+// 引擎两个音频总开关：启动即置 0（原值留到需要恢复时用）
+// 注意（2026-10-17 实测踩坑）：ThemeClass::ScoresPresen 在 0xA8EC74，属于引擎"运行时才提交"的
+// 全局区 —— 在 SyringeHandshake（进程启动）时该页还没提交，直接写会 AV 把游戏打死
+// （现象：syringe.log 停在 Handshake: Calling，yr_hook.log 只到 IAT 那两行）。
+// 所以这里每次写之前都先 VirtualQuery 确认"已提交且可写"，不可写就跳过并报 deferred，
+// 留给后面真正的安装点（0x6BD7CB，引擎已初始化完）再置零。
+static bool WritableByteAt(unsigned va)
+{
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (VirtualQuery(reinterpret_cast<void*>(va), &mbi, sizeof(mbi)) == 0)
+        return false;
+    if (mbi.State != MEM_COMMIT)
+        return false;
+    DWORD const w = PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+    return (mbi.Protect & w) != 0;
+}
+static bool g_masterSaved = false;
+static bool g_mastersZeroed = false;
+static void SaveAndZeroMasterSwitches(char const* where)
+{
+    bool const voicesOk = WritableByteAt(0x8464ACu);
+    bool const scoresOk = WritableByteAt(0xA8EC74u);
+    if (!voicesOk || !scoresOk) {
+        LogFmt("audio: master switches deferred at %s (writable: voices=%d scores=%d)",
+               where, voicesOk ? 1 : 0, scoresOk ? 1 : 0);
+        return;
+    }
+    if (!g_masterSaved) {
+        g_voicesOrig = *reinterpret_cast<volatile unsigned char*>(0x8464ACu);
+        g_scoresOrig = *reinterpret_cast<volatile unsigned char*>(0xA8EC74u);
+        g_masterSaved = true;
+    }
+    *reinterpret_cast<volatile unsigned char*>(0x8464ACu) = 0;
+    *reinterpret_cast<volatile unsigned char*>(0xA8EC74u) = 0;
+    if (!g_mastersZeroed) {
+        g_mastersZeroed = true;
+        LogFmt("audio: master switches zeroed at %s (orig voices=%d scores=%d)",
+               where, (int)g_voicesOrig, (int)g_scoresOrig);
+    }
+}
+static void RestoreMasterSwitches(char const* why)
+{
+    if (!g_masterSaved)
+        return;
+    *reinterpret_cast<volatile unsigned char*>(0x8464ACu) = g_voicesOrig;
+    *reinterpret_cast<volatile unsigned char*>(0xA8EC74u) = g_scoresOrig;
+    LogFmt("audio: master switches restored (voices=%d scores=%d; %s)",
+           (int)g_voicesOrig, (int)g_scoresOrig, why);
+    FlushLog();
 }
 
 // 跳过整个函数体用的裸桩：调用约定必须与被跳过的函数一致（各自清栈字节数）
@@ -625,7 +1015,7 @@ static int g_hideUntilMatch = 1;     // 1 = 进局前隐藏游戏窗口（载入
 static bool g_windowShown = false;   // 进局后只显示一次
 static bool g_windowHidden = false;  // 启动阶段隐藏一次后置位（日志只打一次）
 static int g_hideTick = 0;           // 进局前的复查节流计数
-static unsigned char g_voicesOrig = 1, g_scoresOrig = 1;  // 进局恢复用的原值
+// （g_voicesOrig / g_scoresOrig 已上移到文件前部的"无窗口/无声"段声明：那里在启动时就抓原值）
 // ---- 引擎自带暂停（ScenarioClass::PauseGame / UnpauseGame，2026-10-14）------------------------
 // 反编译依据（Ghidra 12.1.4；VA = 文件偏移 + 0x400000；原版与 MO 的 .text 逐字节相同）：
 //   TActionClass::Execute（0x6DD8B0）case 0x6E（动作 "Pause game"）：mov ecx,[esi+0x90] → call 0x684060
@@ -2831,6 +3221,16 @@ void LoadSpawnConfig()
         g_skipLoadingScreen = ini->ReadInteger(S, "SkipLoadingScreen", 1);
         g_muteBeforeMatch   = ini->ReadInteger(S, "MuteBeforeMatch", 1);
         g_muteAll           = ini->ReadInteger(S, "MuteAll", 0);
+        // 无窗口 / 无声：-1（缺省）= 跟随 Headless。窗口/声音在进程启动时已按训练口径挡住，
+        // 这里按配置决定是否恢复（非 Headless 实例照样能看见画面、听见声音）。
+        {
+            int const noWin = ini->ReadInteger(S, "NoWindow", -1);
+            int const noSnd = ini->ReadInteger(S, "NoSound", -1);
+            g_noWindow = (noWin >= 0) ? noWin : (g_cfg.Headless ? 1 : 0);
+            g_noSound  = (noSnd >= 0) ? noSnd : (g_cfg.Headless ? 1 : 0);
+            if (!g_noSound && !g_muteBeforeMatch && !g_muteAll)
+                RestoreMasterSwitches("config: NoSound=0 + MuteBeforeMatch=0 + MuteAll=0");
+        }
         g_hideUntilMatch    = ini->ReadInteger(S, "HideUntilMatch", 1);
         g_obsFilter         = ini->ReadInteger(S, "ObsFilter", 0);
         g_obsMaxEntities    = ini->ReadInteger(S, "ObsMaxEntities", 4096);
@@ -2850,6 +3250,7 @@ void LoadSpawnConfig()
                g_configFile, g_cfg.Headless, g_hideUntilMatch, g_cfg.SkipRender, g_skipLoadingScreen, g_muteAll, g_muteBeforeMatch, g_obsFilter, g_cfg.HumanHouses);
         LogFmt("config(%s): ObsMaxEntities=%d entityCap=%d ObsTerrain=%d ObsTerrainPeriod=%d",
                g_configFile, g_obsMaxEntities, (int)kObsEntityCap, g_obsTerrain, g_obsTerrainPeriod);
+        LogFmt("config(%s): NoWindow=%d NoSound=%d (IAT thunks=%d)", g_configFile, g_noWindow, g_noSound, g_iatPatched ? 1 : 0);
         LogFmt("config(%s): PlaceScan=%d PlaceScanPerFrame=%ld", g_configFile, g_placeScan, g_placePerFrame);
         LogFmt("config(%s): PauseEngineMode=%d PauseTest=%d PauseTestHoldMs=%d",
                g_configFile, g_pauseEngine, g_pauseTest, g_pauseTestHoldMs);
@@ -2978,7 +3379,7 @@ bool StartSkirmish(const char* scenarioName)
         g_scenPending = 0;   // 没开成：不留 pending
     if (ok && g_ctrl) {
         // 进局：恢复音频总开关（MuteAll 时不恢复——该实例要求全程静音）
-        if (g_muteBeforeMatch && !g_muteAll) {
+        if (g_muteBeforeMatch && !g_muteAll && !g_noSound) {
             *reinterpret_cast<volatile unsigned char*>(0x8464ACu) = g_voicesOrig;
             *reinterpret_cast<volatile unsigned char*>(0xA8EC74u) = g_scoresOrig;
             LogFmt("audio: restored after match start (voices=%d scores=%d)", (int)g_voicesOrig, (int)g_scoresOrig);
@@ -3056,6 +3457,9 @@ extern "C" __declspec(dllexport) HRESULT __cdecl SyringeHandshake(SyringeHandsha
            (unsigned)pInfo->exeFilesize, (unsigned)pInfo->exeCRC, (unsigned)pInfo->exeTimestamp);
     LogFmt("SyringeEx features: ESP=%d ZF=%d Reladdr=%d", (int)SyringeFeatures::ESPModification,
            (int)SyringeFeatures::ZFPreservation, (int)SyringeFeatures::ReladdrInstructionFixup);
+    // 进程启动就把"永不显示窗口 / 永不出声"的导入表补丁装上（早于 WinMain，见文件前部注释）
+    InstallQuietPatches("handshake");
+    SaveAndZeroMasterSwitches("handshake");
     return S_OK;
 }
 
@@ -3063,6 +3467,7 @@ extern "C" __declspec(dllexport) HRESULT __cdecl SyringeHandshake(SyringeHandsha
 DEFINE_HOOK(0x7CD810, YRHook_ExeRun, 0x9)
 {
     LogFmt("ExeRun: applying %u raw patches", kRawPatchCount);
+    InstallQuietPatches("exe-run");   // 游戏入口点：这里 gamemd.exe 一定已映射
     bool allOk = true;
     for (unsigned int i = 0; i < kRawPatchCount; ++i) {
         if (!WriteVerified(kRawPatches[i], "ExeRun"))
@@ -3176,13 +3581,13 @@ DEFINE_HOOK(0x552D60, YRHook_LoadScreenDraw, 0x5)
 // 两个入口(0x720BB0 Play / 0x720B20 Queue)都是 __thiscall 1 参 -> ret 4。
 DEFINE_HOOK(0x720BB0, YRHook_ThemePlay_Mute, 0x5)
 {
-    if (g_muteAll || (g_muteBeforeMatch && !(g_ctrl && g_ctrl->inMatch)))
+    if (g_muteAll || g_noSound || (g_muteBeforeMatch && !(g_ctrl && g_ctrl->inMatch)))
         return (DWORD)(uintptr_t)&Stub_Ret4;
     return 0;
 }
 DEFINE_HOOK(0x720B20, YRHook_ThemeQueue_Mute, 0x5)
 {
-    if (g_muteAll || (g_muteBeforeMatch && !(g_ctrl && g_ctrl->inMatch)))
+    if (g_muteAll || g_noSound || (g_muteBeforeMatch && !(g_ctrl && g_ctrl->inMatch)))
         return (DWORD)(uintptr_t)&Stub_Ret4;
     return 0;
 }
@@ -3191,6 +3596,7 @@ DEFINE_HOOK(0x720B20, YRHook_ThemeQueue_Mute, 0x5)
 DEFINE_HOOK(0x6BC0D7, YRHook_WinMain_LoadSettings, 0x5)
 {
     LogFmt("milestone: WinMain_LoadSettings reached");
+    InstallQuietPatches("load-settings");
     LoadSpawnConfig();
     EnsureCtrl();
     EnsureObs();
@@ -3209,7 +3615,8 @@ DWORD WINAPI WindowSweepThread(LPVOID)
     LogFmt("window: sweep thread running (headless=%d hideUntilMatch=%d)", g_cfg.Headless, g_hideUntilMatch);
     int sweeps = 0, hideTotal = 0;
     for (;;) {
-        Sleep(400);
+        bool const tight = (g_noWindow != 0) || (g_cfg.Headless != 0) || g_hideUntilMatch;
+        Sleep(tight ? 150 : 400);
         const bool inMatch = (g_ctrl && g_ctrl->inMatch != 0);
         if (g_cfg.Headless || (g_hideUntilMatch && !inMatch)) {
             const int n = HideAllOwnWindows();
@@ -3376,6 +3783,7 @@ DEFINE_HOOK(0x55DED5, YRHook_FrameStep_End, 0x6)
 DEFINE_HOOK(0x6BD7CB, YRHook_WinMain_InstallSpawn, 0x5)
 {
     LogFmt("milestone: WinMain_NoCDDecision reached (install point for spawn patches)");
+    InstallQuietPatches("ncd-decision");
 
     // 可选：开场 logo/Intro 跳过（此处才是配置已读到的时机；两个补丁分开开关便于定位）
     if (g_skipIntroBranch) {
@@ -3390,10 +3798,8 @@ DEFINE_HOOK(0x6BD7CB, YRHook_WinMain_InstallSpawn, 0x5)
     //   VocClass::VoicesEnabled (0x8464AC) —— 音效/语音总开关
     //   ThemeClass::ScoresPresen (0xA8EC74) —— 音乐总开关
     if (g_muteBeforeMatch || g_muteAll) {
-        g_voicesOrig = *reinterpret_cast<volatile unsigned char*>(0x8464ACu);
-        g_scoresOrig = *reinterpret_cast<volatile unsigned char*>(0xA8EC74u);
-        *reinterpret_cast<volatile unsigned char*>(0x8464ACu) = 0;
-        *reinterpret_cast<volatile unsigned char*>(0xA8EC74u) = 0;
+        // 原值已在 SyringeHandshake（进程启动）抓过并置零，这里只是再确认一次（幂等）
+        SaveAndZeroMasterSwitches("install");
         LogFmt("audio: muted%s (orig voices=%d scores=%d)", g_muteAll ? " for good (MuteAll)" : " before match",
                (int)g_voicesOrig, (int)g_scoresOrig);
     }
