@@ -118,6 +118,7 @@ plan 点名的两个风险（撕裂、串局）都已消除，差异只在传输
 - 日志：`nowindow: IAT patched CreateWindowExA=1 ShowWindow=1 SetWindowPos=1 SetWindowLongA=1 (exe-run)`、`nowindow: ShowWindow(cmd=1) -> SW_HIDE`、`nosound: DirectSoundCreate blocked -> DSERR_NODRIVER`；
 - 对局照常：进局 ≈8s，帧 8280→24361（3s 内 +16081），`canplace` 等既有功能不受影响；
 - 对照（同一份 DLL，`NoWindow=0 NoSound=0`）：窗口在 t≈0.7s 起可见、进局时 `audio: restored after match start` ⇒ 开关是活的，正常带画面/带声音的运行不受影响。
+- **MO 活目录**（`E:\Mental Omega`，`RA_r.ini` 加 `NoWindow=1 NoSound=1`）：31 次采样 **0 次可见**、进局 6.1s；日志 `nowindow: ShowWindow(cmd=1) -> SW_HIDE`、`nosound: DirectSoundCreate blocked -> DSERR_NODRIVER`、`audio: muted for good (MuteAll)`、`layout v8`；帧照常推进。
 
 
 ## 运行与清理约定
