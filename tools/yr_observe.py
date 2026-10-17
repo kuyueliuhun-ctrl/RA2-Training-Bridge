@@ -107,8 +107,8 @@ SUPER_CAP = 128
 ENT = ["id", "whatami", "type_hash", "house", "x", "y", "z", "health", "mission", "is_building",
        "target_id", "relation", "alive", "controllable", "visible", "veterancy_x100",
        "passengers", "max_passengers", "cap_flags",
-       # v10（R8）：采矿车/运输货量（-1 = 读不到，0 = 空/不适用）
-       "cargo", "cargo_cap"]
+       # v10（R8）：载货量（价值口径）与上限（价值 / 数量两种口径）
+       "cargo", "cargo_cap", "cargo_units_cap"]
 MAX_ENT = 16384
 
 # ---- 地形区（v6）----
@@ -233,6 +233,9 @@ def ore(p, want_grid=True, tries=300):
             break
         time.sleep(0.0005)
     out = dict(zip(ORE_HDR, b))
+    # v10（R8）：预留字段的实际用途（索引不变，只是给了名字）
+    out["ore_pass"] = out.pop("ore_reserved0", 0)      # 扫描轮次（每扫完一遍 +1）
+    out["ore_done_frame"] = out.pop("ore_reserved1", -1)  # 上一遍扫完时的帧
     if not want_grid:
         return out
     n = max(0, min(out["ore_cells"], ORE_CAP))

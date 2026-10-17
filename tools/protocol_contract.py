@@ -16,10 +16,10 @@ import yr_observe as y   # noqa: E402
 EXPECT = {
     "MAGIC": 0x4F724152,
     "VERSION": 10,
-    "SIZE": 3509960,          # == 游戏侧 sizeof(ObsBlock)（v10 = v9 + 模式 + 矿格段）
-    "PLACE_OFF": 2719216,     # 放置查询段起始（v10 头部 +4，整体后移）
-    "BUILD_OFF": 2981424,     # v9：建造可用性段起始（紧跟放置掩码）
-    "LIVE_MIRROR_OFF": 2985584,   # v9：停更镜像（主 seqlock 之外写）
+    "SIZE": 3575496,          # == 游戏侧 sizeof(ObsBlock)（v10 = v9 + 模式 + 矿格段）
+    "PLACE_OFF": 2784752,     # 放置查询段起始（v10 头部 +4，整体后移）
+    "BUILD_OFF": 3046960,     # v9：建造可用性段起始（紧跟放置掩码）
+    "LIVE_MIRROR_OFF": 3051120,   # v9：停更镜像（主 seqlock 之外写）
     "len(PLACE_HDR)": 16,
     "PLACE_MASK_CAP": 262144,
     "len(BUILD_HDR)": 16,
@@ -30,17 +30,17 @@ EXPECT = {
     "MAX_TYPE": 2048,
     "MAX_ENT": 16384,
     "len(TYPE)": 8,
-    "len(ENT)": 21,       # v10（R8）：+ cargo / cargo_cap
+    "len(ENT)": 22,       # v10（R8）：+ cargo / cargo_cap / cargo_units_cap
     "TERR_DICT_SIZE": 36,
     "len(TERR_HDR)": 14,
-    "SIZE_BASE": 1622440,
+    "SIZE_BASE": 1687976,
     "len(HEADER)": 25,   # v10（R7）：+ mode
     "len(HOUSE)": 10,
     "MAX_HOUSE": 8,
     "LIVE_SIZE": 72,          # v9（R5）：独立存活段
     "LIVE_MAGIC": 0x4C724152,
-    "ORE_OFF": 2985608,           # v10（R8）：矿格段（独立 seqlock）
-    "ORE_CELL_OFF": 2985672,
+    "ORE_OFF": 3051144,           # v10（R8）：矿格段（独立 seqlock）
+    "ORE_CELL_OFF": 3051208,
     "ORE_CAP": 262144,
     "len(ORE_HDR)": 16,
 }

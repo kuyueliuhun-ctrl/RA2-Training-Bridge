@@ -30,6 +30,7 @@
 #include <ScenarioClass.h>
 #include <RulesClass.h>
 #include <HouseClass.h>
+#include <TiberiumClass.h>   // v10（R8）：cargo_cap 的价值口径换算需要 TiberiumClass::Value
 #include <MPGameModeClass.h>
 #include <WWMouseClass.h>
 #include <MapClass.h>
@@ -731,8 +732,9 @@ struct ObsEntity
     long max_passengers; // 类型载员位（0 = 不可载员）
     long cap_flags;      // 位域：b0 工程师 b1 可展开 b2 可载员
     // ---- v10（R8）：采矿车/运输的货量 ----
-    long cargo;          // 当前载货量（采矿车 = 矿石价值；非采矿单位 = 0；读不到 = -1）
-    long cargo_cap;      // 载货上限（引擎口径；0 = 不适用，-1 = 读不到）
+    long cargo;             // 当前载货量 = StorageClass::GetTotalValue()，**价值口径**（0 = 空/不适用）
+    long cargo_cap;         // 载货上限，**价值口径** = Storage x TiberiumClass::Value（与 cargo 同量纲）
+    long cargo_units_cap;   // 载货上限的**数量口径**（TechnoTypeClass::Storage 原值，如采矿车 20）
 };
 
 // ---- 生产队列 / 支援技能（v7）----------------------------------------------------------
@@ -3265,8 +3267,22 @@ void WriteObs()
             int const val = reinterpret_cast<int(__thiscall*)(void const*)>(0x6C9600u)(&st);
             float const amt = reinterpret_cast<float(__thiscall*)(void const*)>(0x6C9650u)(&st);
             e.cargo = (long)val;
-            // 载货上限：引擎没给直接字段，用类型自带的 Storage 容量（若有）或 0
-            e.cargo_cap = 0;
+            // 载货上限：TechnoTypeClass::Storage（INI 的 Storage= 键，yrpp/TechnoTypeClass.h:381）是**数量**口径，
+            // 而 e.cargo 是 StorageClass::GetTotalValue() 的**价值**口径（实测 Chrono Miner：cap=20，cargo 却能到 500）。
+            // 两者量纲不同会误导训练侧（看着像「超上限」）。这里统一成**价值口径**：
+            //   cargo_cap_value = Storage × TiberiumClass::Value
+            // 同时保留原始数量口径到 cargo_units_cap，供需要数量的调用方使用。
+            long const unitsCap = (long)pType->Storage;
+            // 单价：矿种 0 的 TiberiumClass::Value（Phobos 同款用法 TiberiumClass::Array[idx]->Value）。
+            // 只用于把「数量上限」换算成「价值上限」；不同矿种单价不同时会有偏差，属已知近似。
+            long unitValue = 0;
+            if (TiberiumClass::Array.Count > 0) {
+                TiberiumClass* const pTib = TiberiumClass::Array.GetItem(0);
+                if (pTib) unitValue = (long)pTib->Value;
+            }
+            // cargo_cap 统一成**价值口径**（与 cargo 同量纲）；数量口径放 cargo_units_cap。
+            e.cargo_cap = (unitValue > 0) ? (unitsCap * unitValue) : unitsCap;
+            e.cargo_units_cap = unitsCap;
             (void)amt;
         }
         ++n;
@@ -3334,6 +3350,11 @@ static long g_orePerFrame = 4096;   // OrePerFrame（每帧评估多少格；cla
 static long g_oreMatch = -1;        // 当前 ore 段对应的 match_id
 static long g_oreIdx   = 0;         // 增量游标（格阵行优先下标）
 static bool g_oreFull  = false;     // 本轮是否已做过全量
+// OrePeriod（v10，R8）：扫完一遍后隔多少帧重扫一遍。矿会被挖走，只靠换局重扫跟不上；
+// 5110 格按 4096 格/帧算只要 2 帧，周期重扫很便宜。0 = 只在换局时扫（旧行为）。
+static long g_orePeriod = 300;
+static long g_oreDoneFrame = -1;    // 上一遍扫完时的帧（用于判断是否该重扫）
+static long g_orePass = 0;          // 扫描轮次（写入 ore_reserved0，读侧可据此判新旧）
 
 static void OreReset(char const* why)
 {
@@ -3370,6 +3391,17 @@ static void OreTick()
         g_obs->ore_riched = 0;
         LogFmt("ore: new scan %ldx%ld cells=%ld match=%ld truncated=%ld",
                w, h, g_obs->ore_cells, mid, g_obs->ore_truncated);
+    }
+
+    // v10（R8）：周期重扫 —— 矿会被挖走，只靠换局重扫跟不上。扫完一遍后隔 OrePeriod 帧再来一遍。
+    if (g_oreFull && g_orePeriod > 0 && g_oreDoneFrame >= 0
+        && (frame - g_oreDoneFrame) >= g_orePeriod) {
+        g_oreIdx = 0;
+        g_oreFull = false;
+        g_oreDoneFrame = -1;
+        g_obs->ore_total = 0;      // 新一轮重新累计（否则会一直加上去）
+        g_obs->ore_riched = 0;
+        LogFmt("ore: periodic rescan (every %ld frames, pass=%ld)", g_orePeriod, g_orePass + 1);
     }
 
     long const total = g_obs->ore_cells;
@@ -3417,8 +3449,14 @@ static void OreTick()
     g_oreIdx = to;
     if (!g_oreFull && g_oreIdx >= total) {
         g_oreFull = true;
-        LogFmt("ore: scan done cells=%ld riched=%ld total_value=%ld",
-               total, g_obs->ore_riched, g_obs->ore_total);
+        g_oreDoneFrame = frame;
+        ++g_orePass;
+        // 用预留字段暴露轮次与完成帧（不改布局）：reserved0 = pass，reserved1 = done_frame。
+        // 读侧可比对 pass 判断是不是新的一轮；pass 变大而 ore_total 还是 0 说明新轮刚开始。
+        g_obs->ore_reserved[0] = g_orePass;
+        g_obs->ore_reserved[1] = g_oreDoneFrame;
+        LogFmt("ore: scan done pass=%ld cells=%ld riched=%ld total_value=%ld",
+               g_orePass, total, g_obs->ore_riched, g_obs->ore_total);
     }
 }
 // ---- 类型查找（按名称 hash，覆盖建筑/载具/步兵/空军）----------------------------------
@@ -4365,6 +4403,9 @@ void LoadSpawnConfig()
         g_orePerFrame       = ini->ReadInteger(S, "OrePerFrame", 4096);  // v10：矿格每帧评估格数
         if (g_orePerFrame < 64)    g_orePerFrame = 64;
         if (g_orePerFrame > 65536) g_orePerFrame = 65536;
+        g_orePeriod         = ini->ReadInteger(S, "OrePeriod", 300);     // v10：扫完一遍后隔多少帧重扫（0 = 不重扫）
+        if (g_orePeriod < 0)     g_orePeriod = 0;
+        if (g_orePeriod > 100000) g_orePeriod = 100000;
         g_buildScan         = ini->ReadInteger(S, "BuildScan", 1);     // 0 = 关闭 canbuild 查询
         g_buildPerFrame     = ini->ReadInteger(S, "BuildScanPerFrame", 32);
         if (g_buildPerFrame < kBuildPerFrameMin) g_buildPerFrame = kBuildPerFrameMin;

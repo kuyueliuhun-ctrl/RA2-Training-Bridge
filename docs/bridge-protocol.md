@@ -17,7 +17,7 @@
 
 ## 2. obs v10 段布局（**权威**）
 
-- `magic = 0x4F724152`（"RArO" 小端）；`version = 10`；`sizeof(ObsBlock) = 3509960` 字节（v6 地形区、v7 生产/支援技能、v8 建筑放置查询、v9 建造可用性段 + 停更镜像、**v10 模式 + 矿格储量 + 载货量**）。
+- `magic = 0x4F724152`（"RArO" 小端）；`version = 10`；`sizeof(ObsBlock) = 3575496` 字节（v6 地形区、v7 生产/支援技能、v8 建筑放置查询、v9 建造可用性段 + 停更镜像、**v10 模式 + 矿格储量 + 载货量**）。
 - 全部字段 4 字节；字符串为定长 ASCII（含 NUL 填充）。段 = 结构体**原样**平铺，无对齐空洞（x86/4 字节对齐）。
 
 ### 2.1 头部（`HEADER`，100 B）
@@ -98,8 +98,10 @@
 | 64 | passengers | 当前载员数 |
 | 68 | max_passengers | 类型载员位 |
 | 72 | cap_flags | 位域：b0 工程师 b1 可展开 b2 可载员（与类型目录 flags 同义） |
-| 76 | cargo | **v10（R8）** 载货**价值**（`TechnoClass::Tiberium` 是 `StorageClass`，取 `GetTotalValue()` @0x6C9600）；0 = 空 / 非采矿单位；−1 = 读不到 |
-| 80 | cargo_cap | **v10（R8）** 载货上限；引擎无直接字段，当前恒 0（读侧要上限请用类型侧载货能力） |
+| 76 | cargo | **v10（R8）** 载货**价值** = `StorageClass::GetTotalValue()` @0x6C9600（`TechnoClass::Tiberium`）；0 = 空 / 非采矿单位 |
+| 80 | cargo_cap | **v10（R8）** 载货上限，**价值口径** = `Storage × TiberiumClass::Value`（与 `cargo` 同量纲，实测 `20×25=500`） |
+| 84 | cargo_units_cap | **v10（R8）** 载货上限，**数量口径** = `TechnoTypeClass::Storage`（实测采矿车 20）|
+
 
 **暂缺字段**：`group`（编组号 0-9）。本版 YRpp 未声明对应成员，需要先从引擎反推偏移（P2 未做，改列 **P3**）；
 在此之前「编组」只能通过 ctrl 下发 `assign_group`，读侧拿不到当前编组。
@@ -423,7 +425,9 @@ use b                        # seq 稳定且为偶 → 一致快照
 | 32 | ore_truncated | 1 = 地图超 `512×512`，只写了前 `ore_cells` 格 |
 | 36 | ore_total | **全图矿价值合计**（可直接当资源量） |
 | 40 | ore_riched | **有矿的格数** |
-| 44..60 | ore_reserved[5] | 预留（读侧按 16×long 解析） |
+| 44 | ore_reserved[0] | 实际用途：扫描**轮次** `ore_pass`（每扫完一遍 +1；周期重扫开启后持续增长） |
+| 48 | ore_reserved[1] | 实际用途：上一遍扫完时的**帧号** `ore_done_frame` |
+| 52..60 | ore_reserved[2..4] | 预留 |
 
 **逐格数据**：`ore_cell_value[262144]`，**u16/格**（偏移 2,985,672），行优先，`i = (y-origin_y)*width + (x-origin_x)`。
 
@@ -458,6 +462,7 @@ use b                        # seq 稳定且为偶 → 一致快照
 | `BuildScan` | 1 | 建造可用性查询开关：0 = 关（canbuild 直接回 -33） |
 | `BuildScanPerFrame` | 32 | canbuild 全表扫描每帧评估类型数（clamp 1..1024） |
 | `OrePerFrame` | 4096 | **v10（R8）** 矿格扫描每帧评估格数（clamp 64..65536）；越小单帧越轻、扫完越慢 |
+| `OrePeriod` | 300 | **v10（R8）** 扫完一遍后隔多少帧重扫（0 = 只在换局扫）。矿会被挖走，值越大矿量越滞后 |
 | `ProduceStep` | **2** | produce 执行到哪一步：1 只排产 / **2 +主工厂与队列（默认）** / 3 +`Unsuspend`（**危险，会崩**）。见 `docs/produce-crash.md` |
 | `ProducePrecheck` | 0 | produce 前是否做一次 `CanBuild` 前置查询（只为把答案记进 `pre_state`）；**不是安全开关**，见 §2.7 |
 | `NoWindow` | 1 | 关窗口（IAT 打补丁，`ShowWindow`/`CreateWindowExA`） |
@@ -468,7 +473,7 @@ use b                        # seq 稳定且为偶 → 一致快照
 - 布局版本写在头部 `version`。**读侧遇到非本版本直接报错**（`tools/yr_observe.py` 会打印期望/实际版本），不猜布局。
 - 旧版历史：v3 = 全知版（实体 200、类型 512、无新字段）；v4 = 同布局 + 可见性过滤；v5 = 类型 2048 + 名称/属性、实体 16384 容量、8 个新实体字段；v6 = v5 + 地形区（§2.6）；v7 = v6 + 生产队列/支援技能（§2.7）；v8 = v7 + 建筑放置查询段（§2.9）。
 - v9（2026-10-18）：v8 + 建造可用性段（§2.10）+ 停更镜像（§2.11）+ 类型目录每项 48 → **120 B**（加 `ini_id`/`name_len`/`ini_name`，需求 R6）。`sizeof = 2854532`。
-- **本文件即 v10**（2026-10-18）：v9 + 头部 `mode`（§2.1，需求 R7）+ 矿格储量段（§2.12，偏移 2,985,608，需求 R8）+ 实体 `cargo`/`cargo_cap`（§2.4）。`sizeof(ObsBlock) = 3509960`。
+- **本文件即 v10**（2026-10-18）：v9 + 头部 `mode`（§2.1，需求 R7）+ 矿格储量段（§2.12，偏移 2,985,608，需求 R8）+ 实体 `cargo`/`cargo_cap`/`cargo_units_cap`（§2.4）。`sizeof(ObsBlock) = 3575496`（实体 +1 字段使后面整体后移 65536：`PLACE_OFF 2784752` / `BUILD_OFF 3046960` / `LIVE_MIRROR_OFF 3051120` / `ORE_OFF 3051144`）。
   - 偏移连带变化：`PLACE_OFF` 2,588,140 → **2,719,216**；`BUILD_OFF` 2,850,348 → **2,981,424**；`LIVE_MIRROR_OFF` 2,854,508 → **2,985,584**（头部 +4 字节把后面整体推后）。
 - 另有**独立存活段**（§2.11，`Local\RA_r_live_<hash>`，72 B，v1）：与主段解耦，`Obs=0` 时也存在。
 - **v7 之后的行为变更（不改布局）**：局身份检测改为「引擎 `StartScenario` 入口运行时钩子 + 帧边界场景键」双源（§2.8）——MO/Ares 开局路径下 `in_match`/`match_id` 不再是 0。**布局未变**，读侧无需改动。
