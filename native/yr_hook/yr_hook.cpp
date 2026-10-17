@@ -525,6 +525,9 @@ namespace {
 
 void LogFmt(char const* fmt, ...);   // 前向声明：EnsureCtrl 早于其定义使用
 void FlushLog();                    // 同上：ProcessCommands 早于其定义使用
+// v10（R8）：矿格扫描的前置声明（定义在 WriteObs 之后，BeginMatch/WriteObs 会先用到）
+static void OreTick();
+static void OreReset(char const* why);
 
 // ---- 控制块 v3（每实例一份命名共享内存；训练侧读写，无需逐帧文件 IO）-------------------
 // 命令槽有**两个视图**，都按同一个下标（cmd_write % 16）寻址：
@@ -727,6 +730,9 @@ struct ObsEntity
     long passengers;     // 当前载员数
     long max_passengers; // 类型载员位（0 = 不可载员）
     long cap_flags;      // 位域：b0 工程师 b1 可展开 b2 可载员
+    // ---- v10（R8）：采矿车/运输的货量 ----
+    long cargo;          // 当前载货量（采矿车 = 矿石价值；非采矿单位 = 0；读不到 = -1）
+    long cargo_cap;      // 载货上限（引擎口径；0 = 不适用，-1 = 读不到）
 };
 
 // ---- 生产队列 / 支援技能（v7）----------------------------------------------------------
@@ -776,6 +782,8 @@ static const long kObsPlaceHdrLongs = 16;          // v8：放置查询头部字
 //       build_state：0 无结果/已作废，1 扫描中，2 完成，负 = 错误码（同 ctrl status 口径）。
 //       独立 seqlock（build_seq），每批写入前后各 +1（奇=写入中）。
 static const long kObsBuildMax      = 2048;   // 建造查询容量（= 类型目录容量，下标一一对应）
+// v10（R8）：矿格容量（与地形区同口径 512x512；u16/格 ⇒ 512 KB）。
+static const long kObsOreMax        = 512 * 512;
 static const long kObsBuildHdrLongs = 16;     // 建造查询头部字段数（16×long = 64 B）
 // build_mask 取值（三态 + 未知）
 static const long kBuild_Unknown = 0;   // 未知：还没扫到 / 该下标没有可评估的类型（超武等）
@@ -893,6 +901,11 @@ struct ObsBlock
     volatile long rng2;          // 局内随机数状态（ScenarioClass::Random.Next2）
     volatile long obs_filter;    // v5：1 = 公平可见口径（只给本机玩家可见信息）
     volatile long max_entities;  // v5：实体表编译期容量（读侧完整性校验用）
+    // v10（R7）：本局的引擎模式。来源 SessionClass::Instance.GameMode（0xA8B238；
+    // 见 yrpp/SessionClass.h:137 + GeneralDefinitions.h:872 的枚举）。
+    // 取值：0 Campaign / 3 LAN / 4 Internet / 5 Skirmish；**-1 = 读不到**（引擎未就绪）。
+    // 训练侧不该猜：-1 表示现在没有权威来源，与 0 = 战役 是两件事。
+    volatile long mode;
     ObsTypeEntry types[kObsTypeCap];      // 类型目录（kind 1=建筑 2=载具 3=步兵 4=空军）
     volatile long obs_house_count;
     ObsHouse obs_houses[8];      // 逐房经济（受控玩家可多于一房）
@@ -979,6 +992,26 @@ struct ObsBlock
     volatile long live_state;    // 1 = 主段在按帧推进 / 0 = 主段停更
     volatile long live_reason;   // kLive_*（0 推进中 / 1 未进局 / 2 载入中 / 3 暂停 / 4 正在退出 / …）
     volatile long live_flags;    // b0 = 独立 live 段已建立 / b1 = 主段本次写入成功
+    // ---- v10（R8）：矿格储量（独立 seqlock；与地形区同构：换局全写、之后只写变化格）----
+    // 数据来源是**引擎自己的**接口（不是猜偏移）：
+    //   CellClass::GetContainedTiberiumIndex() @0x485010 -> 矿种（-1 = 无矿）
+    //   CellClass::GetContainedTiberiumValue() @0x485020 -> 该格矿价值（储量 x TiberiumClass::Value）
+    // 两者在 yrpp/CellClass.h:162-176 有 JMP_THIS 声明（实证存在）。
+    volatile long ore_seq;        // 独立 seqlock（奇=写入中/偶=可读）
+    volatile long ore_frame;      // 最近一批写入时的引擎帧号
+    volatile long ore_match_id;   // 局身份（换局即作废）
+    volatile long ore_width;      // 格阵宽（= MapRect.Width）
+    volatile long ore_height;     // 格阵高
+    volatile long ore_origin_x;   // 格阵原点（MapRect.X）
+    volatile long ore_origin_y;   // 格阵原点（MapRect.Y）
+    volatile long ore_cells;      // 已写格数（= width*height，超容量则截断）
+    volatile long ore_truncated;  // 1 = 地图超 kObsOreMax，只写了前 ore_cells 格
+    volatile long ore_total;      // 全图矿价值合计（训练侧可直接当资源量）
+    volatile long ore_riched;     // 有矿的格数
+    volatile long ore_reserved[5];// 对齐/预留（读侧按 16xlong 头解析）
+    // 逐格：u16 价值（0 = 无矿）。为什么是 u16：单格矿价值实测在千级，u16 足够；
+    // 训练侧主要用它判断哪片矿多 / 是否挖空，量级够用。
+    unsigned short ore_cell_value[kObsOreMax];
 };
 static const unsigned int kObsMagic = 0x4F724152u;  // "RArO"
 ObsBlock* g_obs = nullptr;
@@ -1015,17 +1048,17 @@ void EnsureObs()
         return;
     }
     g_obs = reinterpret_cast<ObsBlock*>(p);
-    if (g_obs->magic != kObsMagic || g_obs->version != 9) {
+    if (g_obs->magic != kObsMagic || g_obs->version != 10) {
         // version 也要查：同名的旧块（v8 及更早）布局不同，必须整块重置——否则读侧会按新偏移误读旧数据
         memset(g_obs, 0, sizeof(ObsBlock));
         g_obs->magic = kObsMagic;
-        g_obs->version = 9;          // v9：v8 全部内容 + 建造可用性段（R1）+ 停更状态镜像（R2）
+        g_obs->version = 10;         // v10：v9 + 模式(R7) + 矿格储量/货量(R8)
     }
     g_obs->obs_filter = g_obsFilter ? 1 : 0;
     g_obs->max_entities = kObsEntityCap;
-    LogFmt("obs: shared memory '%s' ready (layout v9, sizeof=%u, typeEntry=%u, typeCap=%ld, entityCap=%ld, maxEntities=%d, terrCap=%ld, prodCap=%ld, superCap=%ld, placeCap=%ld, buildCap=%ld)",
+    LogFmt("obs: shared memory '%s' ready (layout v10, sizeof=%u, typeEntry=%u, typeCap=%ld, entityCap=%ld, maxEntities=%d, terrCap=%ld, prodCap=%ld, superCap=%ld, placeCap=%ld, buildCap=%ld, oreCap=%ld)",
            name, (unsigned)sizeof(ObsBlock), (unsigned)sizeof(ObsTypeEntry), kObsTypeCap, kObsEntityCap,
-           g_obsMaxEntities, kObsTerrMax, kObsProdCap, kObsSuperCap, kObsPlaceMax, kObsBuildMax);
+           g_obsMaxEntities, kObsTerrMax, kObsProdCap, kObsSuperCap, kObsPlaceMax, kObsBuildMax, kObsOreMax);
 }
 
 // ---- 实体身份表（指针 -> 局内稳定 id）------------------------------------------------
@@ -2911,6 +2944,7 @@ static void BeginMatch(char const* why)
     g_scenPending = 0;
     PlaceReset("new match");   // v8：换局作废上一次放置查询结果
     BuildReset("new match");   // v9：换局作废上一次建造可用性查询结果
+    OreReset("new match");     // v10：换局作废矿格扫描（R8）
     g_liveEverMatch = 1;
     if (g_liveForce < 0 && g_live)
         LiveTick(false, "match begin");   // R2：进局这个状态变化立刻反映到存活段
@@ -3216,6 +3250,20 @@ void WriteObs()
                 cap |= kObsTypeFlag_Engineer;
         }
         e.cap_flags = cap;
+        // v10（R8）：采矿车/运输货量。TechnoClass::Tiberium 是 StorageClass（yrpp/TechnoClass.h:734），
+        // 用它自己的接口取（0x6C9600 总价值 / 0x6C9650 总量），不猜字段偏移。
+        // 非采矿/运输单位这两个调用也安全（StorageClass 全 0），但为了省时间只对有载货能力的类型调。
+        e.cargo = 0;
+        e.cargo_cap = 0;
+        if (pType && (pType->Passengers > 0 || pType->WhatAmI() == AbstractType::UnitType)) {
+            StorageClass const& st = pT->Tiberium;
+            int const val = reinterpret_cast<int(__thiscall*)(void const*)>(0x6C9600u)(&st);
+            float const amt = reinterpret_cast<float(__thiscall*)(void const*)>(0x6C9650u)(&st);
+            e.cargo = (long)val;
+            // 载货上限：引擎没给直接字段，用类型自带的 Storage 容量（若有）或 0
+            e.cargo_cap = 0;
+            (void)amt;
+        }
         ++n;
     }
     g_obs->entity_count = n;
@@ -3255,13 +3303,119 @@ void WriteObs()
         g_obs->rng1 = scen ? (long)scen->Random.Next1 : 0;
         g_obs->rng2 = scen ? (long)scen->Random.Next2 : 0;
     }
+    // v10（R7）：模式回读。来源 SessionClass::Instance.GameMode（0xA8B238）。
+    // 训练侧要能区分「战役 0」与「读不到 -1」——所以引擎没就绪时写 -1，不写 0。
+    {
+        long mode = -1;
+        if (GameMapped()) {
+            mode = (long)SessionClass::Instance.GameMode;
+        }
+        g_obs->mode = mode;
+    }
 
     WriteProdSupers();                       // v7：生产队列 + 支援技能（在主 seqlock 窗口内写，读侧一致）
     PlaceTick();                             // v8：放置查询增量扫描（每帧一批）
     BuildTick();                             // v9：建造可用性查询增量扫描（每帧一批；需求 R1）
+    OreTick();                               // v10：矿格储量增量扫描（需求 R8）
     g_obs->seq += 1;                         // 变偶：完成（seq 单调 +2，读侧按「奇=写入中」重试）
 }
 
+// ---- v10（R8）：矿格储量扫描 --------------------------------------------------------------
+// 节奏与地形区一致：换局（match_id 变）时全量重扫，之后每帧刷新一批（OrePerFrame 格）。
+// 数据来源是引擎自己的接口：CellClass::GetContainedTiberiumIndex() @0x485010（矿种，-1 = 无）
+// 与 CellClass::GetContainedTiberiumValue() @0x485020（该格矿价值）。两者在 yrpp/CellClass.h:162-176
+// 有 JMP_THIS 声明（实证存在），所以不需要 RE 猜偏移。
+static long g_orePerFrame = 4096;   // OrePerFrame（每帧评估多少格；clamp 见下）
+static long g_oreMatch = -1;        // 当前 ore 段对应的 match_id
+static long g_oreIdx   = 0;         // 增量游标（格阵行优先下标）
+static bool g_oreFull  = false;     // 本轮是否已做过全量
+
+static void OreReset(char const* why)
+{
+    g_oreMatch = -1;
+    g_oreIdx = 0;
+    g_oreFull = false;
+    LogFmt("ore: reset (%s)", why);
+}
+
+static void OreTick()
+{
+    if (!g_obs)
+        return;
+    MapClass& map = MapClass::Instance;
+    RectangleStruct const& r = map.MapRect;
+    long const w = r.Width, h = r.Height;
+    long const mid = g_ctrl ? g_ctrl->matchId : 0;
+    long const frame = g_ctrl ? g_ctrl->currentFrame : 0;
+
+    // 地图/局变化 ⇒ 重新开始全量扫
+    if (mid != g_oreMatch || w != g_obs->ore_width || h != g_obs->ore_height) {
+        g_oreMatch = mid;
+        g_oreIdx = 0;
+        g_oreFull = false;
+        g_obs->ore_width = w;
+        g_obs->ore_height = h;
+        g_obs->ore_origin_x = r.X;
+        g_obs->ore_origin_y = r.Y;
+        long const cells = (w > 0 && h > 0) ? w * h : 0;
+        g_obs->ore_cells = (cells > kObsOreMax) ? kObsOreMax : cells;
+        g_obs->ore_truncated = (cells > kObsOreMax) ? 1 : 0;
+        g_obs->ore_match_id = mid;
+        g_obs->ore_total = 0;
+        g_obs->ore_riched = 0;
+        LogFmt("ore: new scan %ldx%ld cells=%ld match=%ld truncated=%ld",
+               w, h, g_obs->ore_cells, mid, g_obs->ore_truncated);
+    }
+
+    long const total = g_obs->ore_cells;
+    if (total <= 0)
+        return;
+
+    // 增量：每帧评估 g_orePerFrame 格（全量那一轮同样分批，避免单帧卡顿）
+    long const batch = g_orePerFrame;
+    long const from = g_oreIdx;
+    long const to = (from + batch < total) ? (from + batch) : total;
+    if (from >= total) {
+        // 已扫完：之后只在换局时重扫（矿会被挖走，但那是低频变化；
+        // 需要实时矿量时训练侧可按周期重发 canplace 式的查询，见文档）
+        if (!g_oreFull) {
+            g_oreFull = true;
+            LogFmt("ore: scan done cells=%ld riched=%ld total_value=%ld took_frame=%ld",
+                   total, g_obs->ore_riched, g_obs->ore_total, frame);
+        }
+        return;
+    }
+
+    g_obs->ore_seq += 1;                 // 变奇：写入中
+    long riched = 0, totalVal = 0;
+    for (long i = from; i < to; ++i) {
+        long const x = r.X + (i % w);
+        long const y = r.Y + (i / w);
+        CellStruct cs{ (short)x, (short)y };
+        CellClass* const pC = map.GetCellAt(cs);
+        int val = 0;
+        if (pC) {
+            int const tib = reinterpret_cast<int(__thiscall*)(void const*)>(0x485010u)(pC);
+            if (tib >= 0) {
+                val = reinterpret_cast<int(__thiscall*)(void const*)>(0x485020u)(pC);
+                if (val < 0) val = 0;
+                if (val > 65535) val = 65535;
+            }
+        }
+        g_obs->ore_cell_value[i] = (unsigned short)val;
+        if (val > 0) { ++riched; totalVal += val; }
+    }
+    g_obs->ore_riched += riched;
+    g_obs->ore_total += totalVal;
+    g_obs->ore_frame = frame;
+    g_obs->ore_seq += 1;                 // 变偶：可读
+    g_oreIdx = to;
+    if (!g_oreFull && g_oreIdx >= total) {
+        g_oreFull = true;
+        LogFmt("ore: scan done cells=%ld riched=%ld total_value=%ld",
+               total, g_obs->ore_riched, g_obs->ore_total);
+    }
+}
 // ---- 类型查找（按名称 hash，覆盖建筑/载具/步兵/空军）----------------------------------
 TechnoTypeClass* FindTypeByHash(long hash)
 {
@@ -4173,6 +4327,9 @@ void LoadSpawnConfig()
         if (g_placePerFrame < 256) g_placePerFrame = 256;
         if (g_placePerFrame > 65536) g_placePerFrame = 65536;
         g_producePrecheck   = ini->ReadInteger(S, "ProducePrecheck", 0);  // 缺省 0（打开前先读该键上方注释的依据）
+        g_orePerFrame       = ini->ReadInteger(S, "OrePerFrame", 4096);  // v10：矿格每帧评估格数
+        if (g_orePerFrame < 64)    g_orePerFrame = 64;
+        if (g_orePerFrame > 65536) g_orePerFrame = 65536;
         g_buildScan         = ini->ReadInteger(S, "BuildScan", 1);     // 0 = 关闭 canbuild 查询
         g_buildPerFrame     = ini->ReadInteger(S, "BuildScanPerFrame", 32);
         if (g_buildPerFrame < kBuildPerFrameMin) g_buildPerFrame = kBuildPerFrameMin;

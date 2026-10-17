@@ -156,6 +156,7 @@ class Bridge:
         self._cache_types(s["types"])
         ps = obs.prodsupers(self._obs[1], types=s["types"])
         out = {k: s[k] for k in obs.HEADER}
+        out["mode_name"] = s["mode_name"]        # v10（R7）：-1 = 读不到
         out["obs_houses"] = s["obs_houses"]
         out.update({"prod_count": ps["prod_count"], "super_count": ps["super_count"]})
         # v9：停更镜像（R2）+ 建造查询状态（R1）

@@ -78,11 +78,16 @@ k32.MapViewOfFile.restype = ctypes.c_void_p
 k32.MapViewOfFile.argtypes = [wt.HANDLE, wt.DWORD, wt.DWORD, wt.DWORD, ctypes.c_size_t]
 
 MAGIC = 0x4F724152
-VERSION = 9
+VERSION = 10
+# v10（R7）：引擎模式枚举（yrpp/GeneralDefinitions.h:872 的 GameMode）
+#   -1 = 读不到（引擎未就绪）；0 战役 / 3 LAN / 4 Internet / 5 遭遇战
+MODE_NAMES = {-1: "unavailable", 0: "campaign", 3: "lan", 4: "internet", 5: "skirmish"}
 HEADER = ["magic", "version", "seq", "frame", "match_id", "seed", "in_match", "player_index",
           "money", "power_output", "power_drain", "owned_units", "owned_buildings",
           "owned_infantry", "owned_aircraft", "owned_navy", "defeated", "houses", "entity_count",
-          "type_count", "rng1", "rng2", "obs_filter", "max_entities"]
+          "type_count", "rng1", "rng2", "obs_filter", "max_entities",
+          # v10（R7）：本局引擎模式。-1 = 读不到（不要与 0 = 战役 混淆）
+          "mode"]
 # 类型目录条目（v9 = 8×long + name[64] + ini_name[24] = 120 B）
 #   hash    Fnv1a(显示名)；kind 1 建筑 2 载具 3 步兵 4 飞行器 5 超武
 #   ini_id  类别内下标（= rules(md).ini 列表次序，地图/存档数字 id 同源）—— R6
@@ -101,7 +106,9 @@ SUPER = ["house", "type_hash", "ready", "charge_left", "recharge_time", "flags"]
 SUPER_CAP = 128
 ENT = ["id", "whatami", "type_hash", "house", "x", "y", "z", "health", "mission", "is_building",
        "target_id", "relation", "alive", "controllable", "visible", "veterancy_x100",
-       "passengers", "max_passengers", "cap_flags"]
+       "passengers", "max_passengers", "cap_flags",
+       # v10（R8）：采矿车/运输货量（-1 = 读不到，0 = 空/不适用）
+       "cargo", "cargo_cap"]
 MAX_ENT = 16384
 
 # ---- 地形区（v6）----
@@ -194,7 +201,51 @@ BUILD_REASON = {0: "none", 1: "no_producer_building", 2: "insufficient_funds",
 # （Local\\RA_r_live_<hash>，见下面的 LIVE_* / attach_live / alive_report）。
 LIVE_MIRROR = ["live_seq", "live_writer", "live_tick", "live_state", "live_reason", "live_flags"]
 LIVE_MIRROR_OFF = BUILD_REASON_OFF + BUILD_CAP
-SIZE = LIVE_MIRROR_OFF + 4 * len(LIVE_MIRROR)   # == 游戏侧 sizeof(ObsBlock)
+
+# ---- 矿格储量（v10，需求 R8）：独立 seqlock；u16/格 ----
+# 数据来源是引擎自己的 CellClass 接口：0x485010 矿种 / 0x485020 该格矿价值。
+ORE_HDR = ["ore_seq", "ore_frame", "ore_match_id", "ore_width", "ore_height", "ore_origin_x",
+           "ore_origin_y", "ore_cells", "ore_truncated", "ore_total", "ore_riched",
+           "ore_reserved0", "ore_reserved1", "ore_reserved2", "ore_reserved3", "ore_reserved4"]
+ORE_HDR_SIZE = 4 * len(ORE_HDR)
+ORE_CAP = 512 * 512
+ORE_OFF = LIVE_MIRROR_OFF + 4 * len(LIVE_MIRROR)
+ORE_CELL_OFF = ORE_OFF + ORE_HDR_SIZE
+FMT_ORE_HDR = "<%dI" % len(ORE_HDR)
+SIZE = ORE_CELL_OFF + 2 * ORE_CAP            # == 游戏侧 sizeof(ObsBlock)
+
+
+# ---- 矿格储量（v10，需求 R8）----
+def ore(p, want_grid=True, tries=300):
+    """读矿格段。返回 dict：头部字段 + （want_grid 时）mask(bytes, u16/格) 与 riched_cells 列表。
+
+    语义：ore_cell_value[i] = 该格矿**价值**（引擎 CellClass::GetContainedTiberiumValue 的口径，
+    已压到 u16）；0 = 无矿。价值 / TiberiumClass::Value = 矿石「数量」，训练侧若要数量需除一下。
+    """
+    a = b = None
+    base = ORE_OFF
+    for _ in range(tries):
+        a = struct.unpack(FMT_ORE_HDR, ctypes.string_at(p + base, ORE_HDR_SIZE))
+        if a[0] & 1:
+            time.sleep(0.0005); continue
+        b = struct.unpack(FMT_ORE_HDR, ctypes.string_at(p + base, ORE_HDR_SIZE))
+        if a[0] == b[0]:
+            break
+        time.sleep(0.0005)
+    out = dict(zip(ORE_HDR, b))
+    if not want_grid:
+        return out
+    n = max(0, min(out["ore_cells"], ORE_CAP))
+    raw = ctypes.string_at(p + ORE_CELL_OFF, 2 * ORE_CAP)
+    grid = struct.unpack("%dH" % n, raw[: 2 * n]) if n else ()
+    out["mask"] = struct.pack("%dH" % n, *grid) if n else b""
+    out["value"] = list(grid)
+    w = out["ore_width"] or 1
+    out["riched_cells"] = [
+        (out["ore_origin_x"] + (i % w), out["ore_origin_y"] + (i // w), grid[i])
+        for i in range(n) if grid[i] > 0
+    ]
+    return out
 
 # ---- 独立存活段（v9，需求 R5）：72 B，进程启动就建，每帧都写 ----
 LIVE_MAGIC = 0x4C724152
@@ -570,6 +621,8 @@ def snapshot(p, tries=300):
     hdr["obs_houses"] = houses
     hdr["types"] = types
     hdr["entities"] = ents
+    # v10（R7）：模式名（-1 = 读不到，不要当成战役）
+    hdr["mode_name"] = MODE_NAMES.get(hdr.get("mode"), "unknown")
     return hdr
 
 
@@ -794,6 +847,8 @@ def main():
                     help="建造可用性段（v9 / R1）：状态/进度/可造计数（+ --canbuild-all 打全表三态）")
     ap.add_argument("--canbuild-type", type=str, default="", help="单条建造裁定（按类型名或 INI 段名）")
     ap.add_argument("--canbuild-all", action="store_true", help="打印整个类型目录的建造裁定（只列已评估的）")
+    ap.add_argument("--ore", action="store_true", help="矿格储量段（v10 / R8）：格数/有矿格数/总价值（+ --ore-cells 列矿格）")
+    ap.add_argument("--ore-cells", type=int, default=0, help="列前 N 个矿格 (x,y,value)")
     ns = ap.parse_args()
 
     # --live 先处理：它读的是独立的小段，主段版本不符/不可用时照样有效（R5 的意义所在）
@@ -904,6 +959,17 @@ def main():
             out["entries"] = [r for r in rows if r["level"] != 0]
             out["entries_unknown"] = [r for r in rows if r["level"] == 0][:10]
         print(json.dumps(out, ensure_ascii=False, indent=1))
+        return 0
+
+    if ns.ore:
+        o = ore(p, want_grid=bool(ns.ore_cells))
+        if not ns.ore_cells:
+            o.pop("value", None)
+        elif ns.ore_cells > 0:
+            o["riched_cells"] = o.get("riched_cells", [])[:ns.ore_cells]
+            o.pop("value", None)
+        o.pop("mask", None)
+        print(json.dumps(o, ensure_ascii=False, indent=1))
         return 0
 
     want_terrain = bool(ns.terrain or ns.terrain_kinds or ns.terrain_cell or ns.terrain_box
