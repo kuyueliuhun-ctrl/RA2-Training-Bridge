@@ -349,6 +349,41 @@ use b                        # seq 稳定且为偶 → 一致快照
 | `resume()` | `frame_delta=960 verdict=running` |
 | `Obs=0`（主段不建） | `obs_ok=0 main_tick=0`；存活段 `reason=obs_disabled`、心跳 1 s 涨 8536、`frame=89635 in_match=1 match_id=1988539154` ⇒ **主段完全不在也照样能判断游戏在推进** |
 | `Obs=0` 时的库行为 | `Bridge.version() = -1`、`obs_ok() = False`、`state()` 退到 `{obs_unavailable: true, reason: 「obs 未存在/未初始化/版本不符」, frame, in_match, live_reason: obs_disabled}`；`entities()` 抛 `RuntimeError(观测主段不可用…)` |
+| 进程已退出（pid 不存在） | `verdict=gone`（`write_side_alive=false`）——**不靠心跳年龄猜**，直接判进程没了 |
+
+**启动瞬态实测（2026-10-18，干净状态冷启动，60 ms 采样，`reason` 变化序列）**：
+
+```
++0.00s  （无映射）    verdict=gone          ← 游戏还没起
++0.61s  exiting      hb=2 state=0          ← Syringe 宿主进程 --detach 后退出，DllMain 写 reason=4
++0.73s  pre_match    hb=3 state=0          ← gamemd.exe 接手，reason=1（未进局）
++6.19s  running      frame=55 hb=59        ← 进局，reason=0
+```
+
+**这张表暴露了两件事，如实记录**：
+1. **多进程下的 `exiting` 是假信号**：`+0.61s` 那条是 Syringe **宿主**进程退出写的，游戏本身正在启动。
+   ⇒ 读到 `reason=exiting` 时**必须同时看 `write_side_alive`/`pid`**：pid 还在 ⇒ 大概率是宿主退出、游戏仍在（本文件 §2.11 末尾的限制 3 就是这个意思，现在有了实测时间线）；
+2. **`reason=loading`(2) 没有出现**：`pre_match` 直接跳到 `running`（中间 5.5 s 的载入期一直是 `pre_match`）。
+   说明 `ComputeLiveReason` 里「`StartScenario` 已进入但身份未提交 ⇒ 2」这条分支在这条路径上**不成立**（`ScenarioClass::StartScenario` 钩子在这条 spawn 路径上没被我们命中，或身份提交与载入在时间上不重叠）。
+   ⇒ 载入期读侧看到的是 `state=0 reason=pre_match`，**仍然不是静默**（`pre_match` 明确说「还没进局」），所以 R2 的目标满足；
+   但「载入中」这个更细的原因**未实现可用性**，故不宣称已验证。
+
+**原因码验证状态（诚实账）**：
+
+| reason | 含义 | 是否实测 | 说明 |
+|---|---|---|---|
+| 0 | 推进中 | ✅ | 局内常态；`state=1` 且心跳随帧涨 |
+| 1 | 未进局 | ✅ | 冷启动 `+0.73s` 那条 |
+| 2 | 载入中 | ❌ | **未观测到**（见上，`pre_match` 直接跳 `running`） |
+| 3 | 暂停 | ✅ | `ctrl.pause()` 实测 |
+| 4 | 正在退出 | ✅ | 进程退出时写入；**注意宿主进程也会写**（见上） |
+| 5 | 主段被 `Obs=0` 关闭 | ✅ | `Obs=0` 实例实测 |
+| 6 | 引擎未就绪 | ❌ | 代码路径存在（`GameMapped()` 为假时），本轮未构造 |
+| 7 | 写侧异常 | ❌ | 同上 |
+| 8 | 对局已结束 | ❌ | **未观测到**：需要「进过局又回到菜单」，headless 下无法脚本化触发 |
+
+> 结论：R2 的**机制**已完成（停更必有显式原因位 + 心跳 + pid，读侧永不静默）；
+> 9 个原因里 **5 个有实测样本**，另外 4 个（2/6/7/8）是有代码路径但**没有实测证据**的，这里如实列出，不算「已验证」。
 
 **诚实限制**：
 1. `reason` 是**写侧自述**：进程被硬杀时没有最后一条，读侧只能靠 `pid` 不存在判 `gone`（已实现）；
