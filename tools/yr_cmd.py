@@ -60,6 +60,8 @@ OPCODES = {
     "canbuild": 8,
     # mission：把单位任务设成 Mission 下标（p1 = 0..31，p2 = 目标实体 id（<=0 = 无目标））
     "mission": 9,
+    # swfire：开一次支援技能（p1/p2 = 目标格 x,y；entity_id = 房号；type_name = 超武名 -> type_hash）
+    "swfire": 10,
 }
 STATUS_TEXT = {
     0: "pending", 1: "accepted", -1: "control is disabled", -2: "unsupported game mode",
@@ -72,7 +74,50 @@ STATUS_TEXT = {
     -30: "placement scan could not start", -31: "map changed during placement scan",
     -32: "invalid mission index (0..31)", -33: "build query disabled (BuildScan=0)",
     -34: "type catalog changed during build scan", -35: "build scan could not start",
+    -36: "no such superweapon for this house (or not granted)",
+    -37: "superweapon not ready / suspended / rejected by engine",
+    -38: "not the local player's house (swfire only fires for the local player)",
 }
+
+# 归属表（R4 交付：训练侧问「哪些码不该算成模型非法动作」）
+# fault 口径与游戏侧一致：1 = 请求侧（模型/调用方给错） 2 = 引擎侧状态不满足
+#                          3 = 桥或配置 4 = 训练侧没算准（前置谓词说能、引擎拒绝）
+# penalize_model: True  = 计为「模型选了非法动作」，该给惩罚
+#                 False = 不该算模型错（训练侧记账/时序/配置的问题，或引擎状态不满足）
+STATUS_FAULT = {
+    0:  (0, False),   # pending        —— 还没处理，不算任何一侧的错
+    1:  (0, False),   # accepted
+    -1: (3, False),   # control disabled           —— 桥配置
+    -2: (3, False),   # unsupported game mode      —— 桥配置/模式
+    -3: (2, False),   # invalid executor entity    —— 训练侧持有过期 id（实体已死），不是模型选错
+    -4: (1, True),    # target cell invalid        —— 模型给了越界格
+    -5: (1, True),    # action invalid             —— opcode 不存在
+    -6: (1, True),    # target not found/visible   —— 模型指了不存在/不可见的目标
+    -7: (1, True),    # unit cannot perform        —— 模型让不该做的单位做该动作
+    -21: (1, True),   # type not found             —— 模型给了不存在的类型名
+    -22: (1, True),   # house not found            —— 模型给了不存在的房号
+    -23: (2, False),  # no factory for this type   —— 引擎侧状态（还没造出对应工厂）
+    -24: (2, False),  # production rejected        —— 引擎侧状态（资金/前置/上限）
+    -25: (2, False),  # factory alloc failed       —— 引擎侧
+    -26: (2, False),  # no building awaiting place —— 训练侧时序（还没完工就去放），不算模型错
+    -27: (2, False),  # no valid cell near target  —— 引擎侧（周边都被占）
+    -28: (1, True),   # type is not a building     —— 模型把非建筑当建筑放
+    -29: (3, False),  # placement query disabled   —— 桥配置
+    -30: (3, False),  # place scan could not start —— 桥配置/资源
+    -31: (2, False),  # map changed during scan    —— 引擎换图，时序
+    -32: (1, True),   # invalid mission index      —— 模型给了越界 mission
+    -33: (3, False),  # build query disabled       —— 桥配置
+    -34: (3, False),  # catalog changed during scan—— 换局时序
+    -35: (3, False),  # build scan could not start —— 桥配置/资源
+    -36: (1, True),   # no such superweapon        —— 模型给了该房没有的超武
+    -37: (2, False),  # superweapon not ready      —— 引擎侧状态（没充能/被挂起/迷雾闸）
+    -38: (1, True),   # not the local player house —— 模型想给 AI 房开超武（桥硬性不允许）
+}
+
+
+def fault_of(status: int):
+    """(fault, penalize_model)；未知码按 -5 的口径处理。"""
+    return STATUS_FAULT.get(status, (1, True))
 # ---- R4：拒绝原因归属（谁的问题）----
 # 1 = 模型/调用方选错（请求本身不成立）  2 = 引擎按自己的规则拒绝（训练侧应能用谓词预判）
 # 3 = 训练框架/配置（控制未开、查询被关闭、幂等重放）  4 = 前置谓词说"可以"、引擎仍拒绝 ⇒ 训练侧没算准
@@ -258,6 +303,18 @@ def send(p, cmd, unit=0, target=0, cell=(0, 0), type_name="", house=-1, req="", 
         # p1 = 类型 hash（0 = 全表异步扫描），p2 = 房号（-1 = 本机玩家）
         p1 = signed32(fnv1a(type_name)) if type_name else 0
         p2 = house
+        type_id = type_name
+    elif cmd == "swfire":
+        # 超武开火（opcode 10）：entity_id = 房号、type_hash = 超武名 hash、p1/p2 = 目标格
+        p1, p2 = int(cell[0]), int(cell[1])
+        if not type_name:
+            return {"error": "swfire 需要 --type（超武名，例如 \"Iron Curtain\"）"}
+        type_id = type_name
+    elif cmd == "swfire":
+        # 超武开火（opcode 10）：entity_id = 房号、type_hash = 超武名 hash、p1/p2 = 目标格
+        if not type_name:
+            return {"error": "swfire 需要 type_name（超武名，例如 Iron Curtain）"}
+        p1, p2 = int(cell[0]), int(cell[1])
         type_id = type_name
     elif cmd == "raw":
         # raw：允许直接给 p1/p2（排查/演练全部 opcode 与错误码用，例如 mission 下标越界 → -32）

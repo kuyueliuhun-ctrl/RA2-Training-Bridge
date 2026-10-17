@@ -3313,6 +3313,9 @@ static long StatusFromErr(long err)
     case 18: return -35;  // 建造扫描启动失败（类型目录为空/共享内存）
     case 19: return -21;  // 类型不在类型目录里（canbuild 定向查询）
     case 20: return -32;  // mission 下标越界（只有 0..31 是有效任务）
+    case 21: return -36;  // 超武不存在/未授予（swfire）
+    case 22: return -37;  // 超武未充能/被挂起（swfire）
+    case 23: return -38;  // 非本机玩家房不允许开火（swfire）
     default: return -5;
     }
 }
@@ -3323,7 +3326,9 @@ static long FaultFromStatus(long status)
     switch (status) {
     case -1:  return kFault_Harness;   // 控制未开
     case -2:  return kFault_Harness;   // 模式不支持
-    case -3:  return kFault_Request;   // 执行者实体无效（模型给了不存在的 id）
+    // -3：执行者实体无效。口径与训练侧约定一致（见 docs/r1-r4-r6-r7-r8-answers.md R4 表）：
+    // 绝大多数是训练侧持有的是**过期 id**（实体已死），不是模型选错动作 ⇒ 归引擎侧/时序，不计模型惩罚。
+    case -3:  return kFault_Engine;
     case -4:  return kFault_Request;   // 目标格非法（越界/取不到格子）
     case -5:  return kFault_Request;   // 动作非法/不支持（opcode 不认识）
     case -6:  return kFault_Request;   // 目标对象不存在或不可见
@@ -3343,6 +3348,9 @@ static long FaultFromStatus(long status)
     case -33: return kFault_Harness;   // 建造查询被配置关闭
     case -34: return kFault_Engine;    // 扫描中类型目录变了（换局）
     case -35: return kFault_Harness;   // 建造扫描启动失败
+    case -36: return kFault_Request;   // 该房没有这个超武/未授予（模型给错了超武名）
+    case -37: return kFault_Engine;    // 超武未充能/被挂起/引擎拒绝
+    case -38: return kFault_Request;   // 非本机玩家房不允许开火（模型给错了房号）
     default:  return kFault_Engine;
     }
 }
@@ -3655,6 +3663,92 @@ void ProcessCommands()
         }
         // 无执行者实体的命令（place）：把已生产完成、等待落地的建筑放到地图上
         // entity_id = 房号（-1 = 本机玩家），p1/p2 = 目标格坐标（失败时在附近环形搜索）
+        // swfire（opcode 10，v9 / R3 的 support_power）：让某个房开一次支援技能。
+        // 参数分工（槽只有 4 个数值位，正好够）：
+        //   entity_id = 房号（-1 = 本机玩家）
+        //   type_hash = 超武类型名 hash = Fnv1a(SuperWeaponTypeClass::Name)（obs 的 supers[] 里就是它）
+        //   p1 / p2   = 目标格 x / y（引擎只收打包格，打包在下面做）
+        // 引擎入口（既有 swtest 已实证可调用）：SuperClass::ClickFire(this, isPlayer, packedCell) @0x6CB920，
+        //   packedCell = (Y << 16) | (X & 0xFFFF)（见 Launch 0x6CC390 的 CONCAT22）；内部按 Type+0xB4 的 Action 分派。
+        // 拒绝码：3 房不存在、6 该房没有这个超武/未授予、7 未充能或被挂起、9 目标格无效。
+        if (opcode == 10) {
+            long preState = kPre_None, preReason = 0;
+            HouseClass* pOwner = (entId >= 0 && entId < HouseClass::Array.Count)
+                                     ? HouseClass::Array.GetItem((int)entId)
+                                     : HouseClass::CurrentPlayer;
+            if (!pOwner) {
+                err = 3;
+                LogFmt("swfire: house %ld not found", entId);
+            } else {
+                long const swHash = s.type_hash;
+                SuperClass* pS = nullptr;
+                for (int i = 0; i < pOwner->Supers.Count && !pS; ++i) {
+                    SuperClass* const c = pOwner->Supers.GetItem(i);
+                    if (c && c->Type && (long)Fnv1a(c->Type->Name) == swHash)
+                        pS = c;
+                }
+                CellStruct const cs{ (short)p1, (short)p2 };
+                CellClass* const pCell = MapClass::Instance.TryGetCellAt(cs);
+                if (!pS) {
+                    err = 21;               // 该房没有这个超武
+                    LogFmt("swfire: house %ld has no super with hash %ld (supers=%d)",
+                           (long)pOwner->ArrayIndex, swHash, pOwner->Supers.Count);
+                } else if (!pS->IsPresent) {
+                    err = 21;               // 未授予/未建成
+                    LogFmt("swfire: %s not present (house %ld)", pS->Type->Name, (long)pOwner->ArrayIndex);
+                } else if (pOwner != HouseClass::CurrentPlayer) {
+                    // 只对**本机玩家**开火：ClickFire 的 isPlayer=1 会走「玩家点击」那条路，
+                    // 对 AI 房实测直接让引擎崩（2026-10-18，house 1 + Paratrooper Drop，日志 swfire: … 之后即 internal error）。
+                    err = 23;               // 非本机玩家房不允许开火
+                    LogFmt("swfire: refuse — house %ld is not the local player", (long)pOwner->ArrayIndex);
+                } else if (!pS->IsReady || pS->IsSuspended) {
+                    err = 22;               // 未充能/挂起：训练侧应先用 supers[] 的 ready 判
+                    preState = kPre_No;
+                    LogFmt("swfire: %s not ready (ready=%d susp=%d left=%d)", pS->Type->Name,
+                           pS->IsReady ? 1 : 0, pS->IsSuspended ? 1 : 0, pS->RechargeTimer.GetTimeLeft());
+                } else if (!pCell) {
+                    err = 9;
+                } else {
+                    // 前置谓词口径：能开（充能好、已授予、格有效）以后，引擎仍可能因迷雾/Ares 闸拒绝
+                    preState = kPre_Yes;
+                    unsigned long const packed =
+                        ((unsigned long)(unsigned short)p2 << 16) | (unsigned long)(unsigned short)p1;
+                    LogFmt("swfire: %s house=%ld cell=(%d,%d) packed=0x%08X ready=%d",
+                           pS->Type->Name, (long)pOwner->ArrayIndex, (int)cs.X, (int)cs.Y,
+                           (unsigned)packed, pS->IsReady ? 1 : 0);
+                    FlushLog();
+                    // 与历史 swtest 同源：CanFire(0x6CC360) 复核一次再开火（它直接读 Type/Action/充能）
+                    char const can = reinterpret_cast<char(__thiscall*)(void*)>(0x6CC360u)(pS);
+                    if (!can) {
+                        err = 22;
+                        LogFmt("swfire: CanFire said no (0x6CC360) -> abort");
+                        FlushLog();
+                    } else {
+                    int const r = reinterpret_cast<int(__thiscall*)(void*, int, int)>(0x6CB920u)
+                                      (pS, 1, (int)packed);
+                    LogFmt("swfire: ClickFire -> %d (charged now %d)", r, pS->IsReady ? 1 : 0);
+                    FlushLog();
+                    // 超武类型身份：SuperWeaponTypeClass 与 TechnoTypeClass 不同源，不能走 SlotSetType
+                    s.type_hash = (long)Fnv1a(pS->Type->Name);
+                    s.type_ini_id = -1;
+                    lstrcpynA(s.type_id, pS->Type->Name, (int)sizeof(s.type_id));
+                    lstrcpynA(s.type_ini_name, pS->Type->ID, (int)sizeof(s.type_ini_name));
+                    if (!r) {
+                        err = 22;       // 引擎拒绝（迷雾闸/Action 不允许等）
+                        preState = kPre_Yes;
+                    }
+                    }
+                }
+            }
+            long const st = StatusFromErr(err);
+            SlotSetResult(s, st, frame, preState, preReason);
+            g_ctrl->last_status = st;
+            g_ctrl->cmd_err = (st < 0) ? st : 0;
+            g_ctrl->last_fault = s.fault;
+            IdemRecord(s.req_lo, s.req_hi, st, frame, s.fault, s.pre_state, s.pre_reason);
+            g_ctrl->cmd_done++;
+            continue;
+        }
         if (opcode == 6) {
             HouseClass* pOwner = (entId >= 0 && entId < HouseClass::Array.Count)
                                      ? HouseClass::Array.GetItem((int)entId)

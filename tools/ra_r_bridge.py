@@ -462,6 +462,31 @@ class Bridge:
         return row if row else {"error": "还没有裁定（可能扫描未到该下标）", "state": t["build_state"]}
 
     # ---------------- Mission（v9 / 需求 R3 的通用承载） ----------------
+    def swfire(self, sw_name: str, x: int, y: int, house=-1, **kw) -> dict:
+        """开一次支援技能（R3 的 support_power，opcode 10）。
+
+        参数：超武名（SuperWeaponTypeClass::Name，例如 Iron Curtain；obs 的 supers[] 里就是这个名字）、
+        目标格 x,y、房号（-1 = 本机玩家）。回执 status：-36 该房没有这个超武、-37 未充能/挂起/被引擎拒；
+        pre_state=1 表示"下发前我们确认它已充能"，若此时仍被拒 → fault=4（训练侧没算准）。
+        """
+        return self.cmd("swfire", unit=house, cell=(x, y), type_name=sw_name, **kw)
+
+    def super_of(self, sw_name: str, house=-1):
+        """从 obs 的 supers[] 里取指定超武的当前状态（ready/charge_left/flags）。
+
+        supers[] 里只有 type_hash，没有名字 ⇒ 先用类型目录把名字换成 hash 再匹配；
+        同名不唯一时（R6 的老问题）返回第一条匹配，调用方可自带 hash。
+        """
+        t = self.type_of(sw_name) if self.obs_ok() else {}
+        h = t.get("hash")
+        for e in self.supers(house=house if house >= 0 else None):
+            if h is not None and e.get("type_hash") == h:
+                e = dict(e)
+                e["name"] = t.get("name")
+                e["ini_name"] = t.get("ini_name")
+                return e
+        return None
+
     def mission(self, unit, name_or_index, target=0, **kw) -> dict:
         """把单位任务设成 Mission 下标（guard/hunt/retreat/enter/capture/unload/repair/…）。
 
