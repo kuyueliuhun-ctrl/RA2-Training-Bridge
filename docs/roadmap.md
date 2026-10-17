@@ -61,6 +61,12 @@
 | **R7** mode 枚举回读：v8 无 mode，MODE_NAMES 原出处（已删 NekoMO 段头）无活动来源 | P2 | ✅ **完成** | 找到**引擎权威来源**：`SessionClass::Instance`（0xA8B238，`yrpp/SessionClass.h:59`）+ `GameMode` 字段（`:137`）；枚举 Campaign=0/LAN=3/Internet=4/Skirmish=5（`GeneralDefinitions.h:872`）。obs v10 头部 +`mode`；三态 **-1 读不到** / 0 战役 / 3 LAN / 4 Internet / 5 遭遇战；`yr_observe.MODE_NAMES` 按此建表；`Bridge.state()[mode/mode_name]` | ✅ `mode=5`、`mode_name=skirmish`（spawn 场景）。见 `docs/r7-r8-v10.md` |
 | **R8** [已补 cargo 实测 2026-10-18] 矿格储量 + 采矿车明细：v8 只有 overlay 位域（无储量），采矿车无 cargo，`resources` 整块 `available=False` | P2 | 🟡 **矿格完成 / 采矿车货量字段就位（非零路径未实测）** | **矿格**：`ore` 段（独立 seqlock + 逐格 u16 价值 + `ore_total`/`ore_riched`/`ore_truncated`），数据来自引擎自己的 `CellClass::GetContainedTiberiumIndex()` @0x485010 与 `GetContainedTiberiumValue()` @0x485020（不猜偏移，`yrpp/CellClass.h:162-176` 实证）；换局全量重扫 + `OrePerFrame`（默认 4096）增量。**采矿车**：实体 +`cargo`/`cargo_cap`，来源 `TechnoClass::Tiberium` 的 `StorageClass::GetTotalValue()` @0x6C9600 / `GetTotalAmount()` @0x6C9650 | ✅ 矿格：70×73 `cells=5110 riched=88 total_value=23700 truncated=0`，矿格样例 `(64,39,125)…`；164 实体全部读出无崩溃、非采矿单位 `cargo=0` 正确。**cargo 已实测**（2026-10-18）：用修好的 produce 链造出 `Chrono Miner`，`cargo` 在 `0→325→0→375→450→275` 之间跳动（装满→卸货循环），`mission=10 Harvest` 稳定 ⇒ `StorageClass::GetTotalValue()` 工作正常。仍缺：`cargo_cap` 引擎无直接字段恒 0；矿量变化环未做（只在换局重扫） |
 
+## produce 修复后的验收（2026-10-18，inst20）
+
+`py -3 .local/tools/v9_acceptance.py <实例目录>` —— **12/12 通过**（该脚本已支持从 argv 指定实例）。
+另附本次 produce 链实测：建造厂→电厂→兵营→兵工厂→矿厂 5 座全部落地，`power_output` +200，
+造出 `Chrono Miner` 并采到 `cargo` 变化（0→325→0→375→450…）。详见 `docs/produce-crash.md`。
+
 ## 本轮需求验收（R1–R6，2026-10-18，可复跑）
 
 验收脚本 `.local/tools/v9_acceptance.py`（本地，不入库；逻辑与下面逐条一致），对活实例 inst12 跑出 **12/12 通过**：
