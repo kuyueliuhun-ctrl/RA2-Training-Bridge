@@ -43,7 +43,8 @@ SLOT_SIZE = struct.calcsize(SLOT_FMT)
 FMT = ("<II" + "l" * (len(FLDS) - 2) + "l" * (SLOTS * 5) + SLOT_BODY * SLOTS + "ll")
 SIZE = struct.calcsize(FMT)
 FILE_MAP_ALL_ACCESS = 0xF001F
-OPCODES = {"move": 1, "attack": 2, "stop": 3, "deploy": 4, "produce": 5, "place": 6}
+OPCODES = {"move": 1, "attack": 2, "stop": 3, "deploy": 4, "produce": 5, "place": 6,
+           "canplace": 7}   # canplace：启动"这格能不能放这个建筑"的原生判定扫描（结果在 obs 的 place 段）
 STATUS_TEXT = {
     0: "pending", 1: "accepted", -1: "control is disabled", -2: "unsupported game mode",
     -3: "invalid executor entity", -4: "target cell is invalid", -5: "action is invalid",
@@ -51,6 +52,8 @@ STATUS_TEXT = {
     -21: "type not found", -22: "house not found", -23: "no factory building for this type",
     -24: "production request rejected", -25: "factory allocation failed",
     -26: "no building awaiting placement", -27: "no valid cell near target",
+    -28: "type is not a building", -29: "placement query disabled (PlaceScan=0)",
+    -30: "placement scan could not start", -31: "map changed during placement scan",
 }
 
 
@@ -167,6 +170,12 @@ def send(p, cmd, unit=0, target=0, cell=(0, 0), type_name="", house=-1, req="", 
     elif cmd == "place":
         p1, p2 = cell
         type_id = type_name
+    elif cmd == "canplace":
+        if not type_name:
+            return {"error": "canplace 需要 type_name"}
+        p1 = signed32(fnv1a(type_name))     # p1 = 类型 hash（服务端按它查建筑类型）
+        p2 = house                          # p2 = 房号（-1 = 本机玩家）
+        type_id = type_name
 
     seq = d["cmd_write"] + 1
     idx = d["cmd_write"] % SLOTS
@@ -206,7 +215,7 @@ def main() -> int:
     ap.add_argument("--unit", type=int, default=0)
     ap.add_argument("--target", type=int, default=0)
     ap.add_argument("--cell", type=int, nargs=2, default=[0, 0])
-    ap.add_argument("--type", type=str, default="", help="produce/place：类型名（yr_catalog.txt 里的显示名，或 Type->Name）")
+    ap.add_argument("--type", type=str, default="", help="produce/place/canplace：类型名（yr_catalog.txt 里的显示名，或 Type->Name）")
     ap.add_argument("--house", type=int, default=-1, help="produce/place：目标房号（默认本机玩家）")
     ap.add_argument("--opcode", type=int, default=0, help="raw：直接给 opcode")
     ap.add_argument("--req", type=str, default="", help="幂等键（同键重复投递只执行一次）")

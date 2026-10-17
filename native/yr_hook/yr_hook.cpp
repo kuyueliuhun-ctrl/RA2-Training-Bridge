@@ -330,6 +330,8 @@ struct ObsSuperEntry
 // 类型身份与真属性原样编码：格阵只存类型字典下标，字典带 hash（跨会话稳定）+ 名称 + flags + 强度；
 // 可破坏物（树等）的当前 HP 另用稀疏表给。模型自己从 (类型, 属性, HP 变化) 里学语义。
 static const long kObsTerrMax       = 512 * 512;   // 格阵容量（地图超限则截断并置位）
+static const long kObsPlaceMax      = 512 * 512;   // v8：建筑放置查询的格阵容量（与地形区同口径）
+static const long kObsPlaceHdrLongs = 16;          // v8：放置查询头部字段数（16×long = 64 B）
 static const long kObsTerrDictCap   = 256;         // 类型字典容量（用引擎数组下标直存）
 static const long kObsTerrHpCap     = 2048;        // 可破坏物 HP 稀疏表容量
 static const long kObsTerrChangeCap = 256;         // 变化环容量
@@ -370,6 +372,8 @@ struct ObsTerrDictEntry
 struct ObsTerrHpEntry { long cell; long hp; };            // 可破坏物当前血量（稀疏）
 struct ObsTerrChange  { long frame; long cell; unsigned int old_packed; unsigned int new_packed; };
 
+static int  g_placeScan      = 1;      // PlaceScan（1 = 允许 canplace 查询；0 = 直接回 -5）
+static long g_placePerFrame  = 8192;   // PlaceScanPerFrame（每帧评估多少格；越大越快、单帧越重）
 static int g_obsTerrain       = 1;   // ObsTerrain（1 = 写地形区）
 static int g_obsTerrainPeriod = 4;   // ObsTerrainPeriod（每 N 帧扫一次变化；换图时立即全写）
 static unsigned int g_terrCur[kObsTerrMax]  = {0};   // 本次扫描结果（scratch）
@@ -451,6 +455,28 @@ struct ObsBlock
     volatile long super_cap;
     ObsProdEntry  prod[kObsProdCap];
     ObsSuperEntry supers[kObsSuperCap];
+    // ---- v8：建筑放置查询（"这格能不能放这个建筑"的**原生裁定**；按请求增量扫描）----
+    // 语义：对查询类型 T 与房 H，逐格调用引擎自己的 BuildingTypeClass::CanPlaceHere(0x464AC0)，
+    //       结果 1 B/格写进 place_mask（行优先：i = y*width + x，坐标 = origin + 下标）。
+    //       place_state：0 = 无结果/已作废，1 = 扫描中，2 = 完成，负 = 错误码（同 ctrl status 口径）。
+    //       独立 seqlock（place_seq），每批写入前后各 +1（奇=写入中）。
+    volatile long place_seq;
+    volatile long place_frame;        // 最近一批写入时的引擎帧号
+    volatile long place_match_id;     // 局身份（换局作废）
+    volatile long place_type_hash;    // 查询类型（BuildingTypeClass::Name 的 Fnv1a）
+    volatile long place_house;        // 查询房号（ArrayIndex）
+    volatile long place_state;        // 见上
+    volatile long place_total;        // 需要评估的格数（= width*height，超容量则截断）
+    volatile long place_scanned;      // 已评估格数
+    volatile long place_ok;           // 已评估里"可放"的格数
+    volatile long place_width;
+    volatile long place_height;
+    volatile long place_origin_x;     // MapRect.X（与地形区同一坐标口径）
+    volatile long place_origin_y;     // MapRect.Y
+    volatile long place_req_lo;       // 请求标识（原样回填 ctrl 的幂等键）
+    volatile long place_req_hi;
+    volatile long place_flags;        // b0 = 地图超容量被截断
+    unsigned char place_mask[kObsPlaceMax];   // 1 = 引擎裁定"可放"
 };
 static const unsigned int kObsMagic = 0x4F724152u;  // "RArO"
 ObsBlock* g_obs = nullptr;
@@ -483,12 +509,12 @@ void EnsureObs()
     if (g_obs->magic != kObsMagic) {
         memset(g_obs, 0, sizeof(ObsBlock));
         g_obs->magic = kObsMagic;
-        g_obs->version = 7;          // v7：v6 全部内容 + 生产队列（进度/队列）+ 支援技能（就绪/剩余充能）
+        g_obs->version = 8;          // v8：v7 全部内容 + 建筑放置查询（place_mask + place_* 头）
     }
     g_obs->obs_filter = g_obsFilter ? 1 : 0;
     g_obs->max_entities = kObsEntityCap;
-    LogFmt("obs: shared memory '%s' ready (layout v7, sizeof=%u, typeCap=%ld, entityCap=%ld, maxEntities=%d, terrCap=%ld, prodCap=%ld, superCap=%ld)",
-           name, (unsigned)sizeof(ObsBlock), kObsTypeCap, kObsEntityCap, g_obsMaxEntities, kObsTerrMax, kObsProdCap, kObsSuperCap);
+    LogFmt("obs: shared memory '%s' ready (layout v8, sizeof=%u, typeCap=%ld, entityCap=%ld, maxEntities=%d, terrCap=%ld, prodCap=%ld, superCap=%ld, placeCap=%ld)",
+           name, (unsigned)sizeof(ObsBlock), kObsTypeCap, kObsEntityCap, g_obsMaxEntities, kObsTerrMax, kObsProdCap, kObsSuperCap, kObsPlaceMax);
 }
 
 // ---- 实体身份表（指针 -> 局内稳定 id）------------------------------------------------
@@ -1671,6 +1697,146 @@ static void WriteProdSupers()
     g_obs->super_cap = kObsSuperCap;
 }
 
+// ---- 建筑放置查询（v8）-----------------------------------------------------------------
+// 需求：训练侧要"这格能不能放这个建筑"的**原生裁定**，而不是让模型自己猜（地基/地形/邻近/占位…）。
+// 做法：逐格调用引擎自己的 BuildingTypeClass::CanPlaceHere(0x464AC0)——与 `place` 命令、侧栏放置
+//       幽灵用的是同一个函数——把 1 B/格的结果写进 obs 的 place 段。
+// 为什么不是一次算完：满图 512×512 = 262,144 格，逐格调用一帧做完会掉帧；这里**增量扫描**：
+//       每帧评估 PlaceScanPerFrame 格，place_state 1=扫描中 / 2=完成；换局换图立即作废。
+struct PlaceQuery
+{
+    BuildingTypeClass* type = nullptr;
+    HouseClass*        house = nullptr;
+    long houseIdx = -1;
+    long typeHash = 0;
+    long total = 0, scanned = 0, ok = 0;
+    long reqLo = 0, reqHi = 0;
+    long w = 0, h = 0, ox = 0, oy = 0;
+    bool truncated = false;
+    bool active = false;
+    DWORD startTick = 0;
+};
+static PlaceQuery g_place;
+static long g_placeDone = 0;      // 完成过的查询数（诊断）
+static long g_placeLastMs = 0;    // 上一次查询总耗时（ms，诊断）
+
+static void PlaceReset(char const* why)
+{
+    g_place = PlaceQuery{};
+    if (g_obs) {
+        g_obs->place_state = 0;
+        g_obs->place_match_id = 0;
+        g_obs->place_type_hash = 0;
+        g_obs->place_house = -1;
+        g_obs->place_total = 0;
+        g_obs->place_scanned = 0;
+        g_obs->place_ok = 0;
+    }
+    LogFmt("canplace: reset (%s)", why);
+}
+
+static void PlaceAbort(long errCode, char const* why)
+{
+    g_place.active = false;
+    if (g_obs) {
+        g_obs->place_state = errCode;
+        g_obs->place_scanned = g_place.scanned;
+        g_obs->place_ok = g_place.ok;
+    }
+    LogFmt("canplace: abort state=%ld (%s)", errCode, why);
+    FlushLog();
+}
+
+static bool PlaceStart(BuildingTypeClass* pType, HouseClass* pHouse, long reqLo, long reqHi)
+{
+    if (!g_obs || !g_placeScan)
+        return false;
+    RectangleStruct const& r = MapClass::Instance.MapRect;
+    int const w = r.Width, h = r.Height;
+    if (w <= 0 || h <= 0) {
+        PlaceAbort(-30, "map rect invalid");
+        return false;
+    }
+    long const cells = (long)w * (long)h;
+    g_place.type = pType;
+    g_place.house = pHouse;
+    g_place.houseIdx = (long)pHouse->ArrayIndex;
+    g_place.typeHash = (long)Fnv1a(pType->Name);
+    g_place.w = w; g_place.h = h; g_place.ox = r.X; g_place.oy = r.Y;
+    g_place.total = (cells <= kObsPlaceMax) ? cells : kObsPlaceMax;
+    g_place.truncated = (cells > kObsPlaceMax);
+    g_place.scanned = 0;
+    g_place.ok = 0;
+    g_place.reqLo = reqLo;
+    g_place.reqHi = reqHi;
+    g_place.startTick = GetTickCount();
+    g_place.active = true;
+
+    memset(g_obs->place_mask, 0, sizeof(g_obs->place_mask));   // 旧结果立即失效，避免被当新结果读
+    g_obs->place_frame = g_ctrl ? g_ctrl->currentFrame : 0;
+    g_obs->place_match_id = g_ctrl ? g_ctrl->matchId : 0;
+    g_obs->place_type_hash = g_place.typeHash;
+    g_obs->place_house = g_place.houseIdx;
+    g_obs->place_state = 1;               // 扫描中
+    g_obs->place_total = g_place.total;
+    g_obs->place_scanned = 0;
+    g_obs->place_ok = 0;
+    g_obs->place_width = w;
+    g_obs->place_height = h;
+    g_obs->place_origin_x = r.X;
+    g_obs->place_origin_y = r.Y;
+    g_obs->place_req_lo = reqLo;
+    g_obs->place_req_hi = reqHi;
+    g_obs->place_flags = g_place.truncated ? 1 : 0;
+    long const per = (g_placePerFrame > 0) ? g_placePerFrame : 4096;
+    LogFmt("canplace: start type='%s' hash=%ld house=%ld grid=%dx%d cells=%ld truncated=%d frames~%ld",
+           pType->Name, g_place.typeHash, g_place.houseIdx, w, h, g_place.total,
+           g_place.truncated ? 1 : 0, (g_place.total + per - 1) / per);
+    FlushLog();
+    return true;
+}
+
+// 帧边界推进（在 WriteObs 的主 seqlock 窗口内调用；place 段有自己的 place_seq）
+static void PlaceTick()
+{
+    if (!g_place.active || !g_obs)
+        return;
+    if (!g_place.type || !g_place.house) {
+        PlaceAbort(-22, "type/house gone");
+        return;
+    }
+    RectangleStruct const& r = MapClass::Instance.MapRect;
+    if (r.Width != g_place.w || r.Height != g_place.h || r.X != g_place.ox || r.Y != g_place.oy) {
+        PlaceAbort(-31, "map changed during scan");
+        return;
+    }
+    long const batch = (g_placePerFrame > 0) ? g_placePerFrame : 4096;
+    g_obs->place_seq += 1;                  // 奇：本批写入中
+    for (long k = 0; k < batch && g_place.scanned < g_place.total; ++k) {
+        long const i = g_place.scanned;
+        CellStruct cs{ (short)(g_place.ox + (i % g_place.w)), (short)(g_place.oy + (i / g_place.w)) };
+        bool const can = g_place.type->CanPlaceHere(&cs, g_place.house);
+        g_obs->place_mask[i] = can ? 1 : 0;
+        if (can)
+            ++g_place.ok;
+        ++g_place.scanned;
+    }
+    bool const done = (g_place.scanned >= g_place.total);
+    g_obs->place_frame = g_ctrl ? g_ctrl->currentFrame : 0;
+    g_obs->place_state = done ? 2 : 1;
+    g_obs->place_scanned = g_place.scanned;
+    g_obs->place_ok = g_place.ok;
+    g_obs->place_seq += 1;                  // 偶：本批可读
+    if (done) {
+        g_place.active = false;
+        g_placeLastMs = (long)(GetTickCount() - g_place.startTick);
+        ++g_placeDone;
+        LogFmt("canplace: done type='%s' house=%ld cells=%ld ok=%ld took=%ldms",
+               g_place.type->Name, g_place.houseIdx, g_place.scanned, g_place.ok, g_placeLastMs);
+        FlushLog();
+    }
+}
+
 // ---- 局身份：一处记账（开局路径 / StartScenario 钩子 / 观测兜底都走这里）--------------------
 static void IdemReset();   // 定义在后面；新局要清空幂等环
 
@@ -1721,6 +1887,7 @@ static void BeginMatch(char const* why)
     g_terrPrevCells = 0;
     g_terrChangeWrite = 0;
     g_scenPending = 0;
+    PlaceReset("new match");   // v8：换局作废上一次放置查询结果
     ++g_matchBegin;
     LogFmt("match: begin #%ld via %s frame=%ld id=%ld seed=%ld scen='%.64s' uniq=%d dims=%dx%d houses=%d",
            g_matchBegin, why, frame, g_ctrl->matchId, g_ctrl->seed,
@@ -2030,6 +2197,7 @@ void WriteObs()
     }
 
     WriteProdSupers();                       // v7：生产队列 + 支援技能（在主 seqlock 窗口内写，读侧一致）
+    PlaceTick();                             // v8：放置查询增量扫描（每帧一批）
     g_obs->seq += 1;                         // 变偶：完成（seq 单调 +2，读侧按「奇=写入中」重试）
 }
 
@@ -2077,6 +2245,9 @@ static long StatusFromErr(long err)
     case 11: return -25;  // 工厂对象分配失败
     case 12: return -26;  // 没有等待落地的建筑
     case 13: return -27;  // 目标附近找不到可落地格
+    case 14: return -29;  // 放置查询被配置关闭（PlaceScan=0）
+    case 15: return -28;  // 类型不是建筑（放置判定只对建筑有意义）
+    case 16: return -30;  // 放置扫描启动失败（地图尺寸/共享内存）
     default: return -5;
     }
 }
@@ -2100,6 +2271,10 @@ static char const* ErrorText(long status)
     case -25: return "factory allocation failed";
     case -26: return "no building awaiting placement";
     case -27: return "no valid cell near target";
+    case -28: return "type is not a building";
+    case -29: return "placement query disabled (PlaceScan=0)";
+    case -30: return "placement scan could not start";
+    case -31: return "map changed during placement scan";
     default:  return "unknown";
     }
 }
@@ -2176,6 +2351,41 @@ void ProcessCommands()
             continue;
         }
         long err = 0;
+        // 查询类命令（canplace，opcode 7）：不依赖执行者实体，先处理。
+        // 语义：对"类型 T + 房 H"启动一次逐格原生判定（BuildingTypeClass::CanPlaceHere）扫描，
+        //       结果写 obs 的 place 段（place_state 1=扫描中 / 2=完成）；本身没有任何副作用。
+        if (opcode == 7) {
+            TechnoTypeClass* pT = FindTypeByHash(p1);
+            BuildingTypeClass* pBldType = (pT && pT->WhatAmI() == AbstractType::BuildingType)
+                                              ? static_cast<BuildingTypeClass*>(pT) : nullptr;
+            HouseClass* pOwner = nullptr;
+            if (p2 >= 0) {
+                if (p2 < HouseClass::Array.Count)
+                    pOwner = HouseClass::Array.GetItem((int)p2);
+            } else {
+                pOwner = HouseClass::CurrentPlayer;
+            }
+            if (!g_placeScan) {
+                err = 14;                   // 配置关闭（PlaceScan=0）
+            } else if (!pT) {
+                err = 7;                    // 类型不存在
+            } else if (!pBldType) {
+                err = 15;                   // 该类型不是建筑（放置判定只对建筑有意义）
+            } else if (!pOwner) {
+                err = 8;                    // 找不到房
+            } else if (!PlaceStart(pBldType, pOwner, s.req_lo, s.req_hi)) {
+                err = 16;                   // 扫描启动失败（地图/尺寸/共享内存）
+            } else {
+                lstrcpynA(s.type_id, pBldType->Name, (int)sizeof(s.type_id));
+            }
+            long const status = StatusFromErr(err);
+            SlotSetResult(s, status, frame);
+            g_ctrl->last_status = status;
+            g_ctrl->cmd_err = (status < 0) ? status : 0;
+            IdemRecord(s.req_lo, s.req_hi, status, frame);
+            g_ctrl->cmd_done++;
+            continue;
+        }
         // 无执行者实体的命令（produce）：先处理，避免被实体查找拦下
         if (opcode == 5) {
             TechnoTypeClass* pType = FindTypeByHash(p1);
@@ -2629,6 +2839,10 @@ void LoadSpawnConfig()
         g_obsProduction     = ini->ReadInteger(S, "ObsProduction", 1);
         g_obsProdDebug      = ini->ReadInteger(S, "ObsProdDebug", 0);
         g_matchDetect       = ini->ReadInteger(S, "MatchDetect", 1);   // 0 = 关掉局身份检测
+        g_placeScan         = ini->ReadInteger(S, "PlaceScan", 1);     // 0 = 关闭 canplace 查询
+        g_placePerFrame     = ini->ReadInteger(S, "PlaceScanPerFrame", 8192);
+        if (g_placePerFrame < 256) g_placePerFrame = 256;
+        if (g_placePerFrame > 65536) g_placePerFrame = 65536;
         if (g_obsTerrainPeriod < 1) g_obsTerrainPeriod = 1;
         if (g_obsMaxEntities < 200) g_obsMaxEntities = 200;
         if (g_obsMaxEntities > (int)kObsEntityCap) g_obsMaxEntities = (int)kObsEntityCap;
@@ -2636,6 +2850,7 @@ void LoadSpawnConfig()
                g_configFile, g_cfg.Headless, g_hideUntilMatch, g_cfg.SkipRender, g_skipLoadingScreen, g_muteAll, g_muteBeforeMatch, g_obsFilter, g_cfg.HumanHouses);
         LogFmt("config(%s): ObsMaxEntities=%d entityCap=%d ObsTerrain=%d ObsTerrainPeriod=%d",
                g_configFile, g_obsMaxEntities, (int)kObsEntityCap, g_obsTerrain, g_obsTerrainPeriod);
+        LogFmt("config(%s): PlaceScan=%d PlaceScanPerFrame=%ld", g_configFile, g_placeScan, g_placePerFrame);
         LogFmt("config(%s): PauseEngineMode=%d PauseTest=%d PauseTestHoldMs=%d",
                g_configFile, g_pauseEngine, g_pauseTest, g_pauseTestHoldMs);
         char buf[256] = "";

@@ -10,6 +10,9 @@
   py -3 tools/yr_observe.py --instance DIR --terrain-box 30 20 70 50  # 区域 ASCII 图
   py -3 tools/yr_observe.py --instance DIR --terrain-changes 20     # 最近变化（墙被造/树被烧/矿蔓延…）
   py -3 tools/yr_observe.py --instance DIR --terrain-ppm out.ppm    # 分类图（P6，可视检查）
+  py -3 tools/yr_observe.py --instance DIR --canplace [--canplace-wait 5]  # 建筑放置查询（v8）
+  py -3 tools/yr_observe.py --instance DIR --canplace-cell 30 30    # 单格：这格能不能放
+  py -3 tools/yr_observe.py --instance DIR --canplace-ppm out.pgm   # 可放掩码图（白=可放）
 
 布局版本：v6（2026-10-15 起）。v5 及更早布局不同，本工具会显式报错而不是误读。
   header（96 B）: magic(I) version(I) + 22×long(seq frame match_id seed in_match player_index money
@@ -36,6 +39,13 @@
           flags b0 完工待放 b1 本机玩家）
   supers[128]（24 B/项）: house type_hash ready charge_left recharge_time flags（flags b0 IsPresent b1 挂起
           b2 一次性 b3 需电）
+  ---- v8 放置查询（独立 seqlock：place_seq 奇=写入中）----
+  16×long: place_seq place_frame place_match_id place_type_hash place_house place_state place_total
+          place_scanned place_ok place_width place_height place_origin_x place_origin_y
+          place_req_lo place_req_hi place_flags（b0 = 地图超容量被截断）
+  place_mask[262144]（1 B/格；1 = 引擎裁定"可放"；行优先 i = y*width + x，坐标 = origin + 下标）
+  place_state: 0 无结果/已作废 / 1 扫描中 / 2 完成 / 负 = 错误码（-22 房没了 -28 类型不是建筑
+          -29 查询被配置关闭 -30 地图尺寸无效 -31 扫描中换图）
 """
 import argparse
 import ctypes
@@ -53,7 +63,7 @@ k32.MapViewOfFile.restype = ctypes.c_void_p
 k32.MapViewOfFile.argtypes = [wt.HANDLE, wt.DWORD, wt.DWORD, wt.DWORD, ctypes.c_size_t]
 
 MAGIC = 0x4F724152
-VERSION = 7
+VERSION = 8
 HEADER = ["magic", "version", "seq", "frame", "match_id", "seed", "in_match", "player_index",
           "money", "power_output", "power_drain", "owned_units", "owned_buildings",
           "owned_infantry", "owned_aircraft", "owned_navy", "defeated", "houses", "entity_count",
@@ -123,11 +133,20 @@ TERR_OFF_TERRAIN = DICT_OFF + TERR_DICT_CAP * TERR_DICT_SIZE
 TERR_OFF_HP = TERR_OFF_TERRAIN + TERR_DICT_CAP * TERR_DICT_SIZE
 TERR_OFF_CHANGES = TERR_OFF_HP + TERR_HP_CAP * 8
 TERR_OFF_CELLS = TERR_OFF_CHANGES + TERR_CHANGE_CAP * 16
-SIZE = TERR_OFF_CELLS + TERR_CELL_CAP * 4 + 4 * 4 + 4 * (PROD_CAP * len(PROD) + SUPER_CAP * len(SUPER))
-
 # 生产/支援技能段（v7）：位于地形区之后，按偏移单独读（主 seq 保护）
 PROD_OFF = TERR_OFF_CELLS + TERR_CELL_CAP * 4
 PROD_SIZE = 4 * 4 + PROD_CAP * 4 * len(PROD) + SUPER_CAP * 4 * len(SUPER)
+
+# 放置查询段（v8）：位于生产段之后，独立 seqlock（place_seq）
+PLACE_HDR = ["place_seq", "place_frame", "place_match_id", "place_type_hash", "place_house",
+             "place_state", "place_total", "place_scanned", "place_ok", "place_width", "place_height",
+             "place_origin_x", "place_origin_y", "place_req_lo", "place_req_hi", "place_flags"]
+PLACE_HDR_SIZE = 4 * len(PLACE_HDR)
+PLACE_MASK_CAP = 512 * 512
+PLACE_OFF = PROD_OFF + PROD_SIZE
+PLACE_MASK_OFF = PLACE_OFF + PLACE_HDR_SIZE
+PLACE_STATE = {0: "none", 1: "scanning", 2: "done"}
+SIZE = PLACE_MASK_OFF + PLACE_MASK_CAP        # == 游戏侧 sizeof(ObsBlock)
 
 
 def prodsupers(p, tries=300, types=None):
@@ -159,6 +178,63 @@ def prodsupers(p, tries=300, types=None):
             hk = e["type_hash"]
             e["type_name"] = name_of.get(hk) or name_of.get(hk & 0xFFFFFFFF) or name_of.get((hk + (1 << 32)) & 0xFFFFFFFF) or "?"
     return out
+
+# ---- 放置查询读取（v8）----
+def place(p, tries=300, want_mask=True):
+    """建筑放置查询结果。place_state: 0 无结果/已作废, 1 扫描中, 2 完成, 负 = 错误码。"""
+    raw = None
+    for _ in range(tries):
+        a = ctypes.string_at(p + PLACE_OFF, PLACE_HDR_SIZE)
+        va = struct.unpack("<%dl" % len(PLACE_HDR), a)
+        if va[0] & 1:
+            time.sleep(0.0005); continue
+        b = ctypes.string_at(p + PLACE_OFF, PLACE_HDR_SIZE)
+        vb = struct.unpack("<%dl" % len(PLACE_HDR), b)
+        if va[0] == vb[0]:
+            raw = vb
+            break
+        time.sleep(0.0005)
+    if raw is None:
+        return None
+    t = dict(zip(PLACE_HDR, raw))
+    t["state_name"] = PLACE_STATE.get(t["place_state"],
+                                     ("error" if t["place_state"] < 0 else "?"))
+    t["truncated"] = 1 if (t["place_flags"] & 1) else 0
+    if want_mask and t["place_width"] > 0 and t["place_height"] > 0 and t["place_total"] > 0:
+        n = min(t["place_total"], PLACE_MASK_CAP)
+        t["mask"] = ctypes.string_at(p + PLACE_MASK_OFF, n)     # bytes: 1 = 可放
+    return t
+
+
+def place_cell(t, x, y):
+    """按地图坐标读一个格子的判定：1 = 可放 / 0 = 不可 / None = 越界或还没扫到"""
+    gx = x - t["place_origin_x"]
+    gy = y - t["place_origin_y"]
+    if gx < 0 or gy < 0 or gx >= t["place_width"] or gy >= t["place_height"]:
+        return None
+    i = gy * t["place_width"] + gx
+    mask = t.get("mask", b"")
+    if i >= min(t["place_scanned"], len(mask)):
+        return None
+    return mask[i]
+
+
+def write_place_pgm(t, path):
+    """把可放掩码写成 PGM（P5，白=可放，黑=不可放或未扫描）"""
+    w, h = t["place_width"], t["place_height"]
+    mask = t.get("mask", b"")
+    n = min(t["place_scanned"], len(mask))
+    with open(path, "wb") as f:
+        f.write(b"P5\n%d %d\n255\n" % (w, h))
+        for y in range(h):
+            row = bytearray(w)
+            base = y * w
+            for x in range(w):
+                i = base + x
+                if i < n and mask[i]:
+                    row[x] = 255
+            f.write(bytes(row))
+
 FILE_MAP_ALL_ACCESS = 0xF001F
 
 RELATION = {1: "self", 2: "ally", 3: "enemy", 4: "neutral"}
@@ -441,6 +517,11 @@ def main():
     ap.add_argument("--terrain-box", type=int, nargs=4, default=None, metavar=("X0", "Y0", "X1", "Y1"))
     ap.add_argument("--terrain-changes", type=int, default=0, help="最近 N 条变化")
     ap.add_argument("--terrain-ppm", type=str, default="", help="写分类图（P6）")
+    ap.add_argument("--canplace", action="store_true", help="建筑放置查询结果（v8：状态/进度/可放格数/包围盒）")
+    ap.add_argument("--canplace-cell", type=int, nargs=2, default=None, metavar=("X", "Y"),
+                    help="单格查询结果的读取（1 可放 / 0 不可 / null 未扫到）")
+    ap.add_argument("--canplace-ppm", type=str, default="", help="把可放掩码写成 PGM（P5，白=可放）")
+    ap.add_argument("--canplace-wait", type=float, default=0.0, help="先等扫描完成（秒）")
     ns = ap.parse_args()
 
     name, p = attach(ns.instance)
@@ -456,6 +537,52 @@ def main():
 
     if ns.production:
         print(json.dumps(prodsupers(p, types=snap["types"]), ensure_ascii=False, indent=1))
+        return 0
+
+    if ns.canplace or ns.canplace_cell or ns.canplace_ppm:
+        t = None
+        deadline = time.time() + max(0.0, ns.canplace_wait)
+        while True:
+            t = place(p)
+            if t is None or t["place_state"] != 1 or time.time() >= deadline:
+                break
+            time.sleep(0.05)
+        if t is None:
+            print(json.dumps({"error": "放置查询段不可读（需要 v8 DLL；或 place_seq 一直为奇）"},
+                             ensure_ascii=False))
+            return 6
+        out = {"state": t["place_state"], "state_name": t["state_name"],
+               "frame": t["place_frame"], "match_id": t["place_match_id"],
+               "type_hash": t["place_type_hash"], "house": t["place_house"],
+               "total": t["place_total"], "scanned": t["place_scanned"], "ok": t["place_ok"],
+               "grid": [t["place_width"], t["place_height"]],
+               "origin": [t["place_origin_x"], t["place_origin_y"]],
+               "truncated": t["truncated"], "seq": t["place_seq"]}
+        if t["place_type_hash"]:
+            out["type_name"] = next((e["name"] for e in snap["types"]
+                                     if e["hash"] == t["place_type_hash"]), "?")
+        if ns.canplace_cell:
+            x, y = ns.canplace_cell
+            v = place_cell(t, x, y)
+            out["cell"] = {"x": x, "y": y, "can_place": None if v is None else int(v)}
+            print(json.dumps(out, ensure_ascii=False))
+            return 0
+        if ns.canplace_ppm:
+            write_place_pgm(t, ns.canplace_ppm)
+            out["ppm"] = ns.canplace_ppm
+        mask = t.get("mask", b"")
+        n = min(t["place_scanned"], len(mask))
+        if n > 0 and t["place_width"] > 0:
+            xs, ys, ok = [], [], 0
+            for i in range(n):
+                if mask[i]:
+                    ok += 1
+                    xs.append(i % t["place_width"])
+                    ys.append(i // t["place_width"])
+            out["scanned_ok"] = ok
+            if xs:
+                out["bbox"] = {"x0": min(xs), "y0": min(ys), "x1": max(xs), "y1": max(ys)}
+        print(json.dumps(out, ensure_ascii=False, indent=1))
         return 0
 
     want_terrain = bool(ns.terrain or ns.terrain_kinds or ns.terrain_cell or ns.terrain_box

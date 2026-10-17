@@ -183,6 +183,88 @@ class Bridge:
         t = obs.terrain(self._obs[1], want_grid=False, want_hp=False, want_changes=n)
         return t.get("changes", []) if t else []
 
+    # ---------------- 建筑放置查询（v8） ----------------
+    @staticmethod
+    def cell_of(entity, shift=8):
+        """实体世界坐标（lepton，256/格）→ 格坐标 (cx, cy)。canplace/move 都用格坐标。"""
+        return (entity["x"] >> shift, entity["y"] >> shift)
+
+    def _name_of_hash(self, h: int) -> str:
+        s = self._snap()
+        self._cache_types(s["types"])
+        return self._types.get(h) or self._types_neg.get(h & 0xFFFFFFFF) or "?"
+
+    def place_state(self) -> dict:
+        """放置查询的当前状态（不读掩码）：state 0 无 / 1 扫描中 / 2 完成 / 负 = 错误码。"""
+        t = obs.place(self._obs[1], want_mask=False)
+        if t is None:
+            return {"error": "place 段不可读（需要 v8 DLL）"}
+        out = {k: v for k, v in t.items() if k != "mask"}
+        out["state"] = t["place_state"]          # 便于分支判断的别名
+        out["state_name"] = t["state_name"]
+        if t["place_type_hash"]:
+            out["type_name"] = self._name_of_hash(t["place_type_hash"])
+        return out
+
+    def place_mask(self) -> dict:
+        """整张可放掩码（mask 为 bytes，1 = 可放；行优先 i = y*width + x）。"""
+        t = obs.place(self._obs[1], want_mask=True)
+        return t if t is not None else {"error": "place 段不可读（需要 v8 DLL）"}
+
+    def can_place(self, x: int, y: int):
+        """(x,y) 能否放上次查询的建筑类型：True / False / None（越界或还没扫到）"""
+        t = obs.place(self._obs[1], want_mask=True)
+        if t is None:
+            return None
+        v = obs.place_cell(t, x, y)
+        return None if v is None else bool(v)
+
+    def canplace_wait(self, timeout=15.0) -> dict:
+        t0 = time.time()
+        while True:
+            r = self.place_state()
+            if "error" in r or r.get("state") == 2 or r.get("state", 0) < 0:
+                return r
+            if time.time() - t0 >= timeout:
+                r["timeout"] = True
+                return r
+            time.sleep(0.05)
+
+    def canplace(self, type_name: str, house=-1, timeout=15.0, req="") -> dict:
+        """一步到位：启动"能不能放这个建筑"的原生扫描 → 等完成 → 返回结果。
+
+        返回含 state/place_scanned/place_ok/type_name/bbox/mask（mask 为 bytes，1 = 可放）。
+        注意：掩码按**格坐标**索引（origin = place_origin_*），实体坐标要先过 cell_of()。
+        """
+        ack = self.cmd("canplace", type_name=type_name, house=house, req=req)
+        if ack.get("status") != 1:
+            return {"error": ack}
+        r = self.canplace_wait(timeout=timeout)
+        if r.get("state") != 2:
+            return {"ack": ack, **r}
+        t = obs.place(self._obs[1], want_mask=True)
+        if t is None:
+            return {"error": "place 段不可读（需要 v8 DLL）"}
+        mask = t.get("mask", b"")
+        n = min(t["place_scanned"], len(mask))
+        xs, ys, ok = [], [], 0
+        for i in range(n):
+            if mask[i]:
+                ok += 1
+                xs.append(i % t["place_width"])
+                ys.append(i // t["place_width"])
+        out = {k: v for k, v in t.items() if k != "mask"}
+        out["state"] = t["place_state"]
+        out["state_name"] = t["state_name"]
+        out["mask"] = mask
+        out["scanned_ok"] = ok
+        if xs:
+            out["bbox"] = {"x0": min(xs), "y0": min(ys), "x1": max(xs), "y1": max(ys)}
+        if t["place_type_hash"]:
+            out["type_name"] = self._name_of_hash(t["place_type_hash"])
+        out["ack"] = ack
+        return out
+
     def frame(self) -> int:
         return self._snap()["frame"]
 

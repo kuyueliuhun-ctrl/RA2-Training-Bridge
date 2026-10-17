@@ -62,6 +62,7 @@ assign_group / assign_group_batch / deploy / explore / produce / auto_attack / h
 | P3a | ✅ **已完成**：地形通道（obs **v6** 地形区：逐格 LandType/覆盖物/地表物 + 类型字典（hash/名称/flags/强度）+ 可破坏物 HP + 变化环）；**口径 = 只编码类型身份与真属性，不做「可碾/挡路」人工判定，交给模型学** | 实测 Death.mmx：124×132=16,368 格、地表物 360（Tree 354 + Tiberium Tree 6）、石块 8、矿石 298、遮蔽 8,459 格；变化环抓到矿石蔓延（old=0x800000 → 含 tiberium overlay）；与独立探针（`DumpTerrain`）逐项吻合；`sizeof(ObsBlock)=2431452` 与读侧契约一致 |
 | P3b | ✅ **已完成**（obs **v7**）：生产队列（house/kind/类型显示名/进度/队列/完工待放）+ 支援技能（house/类型名/就绪/剩余充能/总充能） | 实测：AI 房 house=1 造 Allied Power Plant `progress_x1000=759` ✓；超武 48 条（4 房×12）名称/充能解析 ✓；外部 ctrl `produce` 另有已知限制（见 bridge-protocol §2.7） |
 | P3b-2 | （待办）外部驱动生产的侧栏记账补齐：让 ctrl `produce` 的产物真正落地 | 见 bridge-protocol §2.7 的实测证据 |
+| P3c | ✅ **已完成**（obs **v8** / ctrl opcode 7）：建筑放置查询 `canplace` —— 逐格调用引擎自己的 `BuildingTypeClass::CanPlaceHere`（`0x464AC0`，与 `place` 同源），摊成 1 B/格掩码（`place_state` 1 扫描中 → 2 完成） | 原版 Barrel 70×73 = 5110 格全图 0–15 ms：水中 0 可放、占位格 0/186 可放、三种建筑掩码互异（785/622/390）；MO `SHEART.MAP` 106×130 = 62 ms、`Power Plant` 290 格；见 bridge-protocol §2.9 |
 | P4 | ✅ **已完成**：`tools/ra_r_bridge.py`（读状态/实体/类型/生产/超武/地形，下命令，控时间，幂等），**按要求不做 NEKO 插件壳** | 实测：5 行式用法可读状态/命令回执（stop 2.05 ms）；pause→step(4) 实际 4 帧 0.003 s→resume；见 `docs/bridge-library.md` |
 | P5 | 授权门（模式白名单/网络 opt-in/急停）+ 审计日志 | 误操作可回放、可急停 |
 

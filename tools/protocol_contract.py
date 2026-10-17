@@ -15,8 +15,11 @@ import yr_observe as y   # noqa: E402
 
 EXPECT = {
     "MAGIC": 0x4F724152,
-    "VERSION": 7,
-    "SIZE": 2440684,          # == 游戏侧 sizeof(ObsBlock)（v7 = v6 + 生产/支援技能）
+    "VERSION": 8,
+    "SIZE": 2702892,          # == 游戏侧 sizeof(ObsBlock)（v8 = v7 + 建筑放置查询段）
+    "PLACE_OFF": 2440684,     # 放置查询段起始（紧跟 v7 的生产/支援技能段）
+    "len(PLACE_HDR)": 16,
+    "PLACE_MASK_CAP": 262144,
     "MAX_TYPE": 2048,
     "MAX_ENT": 16384,
     "len(TYPE)": 6,
@@ -37,6 +40,7 @@ def check_static() -> list:
         "len(TYPE)": len(y.TYPE), "len(ENT)": len(y.ENT),
         "len(HEADER)": len(y.HEADER), "len(HOUSE)": len(y.HOUSE), "MAX_HOUSE": y.MAX_HOUSE,
         "TERR_DICT_SIZE": y.TERR_DICT_SIZE, "len(TERR_HDR)": len(y.TERR_HDR), "SIZE_BASE": y.SIZE_BASE,
+        "PLACE_OFF": y.PLACE_OFF, "len(PLACE_HDR)": len(y.PLACE_HDR), "PLACE_MASK_CAP": y.PLACE_MASK_CAP,
     }
     bad = []
     for k, v in EXPECT.items():
@@ -45,7 +49,8 @@ def check_static() -> list:
     # 结构尺寸自洽：96 + 2048*48 + 4 + 8*40 + 16384*76
     calc = y.SIZE_BASE + 4 * len(y.TERR_HDR) + 2 * y.TERR_DICT_CAP * y.TERR_DICT_SIZE \
         + y.TERR_HP_CAP * 8 + y.TERR_CHANGE_CAP * 16 + y.TERR_CELL_CAP * 4 \
-        + 4 * 4 + 4 * (y.PROD_CAP * len(y.PROD) + y.SUPER_CAP * len(y.SUPER))
+        + 4 * 4 + 4 * (y.PROD_CAP * len(y.PROD) + y.SUPER_CAP * len(y.SUPER)) \
+        + y.PLACE_HDR_SIZE + y.PLACE_MASK_CAP
     if calc != y.SIZE:
         bad.append("FMT 尺寸自洽失败：%d != %d" % (calc, y.SIZE))
     return bad
