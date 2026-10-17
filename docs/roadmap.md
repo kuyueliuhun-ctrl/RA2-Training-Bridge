@@ -54,7 +54,30 @@
 | **R5** 只读旁路：极小存活段（帧号/in_match/match_id/defeated），主段失效仍能判断游戏在推进 | P2 | ✅ **完成** | 独立 **72 B** 存活段 `Local\RA_r_live_<hash>`（magic `0x4C724152`，每帧写）；`Obs=0` 时只写它；读侧 `alive_report()` + `verdict`（running/write_side_ok/stalled/**gone**，靠 pid 判进程消失）；`Bridge.alive()/liveness()`，主段缺失时 `state()` 退化不抛异常 | `Obs=0` 实例：主段 `obs_ok=0 main_tick=0`，存活段 1 s 心跳 +8536、`frame=89635 in_match=1 match_id` 正常 ⇒ **主段完全不在了也能判断在推进**；`entities()` 抛明确异常不静默 |
 | **R6** 类型名完整性：要么完整，要么同时给 hash 与 INI id | P1 | ✅ **完成** | 类型项 48→**120 B**：`ini_id`（INI 枚举下标）+ `name_len`（≥64 自证截断）+ `ini_name[24]`（INI 段名）；回执侧 `type_ini_id`/`type_ini_name`；库侧 `type_of()` + `_resolve_type()` 双名支持 | 原版 573 条里**12 个显示名重复**（`Light`/`Telephone Pole`/`Army Tent`/`ZZZ Building` 各×4、`Civilian`×3）⇒ 显示名 hash 必然冲突（实测 12 个冲突哈希）；`ini_name` 无空值、最长显示名 45 字符未截断 |
 
-**契约**：`py -3 tools/protocol_contract.py`（静态）与 `--instance <目录>`（活实例）均通过，退出码 0。
+## 本轮需求验收（R1–R6，2026-10-18，可复跑）
+
+验收脚本 `.local/tools/v9_acceptance.py`（本地，不入库；逻辑与下面逐条一致），对活实例 inst12 跑出 **12/12 通过**：
+
+| 需求 | 检查点 | 实测输出 |
+|---|---|---|
+| R1 | 三态取值 | `state=can reason=none`（同一进程内还观测过 `cannot`/`unknown`） |
+| R1 | 独立 seqlock | `build_state` 含 `build_seq`/`build_can`/`build_cannot`/`build_catalog`/`build_flags`… |
+| R1 | 异步就绪 | `state=2 scanned=573/573` |
+| R2 | 显式 reason 位 | `reason=running state=1`（另有 paused/obs_disabled/pre_match/exiting 实测样本） |
+| R2 | 心跳可判停更 | `verdict=running stalled=False age_ms=31` |
+| R4 | 请求侧归属 | `-21 → fault=1`（模型选错） |
+| R4 | 引擎侧归属 | `-26 → fault=2`（引擎状态不满足） |
+| R4 | pre_state 字段 | `pre=not_checked`（该命令类型不做前置，属正常 `-9` 口径） |
+| R5 | 极小存活段字段 | `frame=905039 in_match=1 match_id=1343342042 defeated=0` |
+| R5 | 进程存活判定 | `write_side_alive=True verdict=running` |
+| R6 | hash + INI id 三件套 | `hash=-2024147706 ini_id=0 ini_name=GAPOWR name_len=18 name=Allied Power Plant` |
+| R6 | 截断自证 | `name_truncated=0` |
+
+R3 单独验收：`docs/action-mapping.md` 速览表 **21 行**，动作清单与 `read-inject-bridge-plan.md` §2.4 的 21 项
+**逐项、按序完全一致**（缺 0、多 0），每行都有现状 + 承载方式 + 实测列，§2 另有 40+ 条问题清单。
+
+契约测试：`py -3 tools/protocol_contract.py`（静态）与 `--instance`（活实例）**均 exit 0**。
+
 ## 待验证/风险
 
 - ~~影子 `gamemd.exe` 进程~~ **已查明**：是用户本机 Mental Omega 栈自身启动的（`Syringe.exe` → `gamemd.exe`，以管理员完整性运行故路径不可读），与本项目实例无关。
