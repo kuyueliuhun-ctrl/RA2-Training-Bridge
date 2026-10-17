@@ -265,15 +265,19 @@ k32.GetTickCount.restype = wt.DWORD
 def prodsupers(p, tries=300, types=None):
     """生产队列 + 支援技能（读前后各取一次 seq，保证一致）"""
     seq1 = seq2 = None
+    buf = None
     for _ in range(tries):
         seq1 = ctypes.c_int.from_address(p + 8).value
         if seq1 & 1:
             time.sleep(0.0005); continue
-        buf = ctypes.string_at(p + PROD_OFF, PROD_SIZE)
+        b0 = ctypes.string_at(p + PROD_OFF, PROD_SIZE)
         seq2 = ctypes.c_int.from_address(p + 8).value
         if seq1 == seq2:
+            buf = b0
             break
         time.sleep(0.0005)
+    if buf is None:                       # 一直抢不到一致快照：明确报错，不要用未绑定变量
+        raise RuntimeError("prodsupers: no consistent snapshot after %d tries (seq=%s)" % (tries, seq1))
     vals = struct.unpack("<%dl" % (PROD_SIZE // 4), buf)
     out = {"prod_count": vals[0], "prod_cap": vals[1], "super_count": vals[2], "super_cap": vals[3]}
     b = 4

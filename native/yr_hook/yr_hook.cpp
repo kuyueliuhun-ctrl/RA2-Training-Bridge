@@ -3812,6 +3812,15 @@ void ProcessCommands()
                         if (mem) {
                             pFactory = reinterpret_cast<FactoryClass*>(mem);
                             reinterpret_cast<void(__thiscall*)(void*)>(0x4C98B0u)(pFactory);
+                            // 关键（2026-10-18 定位）：构造本身**不**把对象登记进 FactoryClass::Array（0x4C98B0 反汇编
+                            // 里没有 add 逻辑），引擎的生产管理只认 Array 里的工厂；不在 Array 里的会被当孤儿回收
+                            // （日志实证 factories: array=1 -> 0，随后崩）。这里补登记（幂等）。
+                            if (FactoryClass::Array.FindItemIndex(pFactory) < 0) {
+                                bool const inArr = FactoryClass::Array.AddItem(pFactory);
+                                LogFmt("produce: B2 registered into FactoryClass::Array -> %d (count=%d)",
+                                       inArr ? 1 : 0, FactoryClass::Array.Count);
+                                FlushLog();
+                            }
                         }
                         LogFmt("produce: C created %08X", (unsigned)(uintptr_t)pFactory);
                         FlushLog();
@@ -3836,15 +3845,8 @@ void ProcessCommands()
                                (unsigned)(uintptr_t)pFactory->Object, (int)pFactory->IsSuspended);
                         FlushLog();
                         if (ok && g_produceStep >= 2) {
-                            // 侧栏点击路径同样会做这两步：登记主工厂 + 通知该房更新队列
-                            // v10 修复（produce 崩溃根因）：引擎靠 HouseClass::FactoryPlants 找主工厂/排队，
-                            // 这个数组由**建筑正常完工**时填（我们不经过那条路，所以实测恒为 0）。
-                            // 直接调 SetPrimaryFactory 时它会在空数组上取 front() → 引擎崩（实测 3/4 崩）。
-                            // 因此这里先补登记（幂等：已在表里就不加）。
-                            // 崩溃根因（2026-10-18 干净实例复现）：引擎调 SetPrimaryFactory/Update_FactoriesQueues 时
-                            // 会在 HouseClass::FactoryPlants 上取条目；我们不经过「建筑正常完工」那条路，所以该数组恒为 0
-                            // （日志实证 plants=0），随后引擎在空数组上取 front() → 销毁工厂（array=1 -> 0）→ 崩。
-                            // 修法：调用前把这座生产建筑登记进去（幂等）。
+                            // 侧栏点击路径同样会做这两步：登记主工厂 + 通知该房更新队列。
+                            // 先把生产建筑登记进 FactoryPlants（幂等）：这个数组由「建筑正常完工」填，我们不经过那条路。
                             if (pOwner->FactoryPlants.FindItemIndex(pBld) < 0) {
                                 bool const added = pOwner->FactoryPlants.AddItem(pBld);
                                 LogFmt("produce: F1 registered plant %s -> %d (count=%d cap=%d)",
@@ -3860,6 +3862,23 @@ void ProcessCommands()
                         if (!ok) {
                             err = 10;       // 排产被拒（资金/前置/上限）
                         } else if (g_produceStep >= 3) {
+                            // Unsuspend 前诊断：它内部会调 Object 的虚函数（0x6F47A0 里 [eax+0x88] 取类型），
+                            // 若 Object 不是有效 Techno 实例就会崩。把关键事实先记下来。
+                            {
+                                TechnoClass* const pObj = pFactory->Object;
+                                bool inArray = false;
+                                if (pObj) {
+                                    for (auto const& pT : TechnoClass::Array) {
+                                        if (pT == pObj) { inArray = true; break; }
+                                    }
+                                }
+                                LogFmt("produce: G0 obj=%08X inTechnoArray=%d type=%08X owner=%08X susp=%d",
+                                       (unsigned)(uintptr_t)pObj, inArray ? 1 : 0,
+                                       pObj ? (unsigned)(uintptr_t)pObj->GetType() : 0u,
+                                       pObj ? (unsigned)(uintptr_t)pObj->Owner : 0u,
+                                       (int)pFactory->IsSuspended);
+                                FlushLog();
+                            }
                             LogFmt("produce: G calling Unsuspend");
                             FlushLog();
                             pFactory->Unsuspend(false);

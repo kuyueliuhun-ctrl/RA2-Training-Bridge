@@ -79,6 +79,61 @@ cargo: 0 → 325 → 0 → 375 → 0 → 0 → 275 → 25 → 0 → 25 → 0 →
 `yr_observe.build_cell()` 在 `idx >= len(mask)`（还没评估到该下标）时直接 `mask[idx]` → `IndexError`。
 已改为返回 `level=0/unknown` + `note: not evaluated yet`。
 
+
+## 6. 继续追查 `Unsuspend`（2026-10-18 第二轮，仍未解决）
+
+### 6.1 `Unsuspend` 本身是安全的
+
+反汇编 `0x4C9EA0` 可见它的逻辑很浅：
+
+```
+mov ecx,[esi+0x58]      ; Object
+test ecx,ecx / jne ...  ; Object 为空则看 SpecialItem
+mov al,[esi+0x70]       ; IsSuspended
+test al,al / je 0x4C9FA6  ; 没挂起就直接返回
+...
+call 0x6F47A0           ; Object 的虚函数链（[eax+0x88] 取类型）
+```
+
+加入诊断后实测：
+
+```
+produce: G0 obj=2344A380 inTechnoArray=1 type=21A95FC8 owner=22472D38 susp=1
+produce: G calling Unsuspend
+produce: H Unsuspend ok (progress=0 susp=0)   ← 正常返回
+produce: house 0 -> Allied Power Plant ...
+factories: array=1 plants_total=1             ← 工厂还在
+factories: array=0 plants_total=1             ← 引擎随后销毁它
+→ internal error
+```
+
+⇒ **`Unsuspend` 调用成功、Object 完全有效（在 `TechnoClass::Array` 里、有类型、有 Owner）**，
+崩溃发生在**之后的引擎帧处理**里：引擎发现这个工厂「不该存在」就回收了它，随后访问已释放指针而崩。
+
+### 6.2 试过但无效的修法
+
+| 试法 | 结果 |
+|---|---|
+| `FactoryPlants.AddItem(pBld)` | `plants=1` 了，仍崩（`array=1 → 0`） |
+| 引擎分配器 `0x7C8E17` + 构造 `0x4C98B0`（对齐原版 `0x45036C`） | 仍崩 |
+| `DemandProduction(..., false)`（原版参数） | 仍崩 |
+| `FactoryClass::Array.AddItem(pFactory)` | **代码未执行**：`pBld->Factory` 已有值，不走 `if (!pFactory)` 分支（日志无 `B2` 行）。而 `array=1` 说明引擎确实把工厂放进 Array 了 |
+
+### 6.3 目前的判断（诚实）
+
+`FactoryClass` 的存活依赖原版**侧栏生产记账**的一整套上下文（完工回调、`Production` 计时器启动、
+`FactoryPlants` 与 `Primary_For*` 的一致性）。我目前只重建了「对象 + 指针 + 数组登记」，
+缺的是「让引擎认为它是自己建的」那条链路。继续硬闯需要逐帧跟踪引擎的工厂校验逻辑（0x4CA??? 族），
+成本高且风险大。
+
+**当前策略（已定）**：默认 `ProduceStep=2` —— 跳过 `Unsuspend`。
+代价是**不扣钱**、`progress_x1000` 恒 0；收益是**建筑与单位都能造出来并生效**（实测 5 座建筑 + `Chrono Miner`）。
+这对训练侧已经够用：钱自己按 `GetCost` 记账，完成与否看「产物有没有出现在实体表」。
+
+### 6.4 本轮顺带修掉的读侧 bug
+
+`yr_observe.prodsupers()`：seqlock 一直冲突时 `buf` 可能未绑定 → `UnboundLocalError`。
+已改为显式初始化 + 拿不到一致快照时抛明确异常（而不是用未绑定变量）。
 ## 4. 训练侧怎么用
 
 - **造建筑**：`produce(type)` → `place(x,y)`，两步都要做；`place` 失败会回 `-26`/`-27`。
