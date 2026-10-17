@@ -54,6 +54,13 @@
 | **R5** 只读旁路：极小存活段（帧号/in_match/match_id/defeated），主段失效仍能判断游戏在推进 | P2 | ✅ **完成** | 独立 **72 B** 存活段 `Local\RA_r_live_<hash>`（magic `0x4C724152`，每帧写）；`Obs=0` 时只写它；读侧 `alive_report()` + `verdict`（running/write_side_ok/stalled/**gone**，靠 pid 判进程消失）；`Bridge.alive()/liveness()`，主段缺失时 `state()` 退化不抛异常 | `Obs=0` 实例：主段 `obs_ok=0 main_tick=0`，存活段 1 s 心跳 +8536、`frame=89635 in_match=1 match_id` 正常 ⇒ **主段完全不在了也能判断在推进**；`entities()` 抛明确异常不静默 |
 | **R6** 类型名完整性：要么完整，要么同时给 hash 与 INI id | P1 | ✅ **完成** | 类型项 48→**120 B**：`ini_id`（INI 枚举下标）+ `name_len`（≥64 自证截断）+ `ini_name[24]`（INI 段名）；回执侧 `type_ini_id`/`type_ini_name`；库侧 `type_of()` + `_resolve_type()` 双名支持 | 原版 573 条里**12 个显示名重复**（`Light`/`Telephone Pole`/`Army Tent`/`ZZZ Building` 各×4、`Civilian`×3）⇒ 显示名 hash 必然冲突（实测 12 个冲突哈希）；`ini_name` 无空值、最长显示名 45 字符未截断 |
 
+## 第二轮需求（R7–R8）状态表（2026-10-18，obs v10）
+
+| 需求 | 优先级 | 状态 | 落地 | 实测 |
+|---|---|---|---|---|
+| **R7** mode 枚举回读：v8 无 mode，MODE_NAMES 原出处（已删 NekoMO 段头）无活动来源 | P2 | ✅ **完成** | 找到**引擎权威来源**：`SessionClass::Instance`（0xA8B238，`yrpp/SessionClass.h:59`）+ `GameMode` 字段（`:137`）；枚举 Campaign=0/LAN=3/Internet=4/Skirmish=5（`GeneralDefinitions.h:872`）。obs v10 头部 +`mode`；三态 **-1 读不到** / 0 战役 / 3 LAN / 4 Internet / 5 遭遇战；`yr_observe.MODE_NAMES` 按此建表；`Bridge.state()[mode/mode_name]` | ✅ `mode=5`、`mode_name=skirmish`（spawn 场景）。见 `docs/r7-r8-v10.md` |
+| **R8** 矿格储量 + 采矿车明细：v8 只有 overlay 位域（无储量），采矿车无 cargo，`resources` 整块 `available=False` | P2 | 🟡 **矿格完成 / 采矿车货量字段就位（非零路径未实测）** | **矿格**：`ore` 段（独立 seqlock + 逐格 u16 价值 + `ore_total`/`ore_riched`/`ore_truncated`），数据来自引擎自己的 `CellClass::GetContainedTiberiumIndex()` @0x485010 与 `GetContainedTiberiumValue()` @0x485020（不猜偏移，`yrpp/CellClass.h:162-176` 实证）；换局全量重扫 + `OrePerFrame`（默认 4096）增量。**采矿车**：实体 +`cargo`/`cargo_cap`，来源 `TechnoClass::Tiberium` 的 `StorageClass::GetTotalValue()` @0x6C9600 / `GetTotalAmount()` @0x6C9650 | ✅ 矿格：70×73 `cells=5110 riched=88 total_value=23700 truncated=0`，矿格样例 `(64,39,125)…`；164 实体全部读出无崩溃、非采矿单位 `cargo=0` 正确。**未实测**：采矿车非零货量（场景无采矿车，造车要 `produce`→会崩 P3b-2）；`cargo_cap` 引擎无直接字段恒 0。**诚实限制**：矿被挖走后只在换局重扫，按帧跟随需加变化环（下一轮） |
+
 ## 本轮需求验收（R1–R6，2026-10-18，可复跑）
 
 验收脚本 `.local/tools/v9_acceptance.py`（本地，不入库；逻辑与下面逐条一致），对活实例 inst12 跑出 **12/12 通过**：

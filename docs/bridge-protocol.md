@@ -15,17 +15,17 @@
 - 段内**只由游戏进程写**；外部只读（obs）或写"命令槽 + 序号"（ctrl）。seqlock 约定：`seq` 为奇数 = 正在写，偶数 = 稳定可读。
 - 公平口径：`ObsFilter=1` 时只上报"本机玩家可见"的实体（未探明的敌方单位/建筑不出现），并在头部 `obs_filter=1` 自证。
 
-## 2. obs v9 段布局（**权威**）
+## 2. obs v10 段布局（**权威**）
 
-- `magic = 0x4F724152`（"RArO" 小端）；`version = 9`；`sizeof(ObsBlock) = 2854532` 字节（v6 地形区、v7 生产/支援技能、v8 建筑放置查询、**v9 建造可用性段 + 停更镜像**）。
+- `magic = 0x4F724152`（"RArO" 小端）；`version = 10`；`sizeof(ObsBlock) = 3509960` 字节（v6 地形区、v7 生产/支援技能、v8 建筑放置查询、v9 建造可用性段 + 停更镜像、**v10 模式 + 矿格储量 + 载货量**）。
 - 全部字段 4 字节；字符串为定长 ASCII（含 NUL 填充）。段 = 结构体**原样**平铺，无对齐空洞（x86/4 字节对齐）。
 
-### 2.1 头部（`HEADER`，96 B）
+### 2.1 头部（`HEADER`，100 B）
 
 | 偏移 | 字段 | 含义 |
 |---|---|---|
 | 0 | magic (u32) | `0x4F724152` |
-| 4 | version (u32) | `8` |
+| 4 | version (u32) | `10` |
 | 8 | seq | seqlock 序号（奇=写入中） |
 | 12 | frame | 引擎帧号（`Unsorted::CurrentFrame` 0xA8ED84） |
 | 16 | match_id | 局身份（本 DLL 分配；变化 = 换局，实体 id / 地形缓存 / 命令环全部重置）。来源见 §2.8 |
@@ -48,6 +48,7 @@
 | 84 | rng2 | 同上 Next2 |
 | 88 | obs_filter | 1 = 公平可见口径（ObsFilter=1） |
 | 92 | max_entities | 实体表**编译期**容量（= 16384，读侧完整性校验用） |
+| 96 | mode | **v10（R7）** 本局引擎模式：`-1` 读不到（引擎未就绪）/ `0` 战役 / `3` LAN / `4` Internet / `5` 遭遇战。来源 `SessionClass::Instance.GameMode`（0xA8B238，`yrpp/SessionClass.h:137`；枚举 `GeneralDefinitions.h:872`）。**`-1` 不是战役**，读侧必须区分 |
 
 ### 2.2 类型目录 `types[2048]`（245,760 B，起始偏移 96；每项 **120 B**）
 
@@ -97,6 +98,8 @@
 | 64 | passengers | 当前载员数 |
 | 68 | max_passengers | 类型载员位 |
 | 72 | cap_flags | 位域：b0 工程师 b1 可展开 b2 可载员（与类型目录 flags 同义） |
+| 76 | cargo | **v10（R8）** 载货**价值**（`TechnoClass::Tiberium` 是 `StorageClass`，取 `GetTotalValue()` @0x6C9600）；0 = 空 / 非采矿单位；−1 = 读不到 |
+| 80 | cargo_cap | **v10（R8）** 载货上限；引擎无直接字段，当前恒 0（读侧要上限请用类型侧载货能力） |
 
 **暂缺字段**：`group`（编组号 0-9）。本版 YRpp 未声明对应成员，需要先从引擎反推偏移（P2 未做，改列 **P3**）；
 在此之前「编组」只能通过 ctrl 下发 `assign_group`，读侧拿不到当前编组。
@@ -390,6 +393,46 @@ use b                        # seq 稳定且为偶 → 一致快照
 1. `reason` 是**写侧自述**：进程被硬杀时没有最后一条，读侧只能靠 `pid` 不存在判 `gone`（已实现）；
 2. `stalled` 只在「写侧自称在跑（reason=0）但心跳过期」时给——载入/暂停/菜单期间不写心跳是正常的（那时 reason 也不是 0），不报 stalled；
 3. 多进程现实：Syringe 宿主进程退出时会写 `reason=4`，游戏进程随后的写入会把原因改回真实状态 ⇒ 读到 `exiting` **未必**游戏已退出，要结合 `pid` / `write_side_alive` 判断（如实记录，不粉饰）。
+### 2.12 矿格储量 `ore`（v10，偏移 2,985,608；独立 seqlock `ore_seq`；需求 R8）
+
+数据来源是**引擎自己的**接口，不是猜的偏移：
+
+| 接口 | VA | 语义 | 证据 |
+|---|---|---|---|
+| `CellClass::GetContainedTiberiumIndex()` | 0x485010 | 该格矿种下标（`-1` = 无矿） | `yrpp/CellClass.h:162`（`JMP_THIS`） |
+| `CellClass::GetContainedTiberiumValue()` | 0x485020 | 该格矿**价值**（= 储量 × `TiberiumClass::Value`） | `yrpp/CellClass.h:165` |
+
+**头部（16×long = 64 B）**
+
+| 偏移 | 字段 | 含义 |
+|---|---|---|
+| 0 | ore_seq | 独立 seqlock（奇=写入中/偶=可读；每次写 +2） |
+| 4 | ore_frame | 最近一批写入时的引擎帧 |
+| 8 | ore_match_id | 局身份（与头部 `match_id` 同源；换局即作废） |
+| 12 | ore_width | 格阵宽 |
+| 16 | ore_height | 格阵高 |
+| 20 | ore_origin_x | 格阵原点 X（`MapRect.X`） |
+| 24 | ore_origin_y | 格阵原点 Y |
+| 28 | ore_cells | 已写格数（`width*height`，超容量则截断） |
+| 32 | ore_truncated | 1 = 地图超 `512×512`，只写了前 `ore_cells` 格 |
+| 36 | ore_total | **全图矿价值合计**（可直接当资源量） |
+| 40 | ore_riched | **有矿的格数** |
+| 44..60 | ore_reserved[5] | 预留（读侧按 16×long 解析） |
+
+**逐格数据**：`ore_cell_value[262144]`，**u16/格**（偏移 2,985,672），行优先，`i = (y-origin_y)*width + (x-origin_x)`。
+
+- `0` = 无矿；`>0` = 该格矿**价值**（已压到 65535 上限）。
+- 要「矿石数量」而非价值：除以 `TiberiumClass::Value`（该矿种每单位单价）。
+- u16 的理由：单格矿价值实测在百级（见下），量级足够；训练侧主要判断「哪片矿多 / 是否挖空」。
+
+**节奏**：换局（`match_id` 变）或尺寸变化时从头全量重扫；之后每帧推进 `OrePerFrame` 格（默认 4096，clamp 64..65536），
+单帧不卡顿。**当前只在换局时重扫**——矿被挖走不会自动跟随；需要按帧矿量的训练侧可读 `ore_total` 周期采样，
+或等下一轮加变化环（与 §2.6 地形区的 `terr_changes` 同构）。
+
+**实测**（inst12，Barrel.mmx，70×73）：`ore_cells=5110`、`ore_riched=88`、`ore_total=23700`、`ore_truncated=0`；
+矿格样例 `(64,39,125) (65,39,200) (66,39,200) (67,39,175) (64,40,225) (65,40,300)`。
+
+读侧：`obs.ore(p)` → 头部 + `value[]` + `riched_cells[(x,y,value)]`；CLI `--ore` / `--ore-cells N`。
 ## 3. 实体 id 语义
 
 - id 由本 DLL 分配（`EntityIdFor(ptr)`：指针 → id 的开放寻址哈希，65536 桶；`EntityPtrFor(id)` 用 id 直接索引，O(1)）。
@@ -408,6 +451,7 @@ use b                        # seq 稳定且为偶 → 一致快照
 | `Obs` | 1 | 1 = 写主观测段；0 = **不建主段**，只写 72 B 存活段（§2.11，省内存/验证旁路） |
 | `BuildScan` | 1 | 建造可用性查询开关：0 = 关（canbuild 直接回 -33） |
 | `BuildScanPerFrame` | 32 | canbuild 全表扫描每帧评估类型数（clamp 1..1024） |
+| `OrePerFrame` | 4096 | **v10（R8）** 矿格扫描每帧评估格数（clamp 64..65536）；越小单帧越轻、扫完越慢 |
 | `ProducePrecheck` | 0 | produce 前是否做一次 `CanBuild` 前置查询（只为把答案记进 `pre_state`）；**不是安全开关**，见 §2.7 |
 | `NoWindow` | 1 | 关窗口（IAT 打补丁，`ShowWindow`/`CreateWindowExA`） |
 | `NoSound` | 1 | 关声（IAT 打补丁，Bink/DirectSound；`DirectSoundCreate` 回 `DSERR_NODRIVER`） |
@@ -416,7 +460,9 @@ use b                        # seq 稳定且为偶 → 一致快照
 
 - 布局版本写在头部 `version`。**读侧遇到非本版本直接报错**（`tools/yr_observe.py` 会打印期望/实际版本），不猜布局。
 - 旧版历史：v3 = 全知版（实体 200、类型 512、无新字段）；v4 = 同布局 + 可见性过滤；v5 = 类型 2048 + 名称/属性、实体 16384 容量、8 个新实体字段；v6 = v5 + 地形区（§2.6）；v7 = v6 + 生产队列/支援技能（§2.7）；v8 = v7 + 建筑放置查询段（§2.9）。
-- **本文件即 v9**（2026-10-18）：v8 + 建造可用性段（§2.10，偏移 2,850,348，2148×long）+ 停更镜像（§2.11，偏移 2,854,508，6×long）+ 类型目录每项 48 → **120 B**（加 `ini_id`/`name_len`/`ini_name`，需求 R6）。`sizeof(ObsBlock) = 2854532`。
+- v9（2026-10-18）：v8 + 建造可用性段（§2.10）+ 停更镜像（§2.11）+ 类型目录每项 48 → **120 B**（加 `ini_id`/`name_len`/`ini_name`，需求 R6）。`sizeof = 2854532`。
+- **本文件即 v10**（2026-10-18）：v9 + 头部 `mode`（§2.1，需求 R7）+ 矿格储量段（§2.12，偏移 2,985,608，需求 R8）+ 实体 `cargo`/`cargo_cap`（§2.4）。`sizeof(ObsBlock) = 3509960`。
+  - 偏移连带变化：`PLACE_OFF` 2,588,140 → **2,719,216**；`BUILD_OFF` 2,850,348 → **2,981,424**；`LIVE_MIRROR_OFF` 2,854,508 → **2,985,584**（头部 +4 字节把后面整体推后）。
 - 另有**独立存活段**（§2.11，`Local\RA_r_live_<hash>`，72 B，v1）：与主段解耦，`Obs=0` 时也存在。
 - **v7 之后的行为变更（不改布局）**：局身份检测改为「引擎 `StartScenario` 入口运行时钩子 + 帧边界场景键」双源（§2.8）——MO/Ares 开局路径下 `in_match`/`match_id` 不再是 0。**布局未变**，读侧无需改动。
 - **seqlock 极性**（v6 修正）：``seq` / `terr_seq` 为**奇 = 写入中、偶 = 稳定**，每次写入单调 +2。旧版实现里主 seq 实际恒为偶（写入期间不置奇），读侧只能靠「两次读值相等」兜底；v6 起双端都按标准极性走。
