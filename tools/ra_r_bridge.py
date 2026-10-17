@@ -108,6 +108,20 @@ class Bridge:
                 d["heartbeat_delta"] = b["writer"] - w0
                 d["progressing"] = bool(b["frame"] > f0)
         d["obs_ok"] = self.obs_ok()
+        # 与 liveness() 对齐：alive() 也要能直接判「在推进 / 停更及原因 / 进程没了」
+        # （否则调用方拿到 raw 字段后还要自己算 verdict，正是 R2 想消灭的「静默失读」）
+        age = d.get("age_ms")
+        known_stop = d.get("reason") in (3, 4, 5, 6, 7)
+        d["write_side_alive"] = obs._pid_alive(d.get("pid", 0))
+        d["stalled"] = bool(age is not None and age > 1500 and not known_stop)
+        if not d["write_side_alive"]:
+            d["verdict"] = "gone"
+        elif d["stalled"]:
+            d["verdict"] = "stalled"
+        elif d.get("state") == 1:
+            d["verdict"] = "running"
+        else:
+            d["verdict"] = "write_side_ok"
         return d
 
     def liveness(self, stall_ms: int = 1500) -> dict:

@@ -350,6 +350,7 @@ use b                        # seq 稳定且为偶 → 一致快照
 | `Obs=0`（主段不建） | `obs_ok=0 main_tick=0`；存活段 `reason=obs_disabled`、心跳 1 s 涨 8536、`frame=89635 in_match=1 match_id=1988539154` ⇒ **主段完全不在也照样能判断游戏在推进** |
 | `Obs=0` 时的库行为 | `Bridge.version() = -1`、`obs_ok() = False`、`state()` 退到 `{obs_unavailable: true, reason: 「obs 未存在/未初始化/版本不符」, frame, in_match, live_reason: obs_disabled}`；`entities()` 抛 `RuntimeError(观测主段不可用…)` |
 | 进程已退出（pid 不存在） | `verdict=gone`（`write_side_alive=false`）——**不靠心跳年龄猜**，直接判进程没了 |
+| `Bridge.alive(0.5)` / `liveness()` | 两者**字段一致**（都含 `verdict`/`write_side_alive`/`stalled`/`main_age_ms`）：`verdict=running reason=running frame_delta=2338` |
 
 **启动瞬态实测（2026-10-18，干净状态冷启动，60 ms 采样，`reason` 变化序列）**：
 
