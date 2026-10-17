@@ -15,9 +15,9 @@
 - 段内**只由游戏进程写**；外部只读（obs）或写"命令槽 + 序号"（ctrl）。seqlock 约定：`seq` 为奇数 = 正在写，偶数 = 稳定可读。
 - 公平口径：`ObsFilter=1` 时只上报"本机玩家可见"的实体（未探明的敌方单位/建筑不出现），并在头部 `obs_filter=1` 自证。
 
-## 2. obs v8 段布局（**权威**）
+## 2. obs v9 段布局（**权威**）
 
-- `magic = 0x4F724152`（"RArO" 小端）；`version = 8`；`sizeof(ObsBlock) = 2702892` 字节（v6 起含地形区，v7 起含生产/支援技能，v8 起含建筑放置查询）。
+- `magic = 0x4F724152`（"RArO" 小端）；`version = 9`；`sizeof(ObsBlock) = 2854532` 字节（v6 地形区、v7 生产/支援技能、v8 建筑放置查询、**v9 建造可用性段 + 停更镜像**）。
 - 全部字段 4 字节；字符串为定长 ASCII（含 NUL 填充）。段 = 结构体**原样**平铺，无对齐空洞（x86/4 字节对齐）。
 
 ### 2.1 头部（`HEADER`，96 B）
@@ -49,19 +49,27 @@
 | 88 | obs_filter | 1 = 公平可见口径（ObsFilter=1） |
 | 92 | max_entities | 实体表**编译期**容量（= 16384，读侧完整性校验用） |
 
-### 2.2 类型目录 `types[2048]`（98,304 B，起始偏移 96；每项 48 B）
+### 2.2 类型目录 `types[2048]`（245,760 B，起始偏移 96；每项 **120 B**）
 
 | 项内偏移 | 字段 | 含义 |
 |---|---|---|
-| 0 | hash | `Fnv1a(TypeClass::Name)`（与 `yr_catalog.txt` 对照） |
-| 4 | kind | 1 建筑 / 2 载具 / 3 步兵 / 4 空军 |
+| 0 | hash | `Fnv1a(TypeClass::Name)`（与 `yr_catalog.txt` 对照）。**注意：显示名可以重复**（见下） |
+| 4 | kind | 1 建筑 / 2 载具 / 3 步兵 / 4 空军 / 5 超武 |
 | 8 | sight | 类型视距（格） |
 | 12 | ammo | 类型弹药（0 = 不适用） |
 | 16 | passengers | 类型载员位（0 = 不可载员） |
-| 20 | flags | b0 工程师（步兵） b1 可展开（DeploysInto） b2 可载员 |
-| 24 | name[24] | 类型 ID 原文（ASCII） |
+| 20 | flags | b0 工程师（步兵） b1 可展开（DeploysInto） b2 可载员（超武条目 b3 = 需电） |
+| 24 | **ini_id** | 类别内下标 = `rules(md).ini` 里 `[BuildingTypes]/[VehicleTypes]/[InfantryTypes]/[AircraftTypes]`（超武 `[SuperWeaponTypes]`）的枚举次序；地图/存档里的数字 id 同源 |
+| 28 | **name_len** | 显示名真实长度；**≥ 64 表示被截断**（读侧据此判"名字不完整"，不静默） |
+| 32 | name[64] | 显示名（`TypeClass::Name`，ASCII；引擎里是 `char[0x31]`） |
+| 96 | **ini_name[24]** | INI 段名（`TypeClass::ID`，如 `GAPOWR`；引擎里是 `char[0x18]`） |
 
-目录在**每局开头写一次**（`match_id` 变化时），不再每帧写。
+**为什么要有 ini_id / ini_name（需求 R6「类型名要么完整，要么同时给 hash 与 INI id」）**：
+实测原版目录 573 条里 **12 个显示名重复**（例如 `Light`/`Telephone Pole`/`Army Tent`/`ZZZ Building` 各出现 4 次，`Civilian` 出现 3 次）⇒
+**同名类型的 hash 必然相同**（实测冲突哈希 12 个，最多 4 个类型共用）。所以训练侧要唯一指代一个类型，必须用
+`hash + ini_id`（或 `ini_name`）；名字只是给人读的。名字被截断时 `name_len ≥ 64` 会自证，不会给出"看着完整"的错名。
+
+目录在**每局开头写一次**（`match_id` 变化时），不再每帧写；同时把 `g_catType/g_catHash/g_catIniId` 三张表按同序填好，供建造查询（§2.10）按下标取类型对象。
 
 ### 2.3 逐房 `obs_houses[8]`（起始偏移 96 + 2048×48 + 4 = 98,404；每项 40 B，前面 1 个 `obs_house_count`）
 
@@ -142,8 +150,17 @@ use b                        # seq 稳定且为偶 → 一致快照
 
 头部：`prod_count / prod_cap / super_count / super_cap`（4×long）。超武类型名可从类型目录解析（目录里 kind=5 的条目 = 超武类型）。
 
-**已知限制（诚实记账）**：ctrl `produce` 能成功建起 `FactoryClass` 且 `DemandProduction/Unsuspend` 返回成功（日志 `produce: house 0 -> ...`），
-但引擎随后清掉该工厂的 `Object/QueuedObjects`（实测 `withFactory=0`，建筑未出现在地图上）⇒ **外部驱动生产还差原版侧栏那套记账**，列为待办；
+**已知限制（诚实记账；2026-10-18 加深）**：ctrl `produce` 能成功建起 `FactoryClass` 且 `DemandProduction/Unsuspend` 返回成功（日志 `produce: house 0 -> ...`），
+但引擎随后清掉该工厂的 `Object/QueuedObjects`（实测 `withFactory=0`，建筑未出现在地图上）——根因是 `house->FactoryPlants` 始终为空（日志 `plants_total=0`，
+即原版侧栏那套记账没补），列为待办 P3b-2。
+
+> **⚠️ 危险（本轮实测，务必先读）**：一旦走到「工厂真的建起来 + 排产启动」这条路径，引擎会在约 1 帧后**弹内部错误并崩掉进程**。
+> 崩溃日志序列固定：`produce: house 0 -> Allied Power Plant …` → `factories: array=1 plants_total=0` → `factories: array=0` →
+> `window: dialog text: Yuri's Revenge has encountered an internal error`。4 次实验里 **3 次崩、1 次存活数分钟**（同一份 DLL、同场景、同序列），
+> **未找到稳定的触发条件** ⇒ **不要在任何训练循环里使用 `produce`**，直到 P3b-2 补齐记账。
+> 另：构建期做过一次 A/B，曾以为「produce 前的 `CanBuild` 前置查询」是原因；第 4 次实验推翻了该结论（关掉前置查询照样崩），
+> 所以 `ProducePrecheck` 现在只按「省一次查询」保留，缺省 0（见 §4），**不是**安全开关。
+
 **引擎原生生产（AI/正常侧栏流程）读数正常**：实测 AI 房 `house=1` 在造 `Allied Power Plant`，`progress_x1000=759` ✓。
 
 ### 2.8 局身份检测（`in_match` / `match_id` 的来源与不变式）
@@ -234,6 +251,109 @@ use b                        # seq 稳定且为偶 → 一致快照
 2. 掩码只覆盖声明地图区 `MapRect`。实测存在**超出该区的非空格**（引擎 `GetCellIndex = (Y<<9)+X`，512 宽索引；`TryGetCellAt` 只查常数上界 0x40000），我们**不**把图外格纳入掩码，读 `can_place` 一律返回 `None`（待办记在 `inventory.md`）；
 3. 扫描途中换图 → `place_state = -31`；扫描中再次发起查询 → 旧结果作废、按新类型重扫；
 4. 判定是「当前这一帧的世界状态」：建筑/单位移动后要重扫（同 `req` 的重复投递只会回放旧回执，不会重扫——需要重扫请换 `req`）。
+### 2.10 建造可用性 canbuild（v9，偏移 2,850,348；独立 seqlock build_seq）
+
+**目的（需求 R1）**：给定类型，桥要能以**三态**回答「可造 / 不可造（含原因）/ 未知」，并且与 place 段同形、异步就绪、带独立 seqlock。
+
+**原生判定**：`HouseClass::CanBuild(TechnoTypeClass const* pItem, bool buildLimitOnly, bool allowIfInProduction)`，VA `0x4F7870`
+（`__thiscall` + 3 栈参数，`ret 0xC`；撤销（capstone）确认三类返回点族：`mov eax,1` / `xor eax,eax` / `or eax,0xffffffff`，
+对应 YRpp `CanBuildResult { Buildable=1, Unbuildable=0, TemporarilyUnbuildable=-1 }`）。
+
+**命令（ctrl opcode 8，无副作用）**：`p1` = 类型 hash（**0 = 全表扫描**）、`p2` = 房号（`-1` = 本机玩家）。
+- **定向查询当场算完**：回执直接给三态 `pre_state`（1 可造 / 0 不可造 / -1 暂不可造 / 9 未知）+ `pre_reason`，`error` 文本同时给人类可读答案；
+- **全表查询异步**：每帧评估 `BuildScanPerFrame` 个类型（默认 32），`build_state` 走 `1 → 2`；
+- 错误码：`-21`（类型不在目录里）、`-22`（房不存在）、`-33`（`BuildScan=0` 关闭）、`-35`（扫描起不来，如目录为空）、`-34`（扫描途中目录变了）。
+
+| 段内偏移 | 字段 | 含义 |
+|---|---|---|
+| +0 | build_seq | 独立 seqlock（奇 = 写入中；每批 ±1） |
+| +4 | build_frame | 最近一批写入时的引擎帧号 |
+| +8 | build_match_id | 局身份（换局即作废） |
+| +12 | build_house | 查询房号 |
+| +16 | build_state | 0 无结果/已作废 / 1 扫描中 / 2 完成 / 负 = 错误码 |
+| +20 / +24 | build_total / build_scanned | 需评估类型数 / 已评估类型数 |
+| +28 / +32 / +36 / +40 | build_can / build_cannot / build_temp / build_unknown | 三态计数 |
+| +44 / +48 | build_req_lo / build_req_hi | 请求标识（回填 ctrl 幂等键） |
+| +52 | build_flags | b0 = 定向单类型查询 |
+| +56 | build_type_hash | 定向查询的类型（0 = 全表） |
+| +60 | build_catalog | 扫描开始时的类型目录条数（读侧据此确认下标范围） |
+| +64 | **build_mask[2048]** | **下标 = 类型目录下标**；0 未知 / 1 可造 / 2 不可造 / 3 暂不可造（引擎 -1） |
+| +2112 | **build_reason[2048]** | 原因码：0 无 / 1 没有生产建筑 / 2 资金不足 / 3 到建造上限或临时不可造 / 4 其它（前置/科技/房限制）/ 9 该下标没有可评估的类型对象（超武等） |
+
+**原因码怎么来的（诚实口径）**：引擎只给三态、不给原因，所以原因是**独立探针**的结果，与引擎三态一起上报、两者都不藏：
+先问一次「只查建造上限」的 `CanBuild(type, buildLimitOnly=true, …)`，再查 `type->FindFactory(false, true, true, house)`（有没有能生产的建筑）
+与 `house->Balance < type->GetCost()`（钱够不够），都不匹配则记「其它」。**未细分**的正是「前置/科技不足」这一类
+（引擎内部走建筑前置表，本轮没有把它拆开）；读侧看到的 `other_prerequisite_or_tech` 是**兜底桶**，不是精确判定。
+
+**实测（2026-10-18，stock inst12，Barrel.mmx，573 类型）**：
+
+| 用例 | 结果 |
+|---|---|
+| 定向 `GAPOWR`（本机房还没有建造厂） | `cannot` + `no_producer_building` |
+| 定向 `NukeSpecial`（超武，无建造对象） | `unknown` + `no_type_object` |
+| 定向不存在的类型 `NoSuchTypeZZZ` | 命令状态 `-21`，`fault=1`（模型选错） |
+| 部署 MCV 出建造厂后再问 `GAPOWR` | **`can`**（同一进程内由不可造变可造 ⇒ 查询是活的，不是缓存） |
+| 有建造厂后问 `GAPILE` | `cannot` + `other_prerequisite_or_tech`（要先有电厂，符合规则） |
+| 全表扫描（house 0，573 类型） | `state=2`，can 1 / cannot 560 / unknown 12，**15 ms** 扫完（异步分批，不掉帧） |
+| 全表扫描（AI 房 house 1 / house 2） | can 22 / cannot 539 / unknown 12（有基地的房能造的明显更多） |
+| 原因分布（house 0 全表） | `no_producer_building` 496 + `other_prerequisite_or_tech` 64 |
+
+**诚实限制**：
+1. 三态是**引擎口径**：`allowIfInProduction` 固定用侧栏那版（true），所以「已在产」不会被当成「不可造」；
+2. 原因码里的「其它」是未细分桶（见上）；
+3. 结果是**当前这一帧世界状态**：房子/工厂变化后要换 `req` 重发（同 `req` 只回放旧回执，不会重扫）；
+4. 超武（`kind=5`）没有 `TechnoType` 对象 ⇒ 一律 `unknown`；要用支援技能请走超武通道（`supers[128]`）。
+### 2.11 停更状态与存活旁路（v9，需求 R2 + R5）
+
+**问题**：观测段一旦停更（对局结束 / 载入中 / 暂停 / 退出），读侧只看到「帧号不动」，无法区分「游戏在推进只是这一帧没写」与「写侧死了/退出了」——这就是**静默失读**。
+
+**做法（两处，一处写）**：
+1. **停更镜像**（主段内，偏移 +2,854,508，6×long）：`live_seq, live_writer, live_tick, live_state, live_reason, live_flags`。
+   这 6 个字段写在**主 seqlock 之外**，所以主段快照冻结时它们仍在更新（每帧 1 次）。
+2. **独立存活段**（R5）：`Local\RA_r_live_<hash>`，magic `0x4C724152`（RArL），**72 B**，进程启动（Syringe 握手）就建立、
+   **每帧都写**（含暂停/载入/退出路径）。`Obs=0` 时主段根本不建，只有这一段存在——这就是「主段失效时仍能判断游戏是否在推进」的实现。
+
+| 存活段字段（偏移） | 含义 |
+|---|---|
+| +0 / +4 | magic / version(=1) |
+| +8 | seq（奇 = 写入中） |
+| +12 | writer（写侧心跳，每帧 +1） |
+| +16 | tick（最后写入时刻 `GetTickCount`；同机可比 ⇒ 读侧算年龄） |
+| +20 | frame（引擎帧号） |
+| +24 / +28 | in_match / match_id |
+| +32 | defeated（本机玩家是否已败） |
+| +36 | **state**：1 = 主段在按帧推进 / 0 = 主段停更（原因见 reason） |
+| +40 | **reason**：0 推进中 / 1 未进局 / 2 载入中 / 3 暂停 / 4 正在退出 / 5 主段被 `Obs=0` 关闭 / 6 引擎未就绪 / 7 写侧异常 / 8 对局已结束 |
+| +44 | houses |
+| +48 / +52 | obs_ok / ctrl_ok（本进程是否建起主段 / 命令段） |
+| +56 / +60 | main_tick / main_frame（主段**最后一次真正写入**的时刻与帧号 ⇒ 主段陈旧度可算） |
+| +64 | pid（写侧进程 id，**每次写入都刷新**：Syringe 是「宿主 + 游戏」两个进程，只写一次会拿到已退出宿主的 pid） |
+
+**原因怎么定**：写侧一处推导（`ComputeLiveReason`）：`Obs=0` → 5；引擎模块还没映射 → 6；`ctrl->inMatch` 且没暂停 → 0；
+暂停引用计数 > 0 或训练侧 `paused` → 3；`StartScenario` 已进入但身份未提交 → 2；曾经进过局又回到菜单 → 8；否则 1。
+硬置位（退出）优先：`DllMain(DLL_PROCESS_DETACH)` 写最后一条 `reason=4`（不再读任何引擎对象，只写时间戳/心跳/原因），
+这样**读到陈旧页面的读侧也能知道是「游戏退出了」**。
+
+**读侧**（`tools/yr_observe.py` / `tools/ra_r_bridge.py`）：
+- `alive_report(instance, seconds, stall_ms)` → `{frame, frame_delta, in_match, match_id, defeated, state, reason_name, age_ms, main_age_ms, write_side_alive, stalled, verdict}`；
+  `verdict`：`running`（写侧在动且主段在更新）/ `write_side_ok`（写侧在动但主段停更，原因见 reason）/ `stalled`（**写侧自称在跑**却心跳过期 ⇒ 大概率卡死）/ `gone`（pid 已不存在 ⇒ 进程没了）；
+- `--live`（CLI）与 `Bridge.alive() / liveness()`（库）；主段不可用时 `Bridge.state()` **不抛异常**，改为回 `{obs_unavailable: true, reason, frame, in_match, match_id, defeated, live_reason}`；
+- 需要主段的接口（`entities()/terrain()/build_table()` 等）在无主段时抛**明确异常**，不会静默给空数据。
+
+**实测（2026-10-18，stock inst12）**：
+
+| 用例 | 结果 |
+|---|---|
+| 正常局内 | `state=1 reason=running age_ms=0`；1 s 采样 `frame_delta=2094 heartbeat_delta=2094 progressing=true verdict=running` |
+| `ctrl.pause()`（跳帧暂停） | 主段帧号 **冻结**（224417 → 224417），存活段心跳继续涨（224781 → 225111），`state=0 reason=paused`，`main_age_ms=1172` |
+| `resume()` | `frame_delta=960 verdict=running` |
+| `Obs=0`（主段不建） | `obs_ok=0 main_tick=0`；存活段 `reason=obs_disabled`、心跳 1 s 涨 8536、`frame=89635 in_match=1 match_id=1988539154` ⇒ **主段完全不在也照样能判断游戏在推进** |
+| `Obs=0` 时的库行为 | `Bridge.version() = -1`、`obs_ok() = False`、`state()` 退到 `{obs_unavailable: true, reason: 「obs 未存在/未初始化/版本不符」, frame, in_match, live_reason: obs_disabled}`；`entities()` 抛 `RuntimeError(观测主段不可用…)` |
+
+**诚实限制**：
+1. `reason` 是**写侧自述**：进程被硬杀时没有最后一条，读侧只能靠 `pid` 不存在判 `gone`（已实现）；
+2. `stalled` 只在「写侧自称在跑（reason=0）但心跳过期」时给——载入/暂停/菜单期间不写心跳是正常的（那时 reason 也不是 0），不报 stalled；
+3. 多进程现实：Syringe 宿主进程退出时会写 `reason=4`，游戏进程随后的写入会把原因改回真实状态 ⇒ 读到 `exiting` **未必**游戏已退出，要结合 `pid` / `write_side_alive` 判断（如实记录，不粉饰）。
 ## 3. 实体 id 语义
 
 - id 由本 DLL 分配（`EntityIdFor(ptr)`：指针 → id 的开放寻址哈希，65536 桶；`EntityPtrFor(id)` 用 id 直接索引，O(1)）。
@@ -249,31 +369,43 @@ use b                        # seq 稳定且为偶 → 一致快照
 | `MatchDetect` | 1 | 局身份检测：1 = 开 / 0 = 关 / 2 = 另打诊断行（见 §2.8） |
 | `PlaceScan` | 1 | 建筑放置查询开关：0 = 关（canplace 直接回 -29） |
 | `PlaceScanPerFrame` | 8192 | 放置查询每帧评估格数（clamp 256..65536；越大越快、单帧越重） |
+| `Obs` | 1 | 1 = 写主观测段；0 = **不建主段**，只写 72 B 存活段（§2.11，省内存/验证旁路） |
+| `BuildScan` | 1 | 建造可用性查询开关：0 = 关（canbuild 直接回 -33） |
+| `BuildScanPerFrame` | 32 | canbuild 全表扫描每帧评估类型数（clamp 1..1024） |
+| `ProducePrecheck` | 0 | produce 前是否做一次 `CanBuild` 前置查询（只为把答案记进 `pre_state`）；**不是安全开关**，见 §2.7 |
+| `NoWindow` | 1 | 关窗口（IAT 打补丁，`ShowWindow`/`CreateWindowExA`） |
+| `NoSound` | 1 | 关声（IAT 打补丁，Bink/DirectSound；`DirectSoundCreate` 回 `DSERR_NODRIVER`） |
 
 ## 5. 版本与兼容策略
 
 - 布局版本写在头部 `version`。**读侧遇到非本版本直接报错**（`tools/yr_observe.py` 会打印期望/实际版本），不猜布局。
-- 旧版历史：v3 = 全知版（实体 200、类型 512、无新字段）；v4 = 同布局 + 可见性过滤；v5 = 类型 2048 + 名称/属性、实体 16384 容量、8 个新实体字段；v6 = v5 + 地形区（§2.6）；v7 = v6 + 生产队列/支援技能（§2.7）。**v8 = v7 + 建筑放置查询段（§2.9）**，本文件即 v8。
+- 旧版历史：v3 = 全知版（实体 200、类型 512、无新字段）；v4 = 同布局 + 可见性过滤；v5 = 类型 2048 + 名称/属性、实体 16384 容量、8 个新实体字段；v6 = v5 + 地形区（§2.6）；v7 = v6 + 生产队列/支援技能（§2.7）；v8 = v7 + 建筑放置查询段（§2.9）。
+- **本文件即 v9**（2026-10-18）：v8 + 建造可用性段（§2.10，偏移 2,850,348，2148×long）+ 停更镜像（§2.11，偏移 2,854,508，6×long）+ 类型目录每项 48 → **120 B**（加 `ini_id`/`name_len`/`ini_name`，需求 R6）。`sizeof(ObsBlock) = 2854532`。
+- 另有**独立存活段**（§2.11，`Local\RA_r_live_<hash>`，72 B，v1）：与主段解耦，`Obs=0` 时也存在。
 - **v7 之后的行为变更（不改布局）**：局身份检测改为「引擎 `StartScenario` 入口运行时钩子 + 帧边界场景键」双源（§2.8）——MO/Ares 开局路径下 `in_match`/`match_id` 不再是 0。**布局未变**，读侧无需改动。
 - **seqlock 极性**（v6 修正）：``seq` / `terr_seq` 为**奇 = 写入中、偶 = 稳定**，每次写入单调 +2。旧版实现里主 seq 实际恒为偶（写入期间不置奇），读侧只能靠「两次读值相等」兜底；v6 起双端都按标准极性走。
 - 段大小 = `sizeof(ObsBlock)`；读侧映射同样大小，若不匹配（旧 DLL）`MapViewOfFile` 会失败并明确报错。
 
-## 6. 控制通道 ctrl（**v3 已实现**，2026-10-15；旧 v1/v2 布局作废）
+## 6. 控制通道 ctrl（**v4**，2026-10-18；旧 v1/v2/v3 布局作废）
 
-映射 @@Local\RA_r_ctrl_<tag>@@，magic `0x43724152`（"RArC"），**version 3**，**sizeof(CtrlBlock) = 2432 B**。
+映射 @@Local\RA_r_ctrl_<tag>@@，magic `0x43724152`（"RArC"），**version 4**，**sizeof(CtrlBlock) = 3716 B**。
+
+> v4 相对 v3 的变化：槽从 128 B 涨到 **208 B**（加 `fault`/`pre_state`/`pre_reason`/`type_ini_id`，需求 R4/R6），
+> 槽表基址 376 → **376 不变**但 `slots_off=376` + 16×208 = 3328 ⇒ trailer 在 3704（`last_status`、`idempotent_hits`、**`last_fault`**）。
 
 ### 6.1 布局
 
 | 偏移 | 内容 |
 |---|---|
 | 0 | magic(u32) |
-| 4 | version(u32) = 3 |
+| 4 | version(u32) = 4 |
 | 8 | paused / steps / framesRan / currentFrame / unused / matchId / seed / startFrame / inMatch（9×long） |
 | 44 | cmd_write / cmd_done / cmd_err（3×long） |
 | 56 | **兼容视图** `long legacy[16][5]` = `{seq, opcode, entity_id, p1, p2}` —— 偏移与历史 v1 完全一致，旧脚本（20 B 步长）继续可用 |
-| 376 | **扩展视图** `CtrlSlot slots[16]`，每槽 128 B：10×long `(seq, opcode, entity_id, p1, p2, req_lo, req_hi, type_hash, status, done_frame)` + `type_id[24]` + `error[64]` |
-| 2424 | last_status（最近一次 status） |
-| 2428 | idempotent_hits（因幂等键重复而跳过执行的命令数） |
+| 376 | **扩展视图** `CtrlSlot slots[16]`，每槽 **208 B**：14×long `(seq, opcode, entity_id, p1, p2, req_lo, req_hi, type_hash, status, done_frame, fault, pre_state, pre_reason, type_ini_id)` + `type_id[64]` + `type_ini_name[24]` + `error[64]` |
+| 3704 | last_status（最近一次 status） |
+| 3708 | idempotent_hits（因幂等键重复而跳过执行的命令数） |
+| 3712 | **last_fault**（最近一次 `fault`，见 §6.4） |
 
 两个视图按同一下标 `cmd_write % 16` 寻址：客户端两个视图都写（基本字段一致），**DLL 永远把执行结果写进扩展视图**。
 
@@ -287,6 +419,12 @@ use b                        # seq 稳定且为偶 → 一致快照
 | 4 | deploy | 执行者实体 id | — | — |
 | 5 | produce | 房号（-1 = 本机玩家） | 类型名 FNV-1a hash | 房号（兼容位） |
 | 6 | place | 房号（-1 = 本机玩家） | 目标格 x | 目标格 y |
+| 7 | canplace | 房号（-1 = 本机玩家） | 建筑类型 hash | — |
+| 8 | **canbuild** | 房号（-1 = 本机玩家） | 类型 hash（**0 = 全表扫描**） | — |
+| 9 | **mission** | 执行者实体 id | Mission 下标 0..31（见 §6.5） | 目标实体 id（0 = 无目标） |
+
+类型 hash = `Fnv1a(TypeClass::Name)`（**显示名**）。注意显示名可能重复（§2.2），所以 `SlotSetType` 会把 `type_ini_id`/`type_ini_name`
+一起回填，调用方据此自证「找对了类型」；库侧 `Bridge.type_of()` 支持用 INI 段名（如 `GAPOWR`）反查显示名后再下发。
 
 ### 6.3 状态码（DLL 回填 `status` + `error` + `done_frame`）
 
@@ -304,17 +442,90 @@ use b                        # seq 稳定且为偶 → 一致快照
 | -23 / -24 | no factory building for this type / production request rejected |
 | -25 | factory allocation failed |
 | -26 / -27 | no building awaiting placement / no valid cell near target |
+| -28 / -29 | type is not a building / canplace disabled（`PlaceScan=0`） |
+| -30 / -31 | place scan could not start / map changed during scan |
+| -32 | **invalid mission index（0..31）** |
+| -33 | **canbuild disabled（`BuildScan=0`）** |
+| -34 / -35 | **build catalog changed during scan / build scan could not start** |
 
-### 6.4 幂等
+### 6.4 拒绝归属 fault / pre_state（**需求 R4**，v4 新增）
+
+**要解决的问题**：status 说「被拒了」，但训练侧还要知道**是谁的错**——是模型给了非法输入（选错单位/类型/目标/下标），
+还是训练侧自己的预算/前置判定算错了（以为能造、引擎说不能），还是引擎自己拒绝（状态不满足），还是我们把桥配错了。
+
+槽里三个字段一起给（`pre_state`/`pre_reason` 是**下发前**引擎谓词的答案，`status` 是**下发后**的执行结果）：
+
+| 字段 | 取值 | 含义 |
+|---|---|---|
+| `fault` | 0 | 无（status = 1 或纯引擎拒绝、归属不在两端） |
+| | **1** | **请求侧（模型选错）**：实体/类型/目标不存在或非法、opcode 未知、mission 下标越界 |
+| | **2** | **引擎侧（状态不满足）**：前置谓词说能，但引擎执行时拒绝（如没有待放建筑、无工厂） |
+| | **3** | **桥/配置侧（harness）**：查询被配置关闭、扫描起不来、共享内存问题 |
+| | **4** | **训练侧没算准（precheck 不一致）**：`pre_state` 说「可造/可放」，引擎却拒绝 ⇒ 训练侧的模型/预判错了，不是请求格式问题 |
+| `pre_state` | 1 | 下发前谓词答「可以」（produce：`CanBuild`；place：`CanPlaceHere`；canbuild：三态之一） |
+| | 0 | 答「不可以」 |
+| | -1 | 答「暂时不可以」（引擎 `TemporarilyUnbuildable`） |
+| | 9 | 未知 / 没问（`ProducePrecheck=0` 时的 produce、超武类型等） |
+| | **-9** | 本命令类型不做前置查询（move/attack/stop/deploy/mission 等，属正常） |
+| `pre_reason` | 0/1/2/3/4/9 | 与 canbuild 的原因码同表（§2.10）：0 无、1 没有生产建筑、2 资金不足、3 上限/临时、4 其它、9 无类型对象 |
+
+**判定规则（写在一处，`FaultOf(status, preState)`）**：
+1. `status == 1` → 0；
+2. `status ∈ {-5,-21,-3,-4,-6,-7,-32}`（请求非法） → **1**；
+3. `status ∈ {-33,-34,-35,-1,-2}`（配置/桥） → **3**；
+4. `preState == 1` 且 `status < 0` → **4**（训练侧算准了「能」，引擎不同意）；
+5. 其余（`-23..-31` 等） → **2**。
+
+`type_ini_id` / `type_ini_name`（R6）也在 `SlotSetType` 里回填：`type_hash` 是显示名 hash（可能重复），
+这两个字段给出**唯一**的 INI 身份，调用方可用它们对账「我以为是 GAPOWR，引擎拿到的是不是 GAPOWR」。
+
+**实测（2026-10-18，stock inst11/inst12）**：
+
+| 用例 | status | fault | pre_state | 结论 |
+|---|---|---|---|---|
+| `canbuild` 不存在的类型 | -21 | 1 | -9 | 模型选错 ✓ |
+| `mission` 下标 99（raw opcode 9 / p1=99） | -32 | 1 | -9 | 模型选错 ✓ |
+| `stop` 实体 999999 | -3 | 1 | -9 | 模型选错 ✓ |
+| `place` 没有待放建筑 | -26 | 2 | -9 | 引擎侧 ✓ |
+| `canbuild` 且 `BuildScan=0` | -33 | 3 | -9 | 配置侧（构造用例，见下） |
+| `produce`（`ProducePrecheck=1` 时） | 1 | 0 | 1 | accepted，前置=可造 ✓ |
+| `produce`（`ProducePrecheck=0`） | 1 | 0 | 9 | accepted，未做前置查询 ✓ |
+
+**诚实限制**：fault=4 这条路径**没有在本轮拿到真实触发样本**（需要「前置说能、引擎说不能」的时序窗口，例如钱刚好不够的那一帧）。
+规则已实现并有单测式构造（`canbuild` 掩码与 `produce` 前置共用同一个谓词），但没有实测证据 ⇒ 只作为「约定」记录，等训练侧真实数据验证。
+
+### 6.5 Mission 下标表（opcode 9 的 p1 取值）
+
+引擎 `Mission` 枚举，0..31，名表 VA **0x816CAC**（`docs/actions.md` §2 实测读出 32 条并与 YRpp `enum class Mission` 逐项交叉验证）；
+**`tools/yr_cmd.py` 的 `MISSIONS` 与这张表逐项一致**（这是唯一权威来源，别手抄）：
+
+| 下标 | 名称 | 下标 | 名称 | 下标 | 名称 | 下标 | 名称 |
+|---|---|---|---|---|---|---|---|
+| 0 | Sleep | 8 | Capture | 16 | Unload | 24 | Open |
+| 1 | Attack | 9 | Eaten | 17 | Sabotage | 25 | Patrol |
+| 2 | Move | 10 | Harvest | 18 | Construction | 26 | Paradrop Approach |
+| 3 | QMove | 11 | Area Guard | 19 | Selling | 27 | Paradrop Overfly |
+| 4 | Retreat | 12 | Return | 20 | Repair | 28 | Wait |
+| 5 | Guard | 13 | Stop | 21 | Rescue | 29 | Attack Move |
+| 6 | Sticky | 14 | Ambush | 22 | Missile | 30 | Spyplane Approach |
+| 7 | Enter | 15 | Hunt | 23 | Harmless | 31 | Spyplane Overfly |
+
+**实测（2026-10-18，inst12，Grizzly）**：`Guard` → obs `mission=5` ✓；`Hunt` → `mission=15` ✓；`Retreat` → `mission=4` ✓；
+`raw opcode 9 p1=0` → accepted（Sleep）✓。⇒ opcode 9 是通用「下任务」通道，也是 R3 里多数动作的承载方式（见 `docs/action-mapping.md`）。
+
+> 注意 `13 = Stop` 是**引擎自己的 Stop 任务**，而 ctrl 的 `stop` 动作（opcode 3）下的是 **Guard**（原地守卫），两者语义不同 ——
+> 这一点在 `docs/action-mapping.md` 里单列。
+
+### 6.6 幂等
 
 扩展视图 `req_lo/req_hi` 非 0 时构成请求键：DLL 保留最近 **64** 条 `(req → status, frame)` 记录，重复投递同键**不重复执行**，只回放上次结果并令 `idempotent_hits` +1。（兼容视图客户端不设 req，行为与旧版一致。）
 
-### 6.5 客户端
+### 6.7 客户端
 
 @@tools/yr_cmd.py@@（`status / slots / move / attack / stop / deploy / produce / place / raw`，选项 `--unit --target --cell --type --house --req --wait --opcode`）：
 每次下发都可 `--wait` 轮询本槽 status 并打印 `latency_ms`；退出码 0 = 该命令被接受。
 
-### 6.6 P2 实测（2026-10-15，stock inst09，Barrel.mmx + UnitCount=100）
+### 6.8 P2 实测（2026-10-15，stock inst09，Barrel.mmx + UnitCount=100）
 
 | 用例 | status | 文本 | 往返 |
 |---|---|---|---|
@@ -327,21 +538,30 @@ use b                        # seq 稳定且为偶 → 一致快照
 
 ⇒ 全部往返 **< 2.2 ms**（验收线 10 ms）；同 req 第二次的 `done_frame` 与第一次相同（74895），证明**没有重复执行**。
 
-### 6.7 其它
+### 6.9 其它
 
-- 日志：`ctrl: shared memory ... ready (v3, sizeof=2432 ...)`。
+- 日志：`ctrl: shared memory ... ready (v4, sizeof=3716 ...)`、`obs: shared memory ... (layout v9, sizeof=2854532 ...)`、`live: shared memory ... (v1, sizeof=72)`。
 - 兼容视图的存在是为了不打断已有脚本（`.local/tools/day3_*.py` 等按 20 B 步长读写）；新代码请用扩展视图。
 
 ## 7. 契约测试（改布局必须过）
 
-```python
-import struct, sys; sys.path.insert(0, "tools"); import yr_observe as y
-assert y.MAGIC == 0x4F724152 and y.VERSION == 5
-assert y.SIZE == 1343908                       # == 游戏侧 sizeof(ObsBlock)
-assert y.MAX_TYPE == 2048 and y.MAX_ENT == 16384
-assert len(y.ENT) == 19 and len(y.TYPE) == 6
+**别再手抄断言**——`tools/protocol_contract.py` 是唯一权威，静态部分（不连游戏）与活实例部分都要跑：
+
+```bash
+py -3 tools/protocol_contract.py                          # 静态：布局常量自洽 + sizeof(ObsBlock) == SIZE
+py -3 tools/protocol_contract.py --instance .local/instances/inst12   # 活实例：主段/存活段/canbuild 段 + 读侧自证
 ```
-（WARNING: 这条断言与 `yr_hook.log` 里的 `obs: shared memory ... (layout v5, sizeof=1343908 ...)` 必须一致。）
+
+当前断言（v9 / ctrl v4）：
+
+| 量 | 值 |
+|---|---|
+| obs `version` / `SIZE` | 9 / **2,854,532** |
+| `BUILD_OFF` / `LIVE_MIRROR_OFF` | 2,850,348 / 2,854,508 |
+| 类型项 `TYPE_ENTRY_SIZE` | **120** |
+| 存活段 `LIVE_SIZE` / `LIVE_MAGIC` | 72 / `0x4C724152` |
+| ctrl `version` / `SIZE` / 槽大小 / 槽数 | 4 / **3,716** / **208** / 16 |
+| 实测（2026-10-18，inst12） | `契约检查通过：obs SIZE=2854532 VERSION=9 类型 2048 / 实体 16384（19 字段）；ctrl SIZE=3716 VERSION=4 槽 208 B`，退出码 0 |
 
 ## 8. 与 mo_companion v10 的对照（为什么要这么设计）
 

@@ -15,21 +15,30 @@ import yr_observe as y   # noqa: E402
 
 EXPECT = {
     "MAGIC": 0x4F724152,
-    "VERSION": 8,
-    "SIZE": 2702892,          # == 游戏侧 sizeof(ObsBlock)（v8 = v7 + 建筑放置查询段）
-    "PLACE_OFF": 2440684,     # 放置查询段起始（紧跟 v7 的生产/支援技能段）
+    "VERSION": 9,
+    "SIZE": 2854532,          # == 游戏侧 sizeof(ObsBlock)（v9 = v8 + 建造段 + 停更镜像）
+    "PLACE_OFF": 2588140,     # 放置查询段起始（v9 里前面的类型目录条目变大了，所以整体后移）
+    "BUILD_OFF": 2850348,     # v9：建造可用性段起始（紧跟放置掩码）
+    "LIVE_MIRROR_OFF": 2854508,   # v9：停更镜像（主 seqlock 之外写）
     "len(PLACE_HDR)": 16,
     "PLACE_MASK_CAP": 262144,
+    "len(BUILD_HDR)": 16,
+    "BUILD_HDR_SIZE": 64,
+    "BUILD_CAP": 2048,
+    "len(LIVE_MIRROR)": 6,
+    "TYPE_ENTRY_SIZE": 120,   # v9（R6）：8×long + name[64] + ini_name[24]
     "MAX_TYPE": 2048,
     "MAX_ENT": 16384,
-    "len(TYPE)": 6,
+    "len(TYPE)": 8,
     "len(ENT)": 19,
     "TERR_DICT_SIZE": 36,
     "len(TERR_HDR)": 14,
-    "SIZE_BASE": 1343908,
+    "SIZE_BASE": 1491364,
     "len(HEADER)": 24,
     "len(HOUSE)": 10,
     "MAX_HOUSE": 8,
+    "LIVE_SIZE": 72,          # v9（R5）：独立存活段
+    "LIVE_MAGIC": 0x4C724152,
 }
 
 
@@ -41,6 +50,10 @@ def check_static() -> list:
         "len(HEADER)": len(y.HEADER), "len(HOUSE)": len(y.HOUSE), "MAX_HOUSE": y.MAX_HOUSE,
         "TERR_DICT_SIZE": y.TERR_DICT_SIZE, "len(TERR_HDR)": len(y.TERR_HDR), "SIZE_BASE": y.SIZE_BASE,
         "PLACE_OFF": y.PLACE_OFF, "len(PLACE_HDR)": len(y.PLACE_HDR), "PLACE_MASK_CAP": y.PLACE_MASK_CAP,
+        "BUILD_OFF": y.BUILD_OFF, "len(BUILD_HDR)": len(y.BUILD_HDR), "BUILD_HDR_SIZE": y.BUILD_HDR_SIZE,
+        "BUILD_CAP": y.BUILD_CAP, "LIVE_MIRROR_OFF": y.LIVE_MIRROR_OFF,
+        "len(LIVE_MIRROR)": len(y.LIVE_MIRROR), "TYPE_ENTRY_SIZE": y.TYPE_ENTRY_SIZE,
+        "LIVE_SIZE": y.LIVE_SIZE, "LIVE_MAGIC": y.LIVE_MAGIC,
     }
     bad = []
     for k, v in EXPECT.items():
@@ -50,18 +63,19 @@ def check_static() -> list:
     calc = y.SIZE_BASE + 4 * len(y.TERR_HDR) + 2 * y.TERR_DICT_CAP * y.TERR_DICT_SIZE \
         + y.TERR_HP_CAP * 8 + y.TERR_CHANGE_CAP * 16 + y.TERR_CELL_CAP * 4 \
         + 4 * 4 + 4 * (y.PROD_CAP * len(y.PROD) + y.SUPER_CAP * len(y.SUPER)) \
-        + y.PLACE_HDR_SIZE + y.PLACE_MASK_CAP
+        + y.PLACE_HDR_SIZE + y.PLACE_MASK_CAP \
+        + y.BUILD_HDR_SIZE + 2 * y.BUILD_CAP + 4 * len(y.LIVE_MIRROR)
     if calc != y.SIZE:
         bad.append("FMT 尺寸自洽失败：%d != %d" % (calc, y.SIZE))
     return bad
 
 
 CTRL_EXPECT = {
-    "SIZE": 2432,          # == 游戏侧 sizeof(CtrlBlock)（ctrl v3）
-    "SLOT_SIZE": 128,
-    "legacy_off": 56,      # 兼容视图：与历史 v1 完全一致的偏移
+    "SIZE": 3716,          # == 游戏侧 sizeof(CtrlBlock)（ctrl v4 = v3 + fault/pre_state/pre_reason/类型身份）
+    "SLOT_SIZE": 208,      # 14×long + type_id[64] + type_ini_name[24] + error[64]
+    "legacy_off": 56,      # 兼容视图：与历史 v1 完全一致的偏移（v4 未动 legacy 视图）
     "slots_off": 376,
-    "VERSION": 3,
+    "VERSION": 4,
 }
 
 
@@ -91,6 +105,41 @@ def check_live(instance: str) -> list:
         bad.append("地形区格数不符：%dx%d != %d" % (t["terr_width"], t["terr_height"], t["terr_cells"]))
     if s["entity_count"] > y.MAX_ENT or s["type_count"] > y.MAX_TYPE:
         bad.append("计数越界：entity_count=%d type_count=%d" % (s["entity_count"], s["type_count"]))
+    # v9（R1）：建造段可读性/自洽
+    b = y.build(p, want_mask=False)
+    if b is None:
+        bad.append("建造段不可读（build_seq 一直为奇）")
+    else:
+        if b["build_scanned"] > b["build_total"]:
+            bad.append("建造段进度越界：scanned=%d total=%d" % (b["build_scanned"], b["build_total"]))
+        if b["build_catalog"] > y.BUILD_CAP:
+            bad.append("建造段目录数越界：%d" % b["build_catalog"])
+        if b["build_state"] == 2 and b["build_scanned"] != b["build_total"] and b["build_total"]:
+            bad.append("建造段完成但进度不符：%d/%d" % (b["build_scanned"], b["build_total"]))
+    # v9（R6）：类型目录名字完整性（截断必须自证）
+    for t in s["types"]:
+        if t["name_len"] > 0 and t["name_len"] != len(t["name"]) and not t["name_truncated"]:
+            bad.append("类型名字长度不自证：hash=%d name_len=%d len=%d" % (t["hash"], t["name_len"], len(t["name"])))
+            break
+    # v9（R2）：停更镜像可读（state/reason 由写侧明确给出，读侧不猜）
+    lm = y.live_mirror(p)
+    if lm is None:
+        bad.append("停更镜像不可读（live_tick/live_reason）")
+    elif lm["reason_name"] == "?":
+        bad.append("停更原因码不认识：%d" % lm["live_reason"])
+    # v9（R5）：独立存活段
+    try:
+        lname, lq = y.attach_live(instance)
+        lv = y.live(lq)
+        if lv is None:
+            bad.append("存活段未初始化（magic 不符，name=%s）" % lname)
+        else:
+            if lv["obs_ok"] != 1:
+                bad.append("存活段 obs_ok=0（主段没建起来，检查 Obs 配置）")
+            if lv["frame"] <= 0:
+                bad.append("存活段 frame=%d（写侧还没跑到帧边界？）" % lv["frame"])
+    except SystemExit as ex:
+        bad.append("存活段打不开：%s" % ex)
     return bad
 
 

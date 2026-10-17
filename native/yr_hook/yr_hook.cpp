@@ -535,16 +535,32 @@ void FlushLog();                    // 同上：ProcessCommands 早于其定义�
 struct CtrlSlot
 {
     long seq;          // 1..（非 0 表示该槽有效）
-    long opcode;       // 1=move 2=attack 3=stop 4=deploy 5=produce 6=place
-    long entity_id;    // 执行者实体 id（produce/place 时是房号；-1 = 本机玩家）
-    long p1, p2;       // 参数（move/place：格坐标 x,y；attack：目标实体 id；produce：类型哈希）
+    long opcode;       // 1=move 2=attack 3=stop 4=deploy 5=produce 6=place 7=canplace 8=canbuild 9=mission
+    long entity_id;    // 执行者实体 id（produce/place/canbuild 时是房号；mission 时是执行者单位；-1 = 本机玩家）
+    long p1, p2;       // 参数（move/place：格坐标 x,y；attack：目标实体 id；produce/canplace/canbuild：类型哈希；
+                       //       mission：p1 = 任务下标 0..31，p2 = 目标实体 id（<=0 = 无目标））
     long req_lo;       // 幂等键低 32 位（0 = 不做幂等）
     long req_hi;       // 幂等键高 32 位
-    long type_hash;    // 类型哈希（produce/place 便于人读；0 = 忽略）
+    long type_hash;    // 类型哈希（produce/place/canplace/canbuild 便于人读；0 = 忽略）
     long status;       // DLL 回填：0 未处理 / 1 接受 / 负值 = 错误码（见 §状态码）
     long done_frame;   // DLL 回填：执行时的引擎帧号
-    char type_id[24];  // 类型 ID 文本（诊断用，可空）
-    char error[64];    // DLL 回填：错误文本（空 = 接受）
+    // ---- v4（需求 R4：「谁的问题」）--------------------------------------------------
+    // fault：拒绝归属，训练侧据此分辨"模型选错"还是"训练侧自己没算准"：
+    //   0 = 无（接受）            1 = 模型/调用方选错（请求本身不成立：类型/实体/房号/格子/任务下标不存在或越界）
+    //   2 = 引擎按自己的规则拒绝（资金/前置/上限/无生产建筑/无待放建筑/附近无空格/单位做不了）
+    //   3 = 训练框架或配置（控制未开、模式不支持、查询被配置关闭、幂等重放）
+    //   4 = 前置谓词说"可以"、引擎仍拒绝 ⇒ 训练侧的合法性模型没算准（pre_state = 1）
+    long fault;
+    // pre_state：执行前的**前置谓词**答案（由 DLL 自己问引擎得到的，不是训练侧算的）：
+    //   -9 = 未做前置判定   1 = 可以（引擎说行）   0 = 不可以   -1 = 暂不可以   9 = 未知（全表查询还没扫到）
+    long pre_state;
+    long pre_reason;   // 前置谓词/查询的原因码（canbuild：kBuildReason_*；place：1 可放 / 0 不可放）
+    // ---- v4（需求 R6：类型名完整性）----
+    // 一个类型在命令回执里有四份可对账的标识：显示名（完整或长度自证）、hash、INI 段名、类别内下标。
+    long type_ini_id;      // 类别内下标（INI 列表次序；-1 = 不知道）
+    char type_id[64];      // 显示名（Type->Name，与 obs 类型目录同口径）
+    char type_ini_name[24]; // INI 段名（Type->ID，如 "GAPOWR"）
+    char error[64];        // DLL 回填：错误文本（空 = 接受）
 };
 
 struct CtrlBlock
@@ -567,9 +583,28 @@ struct CtrlBlock
     CtrlSlot slots[16];         // v3 扩展视图
     volatile long last_status;  // v3：最近一次 status（1 = 接受 / 负 = 错误码）
     volatile long idempotent_hits;  // v3：因幂等键重复而跳过执行的命令数
+    volatile long last_fault;       // v4：最近一次 fault（0 无 / 1 模型选错 / 2 引擎拒绝 / 3 框架配置 / 4 前置误判）
 };
 static const unsigned int kCtrlMagic = 0x43724152u;  // "RArC"
 CtrlBlock* g_ctrl = nullptr;
+
+// v4（需求 R4）：拒绝归属 —— 训练侧要能判断"是模型选错，还是训练侧自己没算准"。
+// 判定规则（写侧一处算，读侧只看字段）：
+//   * 先看前置谓词答案 pre_state（由 DLL 直接问引擎得到，不是训练侧算的）：
+//       pre_state == 1（前置谓词说"行"）而引擎仍拒绝  ⇒ fault = 4（训练侧的合法性模型没算准）
+//       pre_state == 0/-1（前置谓词说"不行"）仍下发   ⇒ fault = 1（模型选错：它自己的掩码就写着不许）
+//   * 没有前置谓词的动作（move/attack/mission…）按错误码静态归类（下表 FaultOf）。
+static const long kFault_None     = 0;   // 接受，无归属问题
+static const long kFault_Request  = 1;   // 模型/调用方选错（请求本身不成立）
+static const long kFault_Engine   = 2;   // 引擎按自己的规则拒绝（训练侧应能通过谓词预判）
+static const long kFault_Harness  = 3;   // 训练框架/配置（控制未开、模式不支持、查询被配置关闭、幂等重放）
+static const long kFault_Precheck = 4;   // 前置谓词说"可以"、引擎仍拒绝 ⇒ 训练侧没算准
+// pre_state 取值（前置谓词/查询答案）
+static const long kPre_None    = -9;   // 未做前置判定
+static const long kPre_No      = 0;    // 前置判定：不可以（引擎 0 = Unbuildable）
+static const long kPre_Yes     = 1;    // 前置判定：可以（引擎 1 = Buildable）
+static const long kPre_Temp    = -1;   // 前置判定：暂不可以（引擎 -1 = TemporarilyUnbuildable）
+static const long kPre_Unknown = 9;    // 未知（如全表查询尚未扫到该类型）
 char g_ctrlName[128] = {0};
 
 unsigned int Fnv1a(char const* s)
@@ -610,13 +645,15 @@ void EnsureCtrl()
         return;
     }
     g_ctrl = reinterpret_cast<CtrlBlock*>(p);
-    if (g_ctrl->magic != kCtrlMagic) {
+    if (g_ctrl->magic != kCtrlMagic || g_ctrl->version != 4) {
         memset(g_ctrl, 0, sizeof(CtrlBlock));
         g_ctrl->magic = kCtrlMagic;
-        g_ctrl->version = 3;   // v3：命令槽扩展视图（status/done_frame/error + 幂等键）+ 兼容视图
+        g_ctrl->version = 4;   // v4：槽内加 fault/pre_state/pre_reason/type_ini_id + type_id 加宽到 48（R4/R6）
     }
-    LogFmt("ctrl: shared memory '%s' ready (v3, sizeof=%u, paused=%ld steps=%ld)",
-           g_ctrlName, (unsigned)sizeof(CtrlBlock), g_ctrl->paused, g_ctrl->steps);
+    LogFmt("ctrl: shared memory '%s' ready (v4, sizeof=%u, slot=%u, legacy_off=%u, slots_off=%u, paused=%ld steps=%ld)",
+           g_ctrlName, (unsigned)sizeof(CtrlBlock), (unsigned)sizeof(CtrlSlot),
+           (unsigned)((char*)g_ctrl->legacy - (char*)g_ctrl), (unsigned)((char*)g_ctrl->slots - (char*)g_ctrl),
+           g_ctrl->paused, g_ctrl->steps);
 }
 
 // ---- 观测快照（帧边界写入；seqlock：seq 奇=写入中，偶=稳定）-------------------------
@@ -632,16 +669,27 @@ static const long kObsTypeFlag_Deployable = 2;   // 有 DeploysInto（可展开/
 static const long kObsTypeFlag_Transport  = 4;   // 可载员（type->Passengers > 0）
 
 // 类型目录条目（训练侧用 hash 指代类型，v5 起同时带名称/视距/载员等类型级属性）
+// v9（需求 R6「类型名完整性」）：name 24 -> 48，并补两个字段，使每个类型**完整可指代**：
+//   - name_len：引擎名字的真实长度；>= sizeof(name) 时表示被截断（读侧据此判"不完整"，不再静默）
+//   - ini_id  ：该类型在其类别数组里的下标 = rules(md).ini 里 [BuildingTypes]/[VehicleTypes]/
+//               [InfantryTypes]/[AircraftTypes] 的枚举次序（地图/存档里的数字 id 同源）
+// 口径：类型身份 = hash，或 (kind, ini_id)；名字是给人读的第三份标识。
 struct ObsTypeEntry
 {
-    long hash;
-    long kind;
+    long hash;         // Fnv1a(name)：跨会话/跨局稳定的主键（命令通道也用它指代类型）
+    long kind;         // 1 建筑 2 载具 3 步兵 4 飞行器 5 超武
     long sight;        // 类型视距（格）
     long ammo;         // 类型弹药（0 = 不适用）
     long passengers;   // 类型载员位
     long flags;        // kObsTypeFlag_*
-    char name[24];     // 类型 ID（TypeClass::Name，ASCII）
+    long ini_id;       // v9（R6）：类别内下标 = rules(md).ini 列表次序（地图/存档数字 id 同源）
+    long name_len;     // v9（R6）：显示名真实长度（>= sizeof(name) 表示被截断）
+    char name[64];     // v9（R6）：显示名（TypeClass::Name，ASCII；引擎里是 char[0x31]）
+    char ini_name[24]; // v9（R6）：INI 段名（TypeClass::ID，如 "GAPOWR"；引擎里是 char[0x18]）
 };
+
+// v9：显示名字段长度（读侧按 name_len >= 此值 判截断；写侧用 sizeof(ObsTypeEntry::name)）
+static const long kObsTypeNameLen = 64;
 
 // 单个房屋的经济/控制状态（供多受控玩家使用）
 struct ObsHouse
@@ -722,6 +770,37 @@ struct ObsSuperEntry
 static const long kObsTerrMax       = 512 * 512;   // 格阵容量（地图超限则截断并置位）
 static const long kObsPlaceMax      = 512 * 512;   // v8：建筑放置查询的格阵容量（与地形区同口径）
 static const long kObsPlaceHdrLongs = 16;          // v8：放置查询头部字段数（16×long = 64 B）
+// ---- v9（需求 R1）建造可用性查询：结构与 place 段同形（16×long 头 + 每下标 1 B 掩码）------
+// 语义：对"房 H 能不能造类型 T"逐类型调用引擎自己的 HouseClass::CanBuild(0x4F7870)，
+//       三态（可造/不可造/暂不可造）+ 原因码写进 build_mask/build_reason；下标 = 类型目录下标。
+//       build_state：0 无结果/已作废，1 扫描中，2 完成，负 = 错误码（同 ctrl status 口径）。
+//       独立 seqlock（build_seq），每批写入前后各 +1（奇=写入中）。
+static const long kObsBuildMax      = 2048;   // 建造查询容量（= 类型目录容量，下标一一对应）
+static const long kObsBuildHdrLongs = 16;     // 建造查询头部字段数（16×long = 64 B）
+// build_mask 取值（三态 + 未知）
+static const long kBuild_Unknown = 0;   // 未知：还没扫到 / 该下标没有可评估的类型（超武等）
+static const long kBuild_Can     = 1;   // 可造（引擎返回 1 = Buildable）
+static const long kBuild_Cannot  = 2;   // 不可造（引擎返回 0 = Unbuildable）
+static const long kBuild_Temp    = 3;   // 暂不可造（引擎返回 -1 = TemporarilyUnbuildable）
+// build_reason 取值（不可造时的原因；引擎返回值为准，细分靠独立探针，见 BuildReasonText）
+static const long kBuildReason_None       = 0;
+static const long kBuildReason_NoFactory  = 1;   // 找不到能生产该类型的建筑（type->FindFactory）
+static const long kBuildReason_NoMoney    = 2;   // 资金不足（Balance < GetCost()）
+static const long kBuildReason_LimitTemp  = 3;   // 建造上限/临时不可造（limitOnly 检查为假 或引擎返回 -1）
+static const long kBuildReason_Other      = 4;   // 其它（前置/科技/房限制等，未细分）
+static const long kBuildReason_NoType     = 9;   // 该下标没有可评估的类型对象（超武 / 目录空洞）
+static int  g_buildScan     = 1;    // BuildScan（1 = 允许 canbuild 查询；0 = 直接回 -33）
+static long g_buildPerFrame = 32;   // BuildScanPerFrame（每帧评估多少类型；clamp 见 kBuildPerFrame*）
+// ProducePrecheck（v9/R4）：1 = produce 前先问一次 HouseClass::CanBuild 把答案记进 pre_state；
+// **0 = 缺省**（2026-10-18 实测 A/B 后改成保守值）。
+// 证据：同一份 DLL、同一场景、同一序列（部署 MCV → 问 GAPOWR 可造性 → produce GAPOWR）：
+//   * ProducePrecheck=1：produce 返回 accepted，但引擎随即释放我们建的工厂（日志 factories: array=1 -> 0，
+//     plants_total=0），约 1 帧后弹 "Yuri's Revenge has encountered an internal error"（复现 2 次）；
+//   * ProducePrecheck=0：同一序列 produce accepted，实例持续 running 数分钟（无崩溃）。
+// 也就是说：**这次前置查询与 produce 组合会让引擎崩**（原因未定位到具体副作用；已知外部 produce 本身
+// 就缺原版侧栏那套记账，见 docs/bridge-protocol.md §2.7）。默认关闭，需要 pre_state/fault=4 判定时
+// 显式打开，并接受该风险。canbuild 查询本身（573 类型 × 2 次 CanBuild）多次实测无问题。
+static int  g_producePrecheck = 0;
 static const long kObsTerrDictCap   = 256;         // 类型字典容量（用引擎数组下标直存）
 static const long kObsTerrHpCap     = 2048;        // 可破坏物 HP 稀疏表容量
 static const long kObsTerrChangeCap = 256;         // 变化环容量
@@ -867,17 +946,57 @@ struct ObsBlock
     volatile long place_req_hi;
     volatile long place_flags;        // b0 = 地图超容量被截断
     unsigned char place_mask[kObsPlaceMax];   // 1 = 引擎裁定"可放"
+    // ---- v9（R1）：建造可用性查询（"这个房能不能造这个类型"的原生裁定）----
+    // 头部 16×long：build_seq build_frame build_match_id build_house build_state build_total
+    //   build_scanned build_can build_cannot build_temp build_unknown build_req_lo build_req_hi
+    //   build_flags build_type_hash build_catalog
+    //   （build_flags b0 = 定向单类型查询；b1 = 类型目录为空；build_catalog = 扫描开始时的目录条数）
+    // 掩码：build_mask[i] = kBuild_*（下标 = 类型目录下标）；build_reason[i] = kBuildReason_*
+    volatile long build_seq;
+    volatile long build_frame;
+    volatile long build_match_id;
+    volatile long build_house;
+    volatile long build_state;
+    volatile long build_total;
+    volatile long build_scanned;
+    volatile long build_can;
+    volatile long build_cannot;
+    volatile long build_temp;
+    volatile long build_unknown;
+    volatile long build_req_lo;
+    volatile long build_req_hi;
+    volatile long build_flags;
+    volatile long build_type_hash;
+    volatile long build_catalog;
+    unsigned char build_mask[kObsBuildMax];
+    unsigned char build_reason[kObsBuildMax];
+    // ---- v9（R2）：停更/存活状态镜像。权威副本在独立的 Local\RA_r_live_<hash> 段（R5），
+    //      两处由 LiveTick() 同一次写入同值落盘；这几个字段在主 seqlock **之外**写，
+    //      所以即使主段快照不再更新（暂停/载入/退出），读侧仍能读到"为什么停"。
+    volatile long live_seq;      // 镜像自身 seqlock（奇=写入中）
+    volatile long live_writer;   // 写侧心跳（每帧 +1）
+    volatile long live_tick;     // 最后写入时刻（GetTickCount，同机可比）
+    volatile long live_state;    // 1 = 主段在按帧推进 / 0 = 主段停更
+    volatile long live_reason;   // kLive_*（0 推进中 / 1 未进局 / 2 载入中 / 3 暂停 / 4 正在退出 / …）
+    volatile long live_flags;    // b0 = 独立 live 段已建立 / b1 = 主段本次写入成功
 };
 static const unsigned int kObsMagic = 0x4F724152u;  // "RArO"
 ObsBlock* g_obs = nullptr;
 
 // 观测口径开关（EnsureObs 需要它决定写入的版本号，所以定义放在这里）
 static int g_obsFilter = 0;   // 1 = 只给"本机玩家可见"信息；0 = 全知（调试）
+// Obs（v9 / 需求 R5）：1 = 建并写主观测段（默认）；0 = **不建主段**，只写极小存活段。
+// 用途：省内存（主段 2.7 MB）与每帧写量；也是"主段失效时仍能判断游戏是否在推进"的实际用法。
+static int g_obsEnabled = 1;
 
 void EnsureObs()
 {
     if (g_obs)
         return;
+    if (!g_obsEnabled) {
+        LogFmt("obs: disabled by config (Obs=0) -> only the live segment (RA_r_live) is written");
+        return;
+    }
     char name[128];
     char dir[MAX_PATH]{};
     GetModuleFileNameA(nullptr, dir, MAX_PATH);
@@ -896,15 +1015,17 @@ void EnsureObs()
         return;
     }
     g_obs = reinterpret_cast<ObsBlock*>(p);
-    if (g_obs->magic != kObsMagic) {
+    if (g_obs->magic != kObsMagic || g_obs->version != 9) {
+        // version 也要查：同名的旧块（v8 及更早）布局不同，必须整块重置——否则读侧会按新偏移误读旧数据
         memset(g_obs, 0, sizeof(ObsBlock));
         g_obs->magic = kObsMagic;
-        g_obs->version = 8;          // v8：v7 全部内容 + 建筑放置查询（place_mask + place_* 头）
+        g_obs->version = 9;          // v9：v8 全部内容 + 建造可用性段（R1）+ 停更状态镜像（R2）
     }
     g_obs->obs_filter = g_obsFilter ? 1 : 0;
     g_obs->max_entities = kObsEntityCap;
-    LogFmt("obs: shared memory '%s' ready (layout v8, sizeof=%u, typeCap=%ld, entityCap=%ld, maxEntities=%d, terrCap=%ld, prodCap=%ld, superCap=%ld, placeCap=%ld)",
-           name, (unsigned)sizeof(ObsBlock), kObsTypeCap, kObsEntityCap, g_obsMaxEntities, kObsTerrMax, kObsProdCap, kObsSuperCap, kObsPlaceMax);
+    LogFmt("obs: shared memory '%s' ready (layout v9, sizeof=%u, typeEntry=%u, typeCap=%ld, entityCap=%ld, maxEntities=%d, terrCap=%ld, prodCap=%ld, superCap=%ld, placeCap=%ld, buildCap=%ld)",
+           name, (unsigned)sizeof(ObsBlock), (unsigned)sizeof(ObsTypeEntry), kObsTypeCap, kObsEntityCap,
+           g_obsMaxEntities, kObsTerrMax, kObsProdCap, kObsSuperCap, kObsPlaceMax, kObsBuildMax);
 }
 
 // ---- 实体身份表（指针 -> 局内稳定 id）------------------------------------------------
@@ -1084,6 +1205,201 @@ static void EngineUnpause(char const* why)
     g_enginePaused = false;
     LogFmt("pause: ENGINE unpause (%s): call=%.1f us, Scenario+0x62C=%ld",
            why, QpcUs(t0, t1), PauseRefCount());
+}
+
+// ---- 存活旁路 + 停更原因（v9；需求 R2/R5）--------------------------------------------------
+// R2：观测段不得中途停更 —— 一旦停更必须有显式状态位说明原因（对局结束/载入中/暂停/退出…），
+//     不能静默失读。R5：再给一个**极小**的只读段（帧号 / in_match / match_id / defeated），
+//     主段不可用（版本不符、未创建、已停更）时也能判断"游戏是否还在推进"。
+// 做法：
+//   * 独立共享内存 Local\RA_r_live_<hash>（LiveBlock，72 B），**每帧都写**（含暂停/载入/退出路径）；
+//   * obs 头里的 live_* 是同一份值的镜像，写在**主 seqlock 之外**（暂停时主段快照冻结、镜像仍在动）；
+//   * "为什么停"由写侧用 reason 明确给出；"是不是死了"由读侧用 tick 差判定（写侧不猜自己在崩）。
+static const unsigned int kLiveMagic   = 0x4C724152u;   // "RArL"
+static const unsigned int kLiveVersion = 1;
+// live_reason：主段停更/状态的原因码
+static const long kLive_Running  = 0;   // 局内推进中（主段在更新）
+static const long kLive_PreMatch = 1;   // 未进局（菜单 / 尚未开局）
+static const long kLive_Loading  = 2;   // 正在载入场景（StartScenario 已进入，局身份尚未提交）
+static const long kLive_Paused   = 3;   // 帧被暂停（训练侧 paused 或引擎暂停引用计数 > 0）
+static const long kLive_Exiting  = 4;   // 写侧正在退出（进程 detach 时写下的最后一条）
+static const long kLive_ObsOff   = 5;   // 主段按配置关闭（Obs=0）：只有 live 段在更新
+static const long kLive_NoEngine = 6;   // 引擎尚未就绪（obs 还没开始写）
+static const long kLive_Error    = 7;   // 写侧异常（共享内存/映射失败等）
+static const long kLive_Ended    = 8;   // 对局已结束 / 退回菜单（曾经进过局）
+
+static const char* LiveReasonText(long r)
+{
+    switch (r) {
+    case kLive_Running:  return "running";
+    case kLive_PreMatch: return "pre_match";
+    case kLive_Loading:  return "loading";
+    case kLive_Paused:   return "paused";
+    case kLive_Exiting:  return "exiting";
+    case kLive_ObsOff:   return "obs_disabled";
+    case kLive_NoEngine: return "engine_not_ready";
+    case kLive_Error:    return "writer_error";
+    case kLive_Ended:    return "match_ended";
+    default:             return "unknown";
+    }
+}
+
+// 布局（写侧与读侧按偏移读；Python 侧 tools/yr_observe.py 的同名常量必须逐字段一致）
+struct LiveBlock
+{
+    unsigned int magic;      // 'RArL'
+    unsigned int version;    // 1
+    volatile long seq;       // 奇 = 写入中 / 偶 = 稳定
+    volatile long writer;    // 写侧心跳（每帧 +1；读侧据此判断"写侧还活着"）
+    volatile long tick;      // 最后写入时刻（GetTickCount，同机可比 → 读侧算陈旧毫秒数）
+    volatile long frame;     // 引擎帧号（0xA8ED84）
+    volatile long in_match;
+    volatile long match_id;
+    volatile long defeated;  // 本机玩家是否已判负（0/1）
+    volatile long state;     // 1 = 主段在按帧推进 / 0 = 主段停更（原因见 reason）
+    volatile long reason;    // kLive_*
+    volatile long houses;    // 场上房屋数（诊断）
+    volatile long obs_ok;    // 1 = 本进程已建立主段（obs）映射
+    volatile long ctrl_ok;   // 1 = 本进程已建立命令段（ctrl）映射
+    volatile long main_tick; // 主段最后一次真正写入的时刻
+    volatile long main_frame;// 主段最后一次真正写入时的帧号
+    volatile long pid;       // 写侧进程 id（判断是否换了进程）
+    volatile long reserved;
+};
+static LiveBlock* g_live = nullptr;
+static char  g_liveName[128] = {0};
+static long  g_liveForce = -1;        // >=0：硬置位原因（退出/错误/关闭），优先于推导
+static long  g_liveEverMatch = 0;     // 曾进过局（用于区分"未进局"与"对局已结束"）
+static long  g_liveWrites = 0;        // 写侧心跳累计（诊断）
+
+void EnsureLive()
+{
+    if (g_live)
+        return;
+    char dir[MAX_PATH]{};
+    GetModuleFileNameA(nullptr, dir, MAX_PATH);
+    for (int i = (int)lstrlenA(dir) - 1; i >= 0; --i) {
+        if (dir[i] == 92) { dir[i] = 0; break; }
+    }
+    _snprintf_s(g_liveName, sizeof(g_liveName), _TRUNCATE, "Local\\RA_r_live_%08X", Fnv1a(dir));
+    HANDLE hm = CreateFileMappingA(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, sizeof(LiveBlock), g_liveName);
+    if (!hm) {
+        LogFmt("live: CreateFileMapping('%s') failed err=%lu", g_liveName, GetLastError());
+        return;
+    }
+    void* p = MapViewOfFile(hm, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(LiveBlock));
+    if (!p) {
+        LogFmt("live: MapViewOfFile failed err=%lu", GetLastError());
+        return;
+    }
+    g_live = reinterpret_cast<LiveBlock*>(p);
+    if (g_live->magic != kLiveMagic || g_live->version != (unsigned)kLiveVersion) {
+        memset(g_live, 0, sizeof(LiveBlock));
+        g_live->magic = kLiveMagic;
+        g_live->version = (unsigned)kLiveVersion;
+    }
+    g_live->pid = (long)GetCurrentProcessId();
+    LogFmt("live: shared memory '%s' ready (v%u, sizeof=%u)", g_liveName, kLiveVersion, (unsigned)sizeof(LiveBlock));
+}
+
+// 引擎模块是否已经映射：Syringe 是"调试宿主"式加载，handshake 阶段 gamemd.exe 还没进地址空间，
+// 那时读引擎全局（0xA8ED84 / ScenarioClass::Instance / HouseClass::Array）就是读未映射页 → AV。
+// 实测教训（2026-10-18）：handshake 里无条件 LiveTick 会让进程在 "Handshake: Calling" 那一步直接消失。
+static bool GameMapped()
+{
+    return GetModuleHandleA("gamemd.exe") != nullptr;
+}
+
+// 推导当前原因（不含硬置位）
+static long ComputeLiveReason()
+{
+    if (!g_obsEnabled)
+        return kLive_ObsOff;          // 主段按配置关闭：只有存活段在更新
+    if (!GameMapped())
+        return kLive_NoEngine;        // 引擎未映射：只报状态，不碰引擎内存
+    if (g_ctrl && g_ctrl->inMatch) {
+        long const ref = PauseRefCount();
+        if (ref > 0 || (g_ctrl->paused && g_ctrl->steps <= 0))
+            return kLive_Paused;
+        return kLive_Running;
+    }
+    long const ref = PauseRefCount();
+    if (ref > 0)
+        return kLive_Paused;
+    if (g_scenPending)
+        return kLive_Loading;
+    if (g_liveEverMatch)
+        return kLive_Ended;
+    return kLive_PreMatch;
+}
+
+// 每帧调用一次（主路径与暂停路径都要调；mainWrote = 本帧主段是否真的写了快照）
+void LiveTick(bool mainWrote, char const* why)
+{
+    if (!g_live)
+        EnsureLive();
+    if (!g_live && !g_obs)
+        return;
+    long const tick = (long)GetTickCount();
+    long frame = 0, defeated = 0, houses = 0;
+    long const inMatch = (g_ctrl && g_ctrl->inMatch) ? 1 : 0;
+    long const matchId = g_ctrl ? g_ctrl->matchId : 0;
+    if (GameMapped()) {      // 只有引擎已映射时才读它的全局（否则读未映射页 = AV）
+        frame = *reinterpret_cast<volatile long*>(0xA8ED84u);
+        HouseClass* me = HouseClass::CurrentPlayer;
+        if (me)
+            defeated = me->Defeated ? 1 : 0;
+        houses = HouseClass::Array.Count;
+    }
+    if (inMatch)
+        g_liveEverMatch = 1;
+    long reason = g_liveForce;
+    if (reason < 0)
+        reason = ComputeLiveReason();
+    if (mainWrote) {
+        if (g_live) {
+            g_live->main_tick = tick;
+            g_live->main_frame = frame;
+        }
+    }
+    if (g_live) {
+        g_live->seq += 1;                 // 奇：写入中
+        g_live->writer += 1;
+        g_live->tick = tick;
+        g_live->frame = frame;
+        g_live->in_match = inMatch;
+        g_live->match_id = matchId;
+        g_live->defeated = defeated;
+        g_live->state = mainWrote ? 1 : 0;
+        g_live->reason = reason;
+        g_live->houses = houses;
+        g_live->obs_ok = g_obs ? 1 : 0;
+        g_live->ctrl_ok = g_ctrl ? 1 : 0;
+        // 每次都刷新 pid：Syringe 是"宿主 + 游戏"两个进程（--detach 后宿主退出、游戏继续），
+        // 只在 EnsureLive 里写一次 pid 会让读侧拿到已退出宿主的 pid（实测踩过）。
+        g_live->pid = (long)GetCurrentProcessId();
+        g_live->seq += 1;                 // 偶：稳定
+        ++g_liveWrites;
+    }
+    if (g_obs) {   // 镜像（在主 seqlock 之外写，主段冻结时仍然更新）
+        g_obs->live_seq += 1;
+        g_obs->live_writer = g_live ? g_live->writer : 0;
+        g_obs->live_tick = tick;
+        g_obs->live_state = mainWrote ? 1 : 0;
+        g_obs->live_reason = reason;
+        g_obs->live_flags = (g_live ? 1 : 0) | (mainWrote ? 2 : 0);
+        g_obs->live_seq += 1;
+    }
+    if (why && why[0])
+        LogFmt("live: state=%d reason=%ld(%s) frame=%ld in_match=%ld defeated=%ld (%s)",
+               mainWrote ? 1 : 0, reason, LiveReasonText(reason), frame, inMatch, defeated, why);
+}
+
+// 硬置位：进程退出/写侧异常/主段被配置关闭时使用（之后 LiveTick 都用它）
+static void LiveForce(long reason, char const* why)
+{
+    g_liveForce = reason;
+    LiveTick(false, why);
 }
 
 
@@ -2227,6 +2543,322 @@ static void PlaceTick()
     }
 }
 
+// ---- 建造可用性查询（v9；需求 R1）---------------------------------------------------------
+// 需求：给定类型，桥以三态返回"可造 / 不可造（含原因）/ 未知"；结构与 place 段相同、异步就绪、
+//       独立 seqlock。
+// 做法：对"房 H × 类型目录里的每个类型"调用引擎自己的
+//       HouseClass::CanBuild(0x4F7870, __thiscall(this, type, buildLimitOnly, allowIfInProduction))
+//       —— 与侧栏/生产路径同源，返回三态：1 = Buildable、0 = Unbuildable、-1 = TemporarilyUnbuildable。
+//       结果 1 B/类型写进 build_mask（下标 = 类型目录下标），原因码写进 build_reason；
+//       类型身份由目录条目给出（hash / kind + ini_id / 名字），不靠下标猜。
+// 异步：类型数量大（原版数百、MO 上千），一帧全扫会掉帧 ⇒ 每帧评估 BuildScanPerFrame 个类型；
+//       定向单类型查询（p1 = 类型 hash ≠ 0）当场算完，并把答案同时回填到命令槽 pre_state/pre_reason。
+// 原因码：引擎 CanBuild 只给三态、不给原因，所以原因是**独立探针**的结果（先问 limitOnly 版，
+//       再查 FindFactory / 资金），探针结论与引擎三态一起上报，两者都不藏（见 BuildReasonText）。
+static const long kBuildPerFrameMin = 1;
+static const long kBuildPerFrameMax = 1024;
+
+struct BuildQuery
+{
+    HouseClass* house = nullptr;
+    long houseIdx = -1;
+    long catalog = 0;        // 扫描开始时的类型目录条数（读侧据此确认下标范围）
+    long stamp = 0;          // 扫描开始时的目录版本（换局/重建目录时作废）
+    long startIdx = 0;
+    long total = 0;
+    long scanned = 0;
+    long can = 0, cannot = 0, temp = 0, unknown = 0;
+    long reqLo = 0, reqHi = 0;
+    long typeHash = 0;       // 0 = 全表
+    bool single = false;
+    bool active = false;
+    DWORD startTick = 0;
+};
+static BuildQuery g_build;
+static long g_buildDone = 0;      // 完成过的查询数（诊断）
+static long g_buildLastMs = 0;    // 上一次查询总耗时（ms，诊断）
+// 类型目录 → 引擎类型对象（在 WriteObs 写目录时同序填；下标必须与 obs types[] 一一对应）
+static TechnoTypeClass* g_catType[kObsTypeCap] = {nullptr};
+static long             g_catHash[kObsTypeCap] = {0};
+static long             g_catKind[kObsTypeCap] = {0};
+static long             g_catIniId[kObsTypeCap] = {0};   // v9（R6）：类别内下标（INI 列表次序）
+static long             g_catStamp = 0;          // 目录版本（每次重建 +1）
+
+static char const* BuildReasonText(long r)
+{
+    switch (r) {
+    case kBuildReason_None:      return "none";
+    case kBuildReason_NoFactory: return "no producer building";
+    case kBuildReason_NoMoney:   return "insufficient funds";
+    case kBuildReason_LimitTemp: return "at build limit or temporarily unbuildable";
+    case kBuildReason_Other:     return "other (prerequisite/tech/house restriction)";
+    case kBuildReason_NoType:    return "no type object at this index";
+    default:                     return "unknown";
+    }
+}
+
+static char const* BuildStateText(long s)
+{
+    switch (s) {
+    case kBuild_Can:    return "buildable";
+    case kBuild_Cannot: return "unbuildable";
+    case kBuild_Temp:   return "temporarily_unbuildable";
+    default:            return "unknown";
+    }
+}
+
+// 对单个类型求"不可造"的原因（独立探针，返回 kBuildReason_*）
+static long BuildReasonOf(HouseClass* pHouse, TechnoTypeClass* pType, int verdict)
+{
+    if (verdict > 0)
+        return kBuildReason_None;
+    // verdict < 0（引擎说"暂不可造"）：YRpp 注释为 TemporarilyUnbuildable（头像变黑）；
+    // 实测 0x4F7870 的 5 个 -1 出口里含建造上限分支，所以先单独问一次"只查上限"的那版。
+    if ((int)pHouse->CanBuild(pType, true, false) == 0)
+        return kBuildReason_LimitTemp;
+    if (verdict == 0) {
+        if (!pType->FindFactory(false, true, true, pHouse))
+            return kBuildReason_NoFactory;
+        if (pHouse->Balance < pType->GetCost())
+            return kBuildReason_NoMoney;
+        return kBuildReason_Other;
+    }
+    return kBuildReason_LimitTemp;
+}
+
+// 评估一个目录下标；返回 build_mask 值，原因写 *reasonOut
+// build_mask 取值（1/2/3/0）→ pre_state 取值（1/0/-1/9）：命令回执里 pre_state 统一用"引擎三态"口径，
+// 掩码里保留更细的 4 值口径（含"未评估"）；两者都要给，所以这里显式换算（2026-10-18 修：曾把掩码值
+// 直接当 pre_state 用，导致读侧把"不可造(2)"误标成 unknown）。
+static long BuildPreState(long maskLevel)
+{
+    switch (maskLevel) {
+    case kBuild_Can:    return kPre_Yes;      // 1
+    case kBuild_Cannot: return kPre_No;       // 0
+    case kBuild_Temp:   return kPre_Temp;     // -1
+    default:            return kPre_Unknown;  // 9
+    }
+}
+
+static long BuildEvalIndex(HouseClass* pHouse, long i, long* reasonOut)
+{
+    *reasonOut = kBuildReason_None;
+    if (i < 0 || i >= kObsBuildMax)
+        return kBuild_Unknown;
+    TechnoTypeClass* pType = g_catType[i];
+    if (!pType) {                       // 超武条目 / 目录空洞：没有可评估的建造对象
+        *reasonOut = kBuildReason_NoType;
+        return kBuild_Unknown;
+    }
+    int const verdict = (int)pHouse->CanBuild(pType, false, true);   // allowIfInProduction = true（侧栏口径）
+    *reasonOut = BuildReasonOf(pHouse, pType, verdict);
+    if (verdict > 0) return kBuild_Can;
+    if (verdict == 0) return kBuild_Cannot;
+    return kBuild_Temp;
+}
+
+static void BuildReset(char const* why)
+{
+    g_build = BuildQuery{};
+    if (g_obs) {
+        g_obs->build_state = 0;
+        g_obs->build_match_id = 0;
+        g_obs->build_type_hash = 0;
+        g_obs->build_house = -1;
+        g_obs->build_total = 0;
+        g_obs->build_scanned = 0;
+        g_obs->build_can = 0;
+        g_obs->build_cannot = 0;
+        g_obs->build_temp = 0;
+        g_obs->build_unknown = 0;
+    }
+    LogFmt("canbuild: reset (%s)", why);
+}
+
+static void BuildAbort(long errCode, char const* why)
+{
+    g_build.active = false;
+    if (g_obs) {
+        g_obs->build_state = errCode;
+        g_obs->build_scanned = g_build.scanned;
+        g_obs->build_can = g_build.can;
+        g_obs->build_cannot = g_build.cannot;
+        g_obs->build_temp = g_build.temp;
+        g_obs->build_unknown = g_build.unknown;
+    }
+    LogFmt("canbuild: abort state=%ld (%s)", errCode, why);
+    FlushLog();
+}
+
+// 找类型 hash 在目录里的下标（-1 = 没有）
+static long BuildFindIndex(long typeHash)
+{
+    if (!g_obs || !typeHash)
+        return -1;
+    long const n = g_obs->type_count;
+    for (long i = 0; i < n && i < kObsBuildMax; ++i)
+        if (g_catHash[i] == typeHash)
+            return i;
+    return -1;
+}
+
+// v4（R6）：把类型身份写进命令槽 —— 名字完整给出，同时给 hash 与 ini_id，
+// 三者中任意一个在训练侧丢了都能对上（名字超 48 字节时截断，此时 hash + ini_id 仍是完整标识）。
+static void SlotSetType(CtrlSlot& s, TechnoTypeClass* pT)
+{
+    if (!pT)
+        return;
+    s.type_hash = (long)Fnv1a(pT->Name);
+    s.type_ini_id = -1;
+    long const idx = BuildFindIndex(s.type_hash);
+    if (idx >= 0)
+        s.type_ini_id = g_catIniId[idx];
+    lstrcpynA(s.type_id, pT->Name, (int)sizeof(s.type_id));
+    lstrcpynA(s.type_ini_name, pT->ID, (int)sizeof(s.type_ini_name));
+}
+
+// 启动一次查询。typeHash = 0 → 全表异步；typeHash ≠ 0 → 定向单类型（当场算完）。
+// outState/outReason 回填三态答案（全表时为 kPre_Unknown/kBuildReason_None）。
+// 返回 false = 启动失败（配置关闭 / 目录为空 / 目录里没有该类型）。
+static bool BuildStart(HouseClass* pHouse, long typeHash, long reqLo, long reqHi,
+                       long* outState, long* outReason)
+{
+    *outState = kPre_Unknown;
+    *outReason = kBuildReason_None;
+    if (!g_obs || !g_buildScan)
+        return false;
+    long const catalog = g_obs->type_count;
+    if (catalog <= 0) {
+        BuildAbort(-35, "type catalog empty");
+        return false;
+    }
+    long startIdx = 0, endIdx = catalog;
+    if (typeHash) {
+        long const idx = BuildFindIndex(typeHash);
+        if (idx < 0) {
+            LogFmt("canbuild: type hash=%ld not in catalog (count=%ld)", typeHash, catalog);
+            return false;
+        }
+        startIdx = idx;
+        endIdx = idx + 1;
+    }
+    g_build.house = pHouse;
+    g_build.houseIdx = (long)pHouse->ArrayIndex;
+    g_build.catalog = catalog;
+    g_build.stamp = g_catStamp;
+    g_build.startIdx = startIdx;
+    g_build.total = endIdx - startIdx;
+    g_build.scanned = 0;
+    g_build.can = g_build.cannot = g_build.temp = g_build.unknown = 0;
+    g_build.reqLo = reqLo;
+    g_build.reqHi = reqHi;
+    g_build.typeHash = typeHash;
+    g_build.single = (typeHash != 0);
+    g_build.startTick = GetTickCount();
+    g_build.active = true;
+
+    g_obs->build_seq += 1;                    // 奇：开始（含清掩码）
+    memset(g_obs->build_mask, 0, sizeof(g_obs->build_mask));
+    memset(g_obs->build_reason, 0, sizeof(g_obs->build_reason));
+    g_obs->build_frame = g_ctrl ? g_ctrl->currentFrame : 0;
+    g_obs->build_match_id = g_ctrl ? g_ctrl->matchId : 0;
+    g_obs->build_house = g_build.houseIdx;
+    g_obs->build_total = g_build.total;
+    g_obs->build_scanned = 0;
+    g_obs->build_can = 0;
+    g_obs->build_cannot = 0;
+    g_obs->build_temp = 0;
+    g_obs->build_unknown = 0;
+    g_obs->build_req_lo = reqLo;
+    g_obs->build_req_hi = reqHi;
+    g_obs->build_flags = g_build.single ? 1 : 0;
+    g_obs->build_type_hash = typeHash;
+    g_obs->build_catalog = catalog;
+    g_obs->build_state = 1;                   // 扫描中
+    if (g_build.single) {                     // 定向：当场算完（调用方要的是"立刻能用的三态"）
+        long reason = kBuildReason_None;
+        long const st = BuildEvalIndex(pHouse, startIdx, &reason);
+        if (startIdx >= 0 && startIdx < kObsBuildMax) {
+            g_obs->build_mask[startIdx] = (unsigned char)st;
+            g_obs->build_reason[startIdx] = (unsigned char)reason;
+        }
+        if (st == kBuild_Can) ++g_build.can;
+        else if (st == kBuild_Cannot) ++g_build.cannot;
+        else if (st == kBuild_Temp) ++g_build.temp;
+        else ++g_build.unknown;
+        g_build.scanned = 1;
+        g_obs->build_scanned = 1;
+        g_obs->build_can = g_build.can;
+        g_obs->build_cannot = g_build.cannot;
+        g_obs->build_temp = g_build.temp;
+        g_obs->build_unknown = g_build.unknown;
+        g_obs->build_state = 2;               // 完成
+        g_build.active = false;
+        g_buildLastMs = (long)(GetTickCount() - g_build.startTick);
+        ++g_buildDone;
+        *outState = BuildPreState(st);        // 命令回执统一用引擎三态口径（1/0/-1/9）
+        *outReason = reason;
+    }
+    g_obs->build_seq += 1;                    // 偶：可读
+    LogFmt("canbuild: %s house=%ld catalog=%ld types=%ld idx=%ld -> state=%ld(%s) reason=%ld(%s) took=%ldms frames~%ld",
+           g_build.single ? "single" : "table", g_build.houseIdx, catalog, g_build.total,
+           startIdx, *outState, BuildStateText(*outState), *outReason, BuildReasonText(*outReason),
+           g_build.single ? g_buildLastMs : 0,
+           g_build.single ? 0 : ((g_build.total + ((g_buildPerFrame > 0) ? g_buildPerFrame : 32) - 1)
+                                 / ((g_buildPerFrame > 0) ? g_buildPerFrame : 32)));
+    FlushLog();
+    return true;
+}
+
+// 帧边界推进（在 WriteObs 的主 seqlock 窗口内调用；build 段有自己的 build_seq）
+static void BuildTick()
+{
+    if (!g_build.active || !g_obs)
+        return;
+    if (!g_build.house) {
+        BuildAbort(-22, "house gone");
+        return;
+    }
+    if (g_catStamp != g_build.stamp || g_obs->type_count != g_build.catalog) {
+        BuildAbort(-34, "type catalog changed during scan");
+        return;
+    }
+    long const batch = (g_buildPerFrame > 0) ? g_buildPerFrame : 32;
+    g_obs->build_seq += 1;                     // 奇：本批写入中
+    for (long k = 0; k < batch && g_build.scanned < g_build.total; ++k) {
+        long const i = g_build.startIdx + g_build.scanned;
+        long reason = kBuildReason_None;
+        long const st = BuildEvalIndex(g_build.house, i, &reason);
+        if (i >= 0 && i < kObsBuildMax) {
+            g_obs->build_mask[i] = (unsigned char)st;
+            g_obs->build_reason[i] = (unsigned char)reason;
+        }
+        if (st == kBuild_Can) ++g_build.can;
+        else if (st == kBuild_Cannot) ++g_build.cannot;
+        else if (st == kBuild_Temp) ++g_build.temp;
+        else ++g_build.unknown;
+        ++g_build.scanned;
+    }
+    bool const done = (g_build.scanned >= g_build.total);
+    g_obs->build_frame = g_ctrl ? g_ctrl->currentFrame : 0;
+    g_obs->build_state = done ? 2 : 1;
+    g_obs->build_scanned = g_build.scanned;
+    g_obs->build_can = g_build.can;
+    g_obs->build_cannot = g_build.cannot;
+    g_obs->build_temp = g_build.temp;
+    g_obs->build_unknown = g_build.unknown;
+    g_obs->build_seq += 1;                     // 偶：本批可读
+    if (done) {
+        g_build.active = false;
+        g_buildLastMs = (long)(GetTickCount() - g_build.startTick);
+        ++g_buildDone;
+        LogFmt("canbuild: done house=%ld types=%ld can=%ld cannot=%ld temp=%ld unknown=%ld took=%ldms",
+               g_build.houseIdx, g_build.scanned, g_build.can, g_build.cannot,
+               g_build.temp, g_build.unknown, g_buildLastMs);
+        FlushLog();
+    }
+}
+
 // ---- 局身份：一处记账（开局路径 / StartScenario 钩子 / 观测兜底都走这里）--------------------
 static void IdemReset();   // 定义在后面；新局要清空幂等环
 
@@ -2278,6 +2910,10 @@ static void BeginMatch(char const* why)
     g_terrChangeWrite = 0;
     g_scenPending = 0;
     PlaceReset("new match");   // v8：换局作废上一次放置查询结果
+    BuildReset("new match");   // v9：换局作废上一次建造可用性查询结果
+    g_liveEverMatch = 1;
+    if (g_liveForce < 0 && g_live)
+        LiveTick(false, "match begin");   // R2：进局这个状态变化立刻反映到存活段
     ++g_matchBegin;
     LogFmt("match: begin #%ld via %s frame=%ld id=%ld seed=%ld scen='%.64s' uniq=%d dims=%dx%d houses=%d",
            g_matchBegin, why, frame, g_ctrl->matchId, g_ctrl->seed,
@@ -2286,12 +2922,12 @@ static void BeginMatch(char const* why)
     FlushLog();
 }
 
-void WriteObs()
+// ---- 每帧"引擎行为 + 局身份"（与观测段是否可用无关）----------------------------------------
+// 抽出来的原因：Obs=0（只写存活旁路段，需求 R5）或主段映射失败时，这些行为仍必须每帧跑
+// ——否则"关掉观测"会顺手把无画面/跳绘制/钉速度/多受控房和**局身份检测**一起关掉，
+// 而局身份是命令通道的门（ctrl->inMatch），那才是真的把桥弄断。
+static void FrameBehavior()
 {
-    if (!g_obs)
-        return;
-    g_obs->seq += 1;                         // 变奇：开始写（seqlock：奇 = 写入中，偶 = 稳定）
-
     // 局身份检测（v7.1）：MO/Ares 下我们的开局调用点补丁不生效，但引擎自己的 StartScenario
     // 一定会跑；这里每帧核对"场景键"，变了就提交一局新身份（obs 的 in_match/match_id 与
     // ProcessCommands 的门同源，所以命令通道在 MO 上同样恢复）
@@ -2332,6 +2968,57 @@ void WriteObs()
             BeginMatch("scenario-start-same-key");   // 同图重开：StartScenario 又跑了一次
         }
     }
+
+    if (g_headless) {
+        ApplyHeadless();
+        Game::IsFocused = true;      // 无画面时强制保持聚焦，防止失焦暂停
+    }
+    if (g_skipRender)
+        InstallRenderStub();
+
+    // 战役速度强制：GameOptionsClass::GameSpeed 是主循环取用的速度字段（0xA8EB60，偏移 0）。
+    // 战役路径会在开局把它写成固定档，且只在开局写一次——所以这里每帧校正，写入即生效。
+    if (g_forceGameSpeed >= 0) {
+        volatile int* spd = reinterpret_cast<volatile int*>(0xA8EB60u);
+        const int cur = *spd;
+        if (cur != g_forceGameSpeed) {
+            ++g_forceSpeedWrites;
+            // 前几次记录"被别人改成了什么"——这就是战役钉档行为的直接证据
+            if (g_forceSpeedWrites <= 4)
+                LogFmt("speed: GameSpeed was %d -> forced %d (write #%u)", cur, g_forceGameSpeed, g_forceSpeedWrites);
+            *spd = g_forceGameSpeed;
+        }
+    }
+
+    // 多受控玩家：把非被动房的前 HumanHouses 个设为人类控制并关掉其战略 AI。
+    // 开局后前若干帧反复执行（房屋创建有延迟），幂等。
+    if (g_ctrl && g_ctrl->inMatch && g_humanHouses > 1
+        && (g_ctrl->currentFrame - g_ctrl->startFrame) < 240) {
+        int seen = 0;
+        for (int i = 0; i < HouseClass::Array.Count && seen < g_humanHouses; ++i) {
+            HouseClass* h = HouseClass::Array.GetItem(i);
+            if (!h || !h->Type || h->Type->MultiplayPassive)
+                continue;
+            if (!h->IsHumanPlayer) {
+                h->IsHumanPlayer = true;
+                h->AITriggersActive = false;
+                LogFmt("multi: house %d (%s) -> human control", h->ArrayIndex, h->Type->Name);
+                FlushLog();
+            }
+            ++seen;
+        }
+    }
+}
+
+void WriteObs()
+{
+    FrameBehavior();                         // 先跑与观测无关的每帧行为（Obs=0 时也要跑）
+    if (!g_obs) {
+        // 主段不可用（Obs=0 只写存活旁路 / 共享内存建立失败）：R2 —— 明确写下"为什么主段没在动"
+        LiveTick(false, nullptr);
+        return;
+    }
+    g_obs->seq += 1;                         // 变奇：开始写（seqlock：奇 = 写入中，偶 = 稳定）
 
     g_obs->frame = *reinterpret_cast<volatile long*>(0xA8ED84u);
     g_obs->match_id = g_ctrl ? g_ctrl->matchId : 0;
@@ -2378,46 +3065,6 @@ void WriteObs()
         }
     }
 
-    if (g_headless) {
-        ApplyHeadless();
-        Game::IsFocused = true;      // 无画面时强制保持聚焦，防止失焦暂停
-    }
-    if (g_skipRender)
-        InstallRenderStub();
-
-    // 战役速度强制：GameOptionsClass::GameSpeed 是主循环取用的速度字段（0xA8EB60，偏移 0）。
-    // 战役路径会在开局把它写成固定档，且只在开局写一次——所以这里每帧校正，写入即生效。
-    if (g_forceGameSpeed >= 0) {
-        volatile int* spd = reinterpret_cast<volatile int*>(0xA8EB60u);
-        const int cur = *spd;
-        if (cur != g_forceGameSpeed) {
-            ++g_forceSpeedWrites;
-            // 前几次记录"被别人改成了什么"——这就是战役钉档行为的直接证据
-            if (g_forceSpeedWrites <= 4)
-                LogFmt("speed: GameSpeed was %d -> forced %d (write #%u)", cur, g_forceGameSpeed, g_forceSpeedWrites);
-            *spd = g_forceGameSpeed;
-        }
-    }
-
-    // 多受控玩家：把非被动房的前 HumanHouses 个设为人类控制并关掉其战略 AI。
-    // 开局后前若干帧反复执行（房屋创建有延迟），幂等。
-    if (g_ctrl && g_ctrl->inMatch && g_humanHouses > 1
-        && (g_ctrl->currentFrame - g_ctrl->startFrame) < 240) {
-        int seen = 0;
-        for (int i = 0; i < HouseClass::Array.Count && seen < g_humanHouses; ++i) {
-            HouseClass* h = HouseClass::Array.GetItem(i);
-            if (!h || !h->Type || h->Type->MultiplayPassive)
-                continue;
-            if (!h->IsHumanPlayer) {
-                h->IsHumanPlayer = true;
-                h->AITriggersActive = false;
-                LogFmt("multi: house %d (%s) -> human control", h->ArrayIndex, h->Type->Name);
-                FlushLog();
-            }
-            ++seen;
-        }
-    }
-
     // 逐房经济快照
     int hn = 0;
     for (int i = 0; i < HouseClass::Array.Count && hn < 8; ++i) {
@@ -2448,8 +3095,13 @@ void WriteObs()
         // 类型目录（catalog）：每局一次，同时把 hash<->名称 写进日志供训练侧对照
         int tn = 0;
         LogFmt("catalog: begin");
+        memset(g_catType, 0, sizeof(g_catType));
+        memset(g_catHash, 0, sizeof(g_catHash));
+        memset(g_catKind, 0, sizeof(g_catKind));
+        memset(g_catIniId, 0, sizeof(g_catIniId));
         auto addTypes = [&](auto& arr, long kind) {
-            for (auto const& pT : arr) {
+            for (int i = 0; i < arr.Count; ++i) {
+                auto* pT = arr.GetItem(i);
                 if (!pT || tn >= kObsTypeCap)
                     continue;
                 ObsTypeEntry& te = g_obs->types[tn];
@@ -2466,9 +3118,17 @@ void WriteObs()
                 // 用 reinterpret_cast 绕过「泛型 lambda 里无法按实参类型 static_cast」的限制。
                 if (kind == 3 && reinterpret_cast<InfantryTypeClass const*>(pT)->Engineer) flags |= kObsTypeFlag_Engineer;
                 te.flags = flags;
+                // v9（R6）：类型可完整指代 —— 显示名 + 长度自证 + INI 段名 + 类别内下标
+                te.ini_id = (long)i;
+                te.name_len = (long)strlen(pT->Name);
                 lstrcpynA(te.name, pT->Name, (int)sizeof(te.name));
+                lstrcpynA(te.ini_name, pT->ID, (int)sizeof(te.ini_name));
+                g_catType[tn] = pT;
+                g_catHash[tn] = h;
+                g_catKind[tn] = kind;
+                g_catIniId[tn] = (long)i;
                 ++tn;
-                LogFmt("catalog: %ld %ld %s", h, kind, pT->Name);
+                LogFmt("catalog: %ld %ld %ld %ld %s %s", h, kind, (long)i, (long)strlen(pT->Name), pT->Name, pT->ID);
             }
         };
         addTypes(BuildingTypeClass::Array, 1);
@@ -2476,7 +3136,8 @@ void WriteObs()
         addTypes(InfantryTypeClass::Array, 3);
         addTypes(AircraftTypeClass::Array, 4);
         // v7：超武类型也进目录（kind=5，flags b3 = 需电），读侧据此把 super.type_hash 解成名字
-        for (auto const& pS : SuperWeaponTypeClass::Array) {
+        for (int i = 0; i < SuperWeaponTypeClass::Array.Count; ++i) {
+            auto* pS = SuperWeaponTypeClass::Array.GetItem(i);
             if (!pS || tn >= kObsTypeCap)
                 continue;
             ObsTypeEntry& te = g_obs->types[tn];
@@ -2486,11 +3147,20 @@ void WriteObs()
             te.ammo = 0;
             te.passengers = 0;
             te.flags = pS->IsPowered ? 8 : 0;
+            te.ini_id = (long)i;                       // v9（R6）
+            te.name_len = (long)strlen(pS->Name);
             lstrcpynA(te.name, pS->Name, (int)sizeof(te.name));
+            lstrcpynA(te.ini_name, pS->ID, (int)sizeof(te.ini_name));
+            // 超武没有 TechnoType 对象：canbuild 扫到它只能给"未知"（kBuildReason_NoType）
+            g_catType[tn] = nullptr;
+            g_catHash[tn] = te.hash;
+            g_catKind[tn] = 5;
+            g_catIniId[tn] = (long)i;
             ++tn;
         }
         g_obs->type_count = tn;
-        LogFmt("catalog: end (count=%d)", tn);
+        ++g_catStamp;                                  // 目录版本 +1（建造扫描据此判断"目录换了"）
+        LogFmt("catalog: end (count=%d, stamp=%ld)", tn, g_catStamp);
         FlushLog();
         WriteCatalogFile();
     }
@@ -2588,6 +3258,7 @@ void WriteObs()
 
     WriteProdSupers();                       // v7：生产队列 + 支援技能（在主 seqlock 窗口内写，读侧一致）
     PlaceTick();                             // v8：放置查询增量扫描（每帧一批）
+    BuildTick();                             // v9：建造可用性查询增量扫描（每帧一批；需求 R1）
     g_obs->seq += 1;                         // 变偶：完成（seq 单调 +2，读侧按「奇=写入中」重试）
 }
 
@@ -2638,7 +3309,65 @@ static long StatusFromErr(long err)
     case 14: return -29;  // 放置查询被配置关闭（PlaceScan=0）
     case 15: return -28;  // 类型不是建筑（放置判定只对建筑有意义）
     case 16: return -30;  // 放置扫描启动失败（地图尺寸/共享内存）
+    case 17: return -33;  // 建造查询被配置关闭（BuildScan=0）
+    case 18: return -35;  // 建造扫描启动失败（类型目录为空/共享内存）
+    case 19: return -21;  // 类型不在类型目录里（canbuild 定向查询）
+    case 20: return -32;  // mission 下标越界（只有 0..31 是有效任务）
     default: return -5;
+    }
+}
+
+// 静态归属归类（没有前置谓词可用时的兜底；有前置谓词时由 FaultOf 覆盖）
+static long FaultFromStatus(long status)
+{
+    switch (status) {
+    case -1:  return kFault_Harness;   // 控制未开
+    case -2:  return kFault_Harness;   // 模式不支持
+    case -3:  return kFault_Request;   // 执行者实体无效（模型给了不存在的 id）
+    case -4:  return kFault_Request;   // 目标格非法（越界/取不到格子）
+    case -5:  return kFault_Request;   // 动作非法/不支持（opcode 不认识）
+    case -6:  return kFault_Request;   // 目标对象不存在或不可见
+    case -7:  return kFault_Engine;    // 单位做不了（引擎任务状态机拒绝）
+    case -21: return kFault_Request;   // 类型不存在
+    case -22: return kFault_Request;   // 房不存在
+    case -23: return kFault_Engine;    // 没有能生产该类型的建筑
+    case -24: return kFault_Engine;    // 排产被拒（资金/前置/上限）
+    case -25: return kFault_Engine;    // 工厂对象分配失败
+    case -26: return kFault_Engine;    // 没有等待落地的建筑
+    case -27: return kFault_Engine;    // 目标附近找不到可落地格
+    case -28: return kFault_Request;   // 类型不是建筑（模型给错了类型）
+    case -29: return kFault_Harness;   // 放置查询被配置关闭
+    case -30: return kFault_Harness;   // 放置扫描启动失败（地图/共享内存）
+    case -31: return kFault_Engine;    // 扫描中换了地图（世界变了）
+    case -32: return kFault_Request;   // mission 下标越界
+    case -33: return kFault_Harness;   // 建造查询被配置关闭
+    case -34: return kFault_Engine;    // 扫描中类型目录变了（换局）
+    case -35: return kFault_Harness;   // 建造扫描启动失败
+    default:  return kFault_Engine;
+    }
+}
+
+// 归属判定（需求 R4 的判定规则，集中在这里）
+static long FaultOf(long status, long preState)
+{
+    if (status >= 0)
+        return kFault_None;
+    if (preState == kPre_Yes)
+        return kFault_Precheck;        // 前置谓词说"行"、引擎仍拒绝 ⇒ 训练侧没算准
+    if (preState == kPre_No || preState == kPre_Temp)
+        return kFault_Request;         // 前置谓词说"不行"仍下发 ⇒ 模型选错
+    return FaultFromStatus(status);
+}
+
+static char const* FaultText(long fault)
+{
+    switch (fault) {
+    case kFault_None:     return "none";
+    case kFault_Request:  return "request/model";
+    case kFault_Engine:   return "engine";
+    case kFault_Harness:  return "harness/config";
+    case kFault_Precheck: return "precheck-mismatch (trainer-side model off)";
+    default:              return "unknown";
     }
 }
 
@@ -2665,14 +3394,23 @@ static char const* ErrorText(long status)
     case -29: return "placement query disabled (PlaceScan=0)";
     case -30: return "placement scan could not start";
     case -31: return "map changed during placement scan";
+    case -32: return "invalid mission index (0..31)";
+    case -33: return "build query disabled (BuildScan=0)";
+    case -34: return "type catalog changed during build scan";
+    case -35: return "build scan could not start";
     default:  return "unknown";
     }
 }
 
-static void SlotSetResult(CtrlSlot& s, long status, long frame)
+// 回填结果（fault 由 FaultOf 一处算；pre_state/pre_reason 是 DLL 自己问引擎得到的答案）
+static void SlotSetResult(CtrlSlot& s, long status, long frame,
+                          long preState = kPre_None, long preReason = 0)
 {
     s.status = status;
     s.done_frame = frame;
+    s.pre_state = preState;
+    s.pre_reason = preReason;
+    s.fault = FaultOf(status, preState);
     lstrcpynA(s.error, ErrorText(status), (int)sizeof(s.error));
 }
 
@@ -2682,6 +3420,9 @@ static long g_idemLo[kIdemSize] = {0};
 static long g_idemHi[kIdemSize] = {0};
 static long g_idemStatus[kIdemSize] = {0};
 static long g_idemFrame[kIdemSize] = {0};
+static long g_idemFault[kIdemSize] = {0};      // v4：重复投递时连归属/前置答案一起回放
+static long g_idemPre[kIdemSize] = {0};
+static long g_idemPreReason[kIdemSize] = {0};
 static int  g_idemCount = 0;
 static int  g_idemNext = 0;
 
@@ -2694,11 +3435,13 @@ static int IdemFind(long lo, long hi)
     return -1;
 }
 
-static void IdemRecord(long lo, long hi, long status, long frame)
+static void IdemRecord(long lo, long hi, long status, long frame,
+                       long fault = kFault_None, long preState = kPre_None, long preReason = 0)
 {
     if (!lo && !hi) return;
     int const i = g_idemNext;
     g_idemLo[i] = lo; g_idemHi[i] = hi; g_idemStatus[i] = status; g_idemFrame[i] = frame;
+    g_idemFault[i] = fault; g_idemPre[i] = preState; g_idemPreReason[i] = preReason;
     g_idemNext = (g_idemNext + 1) % kIdemSize;
     if (g_idemCount < kIdemSize) ++g_idemCount;
 }
@@ -2766,13 +3509,59 @@ void ProcessCommands()
             } else if (!PlaceStart(pBldType, pOwner, s.req_lo, s.req_hi)) {
                 err = 16;                   // 扫描启动失败（地图/尺寸/共享内存）
             } else {
-                lstrcpynA(s.type_id, pBldType->Name, (int)sizeof(s.type_id));
+                SlotSetType(s, pBldType);
             }
             long const status = StatusFromErr(err);
             SlotSetResult(s, status, frame);
             g_ctrl->last_status = status;
             g_ctrl->cmd_err = (status < 0) ? status : 0;
-            IdemRecord(s.req_lo, s.req_hi, status, frame);
+            g_ctrl->last_fault = s.fault;
+            IdemRecord(s.req_lo, s.req_hi, status, frame, s.fault, s.pre_state, s.pre_reason);
+            g_ctrl->cmd_done++;
+            continue;
+        }
+        // 查询类命令（canbuild，opcode 8，v9 / 需求 R1）："这个房能不能造这个类型"的**原生三态**。
+        // p1 = 类型 hash（0 = 全表异步扫描），p2 = 房号（-1 = 本机玩家）。
+        // 定向查询当场算完：pre_state = 1 可造 / 0 不可造 / -1 暂不可造 / 9 未知；pre_reason = 原因码；
+        // error 文本同时给出人类可读的答案；obs 的 build 段按下标另存同一答案（全表查询异步就绪）。
+        if (opcode == 8) {
+            HouseClass* pOwner = nullptr;
+            if (p2 >= 0) {
+                if (p2 < HouseClass::Array.Count)
+                    pOwner = HouseClass::Array.GetItem((int)p2);
+            } else {
+                pOwner = HouseClass::CurrentPlayer;
+            }
+            long preState = kPre_None, preReason = 0;
+            if (!g_buildScan) {
+                err = 17;                       // 配置关闭（BuildScan=0）
+            } else if (!pOwner) {
+                err = 8;                        // 找不到房
+            } else if (!BuildStart(pOwner, p1, s.req_lo, s.req_hi, &preState, &preReason)) {
+                err = (p1 && BuildFindIndex(p1) < 0) ? 19 : 18;   // 类型不在目录 / 扫描启动失败
+            }
+            long const status = StatusFromErr(err);
+            SlotSetResult(s, status, frame, (err == 0) ? preState : kPre_None,
+                          (err == 0) ? preReason : 0);
+            if (err == 0) {
+                // 查询类命令：error 文本换成"答案"（比 "accepted" 有用得多）
+                if (p1) {
+                    SlotSetType(s, FindTypeByHash(p1));
+                    if (preReason)
+                        _snprintf_s(s.error, sizeof(s.error), _TRUNCATE, "%s: %s",
+                                    BuildStateText(preState), BuildReasonText(preReason));
+                    else
+                        _snprintf_s(s.error, sizeof(s.error), _TRUNCATE, "%s", BuildStateText(preState));
+                } else {
+                    _snprintf_s(s.error, sizeof(s.error), _TRUNCATE,
+                                "full table scan started (%ld types; see obs build segment)",
+                                g_build.total);
+                }
+            }
+            g_ctrl->last_status = status;
+            g_ctrl->cmd_err = (status < 0) ? status : 0;
+            g_ctrl->last_fault = s.fault;
+            IdemRecord(s.req_lo, s.req_hi, status, frame, s.fault, s.pre_state, s.pre_reason);
             g_ctrl->cmd_done++;
             continue;
         }
@@ -2782,11 +3571,20 @@ void ProcessCommands()
             HouseClass* pOwner = (p2 >= 0 && p2 < HouseClass::Array.Count)
                                      ? HouseClass::Array.GetItem((int)p2)
                                      : HouseClass::CurrentPlayer;
+            long preState = kPre_None, preReason = 0;
             if (!pType) {
                 err = 7;                    // 类型不存在
             } else if (!pOwner) {
                 err = 8;                    // 找不到房
             } else {
+                // v4（R4）：执行前先问一次引擎自己的谓词 HouseClass::CanBuild(0x4F7870)，
+                // 答案留在 pre_state：排产若仍被拒，fault 会被判成 4（训练侧的合法性模型没算准）。
+                SlotSetType(s, pType);
+                if (g_producePrecheck) {
+                    preState = (long)pOwner->CanBuild(pType, false, true);
+                    preReason = (preState == kPre_Yes) ? kBuildReason_None
+                                                       : BuildReasonOf(pOwner, pType, (int)preState);
+                }
                 // 按原版顺序（对照 AI 路径反汇编 0x45036C..0x4503C5）：
                 //   找生产建筑 -> 建筑的 FactoryClass 为空则新建并挂到 building->Factory
                 //   -> DemandProduction(type, owner, 0) -> Unsuspend(false) 真正开工
@@ -2847,10 +3645,11 @@ void ProcessCommands()
                 FlushLog();
             }
             long const status = StatusFromErr(err);
-            SlotSetResult(s, status, frame);
+            SlotSetResult(s, status, frame, preState, preReason);
             g_ctrl->last_status = status;
             g_ctrl->cmd_err = (status < 0) ? status : 0;
-            IdemRecord(s.req_lo, s.req_hi, status, frame);
+            g_ctrl->last_fault = s.fault;
+            IdemRecord(s.req_lo, s.req_hi, status, frame, s.fault, s.pre_state, s.pre_reason);
             g_ctrl->cmd_done++;
             continue;
         }
@@ -2892,13 +3691,25 @@ void ProcessCommands()
                 }
                 FlushLog();
             }
+            long preState = kPre_None, preReason = 0;
             if (!pOwner) {
                 err = 8;
             } else if (!pReady) {
                 err = 12;                   // 没有等待放置的建筑
             } else {
+                // v4（R4）：先问引擎"请求的那一格能不能放"（与 place/canplace 同源：CanPlaceHere）。
+                // 答案进 pre_state：谓词说"能"而最终一格都没落地 → fault = 4（训练侧没算准）；
+                // 谓词说"不能"而模型照样下发 → fault = 1（模型选错：它自己的掩码就写着不许）。
+                short const qx = (short)p1, qy = (short)p2;
+                if (pReady->Type) {
+                    CellStruct qcs{ qx, qy };
+                    bool const ok = pReady->Type->CanPlaceHere(&qcs, pOwner);
+                    preState = ok ? kPre_Yes : kPre_No;
+                    preReason = ok ? 1 : 0;
+                    SlotSetType(s, pReady->Type);
+                }
                 int placed = 0;
-                short const bx = (short)p1, by = (short)p2;
+                short const bx = qx, by = qy;
                 for (int r = 0; r <= 6 && !placed; ++r) {
                     for (int dy = -r; dy <= r && !placed; ++dy) {
                         for (int dx = -r; dx <= r && !placed; ++dx) {
@@ -2930,10 +3741,11 @@ void ProcessCommands()
                 }
             }
             long const status = StatusFromErr(err);
-            SlotSetResult(s, status, frame);
+            SlotSetResult(s, status, frame, preState, preReason);
             g_ctrl->last_status = status;
             g_ctrl->cmd_err = (status < 0) ? status : 0;
-            IdemRecord(s.req_lo, s.req_hi, status, frame);
+            g_ctrl->last_fault = s.fault;
+            IdemRecord(s.req_lo, s.req_hi, status, frame, s.fault, s.pre_state, s.pre_reason);
             g_ctrl->cmd_done++;
             continue;
         }
@@ -2978,6 +3790,27 @@ void ProcessCommands()
                     err = 4;
                 }
                 break;
+            // mission（opcode 9，v9 / 需求 R3 的通用承载）：直接把单位任务设成 Mission 下标。
+            // p1 = Mission 枚举下标 0..31（名字表 0x816CAC，见 docs/actions.md §2），
+            // p2 = 目标实体 id（<= 0 = 不带目标）。带目标的任务（Enter/Capture/Unload/Repair…）
+            // 依赖引擎自己的目标合法性判定，我们只负责把目标挂上再下单（拒绝码走 status）。
+            case 9: {
+                if (p1 < 0 || p1 > 31) {
+                    err = 20;               // mission 下标越界
+                    break;
+                }
+                Mission const m = static_cast<Mission>((int)p1);
+                if (p2 > 0) {
+                    TechnoClass* pTgt = reinterpret_cast<TechnoClass*>(EntityPtrFor(p2));
+                    if (!pTgt || !StillInGame(pTgt)) {
+                        err = 3;            // 目标实体不存在
+                        break;
+                    }
+                    pT->SetTarget(pTgt);
+                }
+                pT->QueueMission(m, true);  // true = 立即开始该任务
+                break;
+            }
             default:
                 err = 5;
             }
@@ -2986,7 +3819,8 @@ void ProcessCommands()
         SlotSetResult(s, status, frame);
         g_ctrl->last_status = status;
         g_ctrl->cmd_err = (status < 0) ? status : 0;
-        IdemRecord(s.req_lo, s.req_hi, status, frame);
+        g_ctrl->last_fault = s.fault;
+        IdemRecord(s.req_lo, s.req_hi, status, frame, s.fault, s.pre_state, s.pre_reason);
         g_ctrl->cmd_done++;
     }
 }
@@ -3232,6 +4066,7 @@ void LoadSpawnConfig()
                 RestoreMasterSwitches("config: NoSound=0 + MuteBeforeMatch=0 + MuteAll=0");
         }
         g_hideUntilMatch    = ini->ReadInteger(S, "HideUntilMatch", 1);
+        g_obsEnabled        = ini->ReadInteger(S, "Obs", 1);          // 0 = 只写存活旁路段（R5）
         g_obsFilter         = ini->ReadInteger(S, "ObsFilter", 0);
         g_obsMaxEntities    = ini->ReadInteger(S, "ObsMaxEntities", 4096);
         g_obsTerrain        = ini->ReadInteger(S, "ObsTerrain", 1);
@@ -3243,6 +4078,11 @@ void LoadSpawnConfig()
         g_placePerFrame     = ini->ReadInteger(S, "PlaceScanPerFrame", 8192);
         if (g_placePerFrame < 256) g_placePerFrame = 256;
         if (g_placePerFrame > 65536) g_placePerFrame = 65536;
+        g_producePrecheck   = ini->ReadInteger(S, "ProducePrecheck", 0);  // 缺省 0（打开前先读该键上方注释的依据）
+        g_buildScan         = ini->ReadInteger(S, "BuildScan", 1);     // 0 = 关闭 canbuild 查询
+        g_buildPerFrame     = ini->ReadInteger(S, "BuildScanPerFrame", 32);
+        if (g_buildPerFrame < kBuildPerFrameMin) g_buildPerFrame = kBuildPerFrameMin;
+        if (g_buildPerFrame > kBuildPerFrameMax) g_buildPerFrame = kBuildPerFrameMax;
         if (g_obsTerrainPeriod < 1) g_obsTerrainPeriod = 1;
         if (g_obsMaxEntities < 200) g_obsMaxEntities = 200;
         if (g_obsMaxEntities > (int)kObsEntityCap) g_obsMaxEntities = (int)kObsEntityCap;
@@ -3252,6 +4092,8 @@ void LoadSpawnConfig()
                g_configFile, g_obsMaxEntities, (int)kObsEntityCap, g_obsTerrain, g_obsTerrainPeriod);
         LogFmt("config(%s): NoWindow=%d NoSound=%d (IAT thunks=%d)", g_configFile, g_noWindow, g_noSound, g_iatPatched ? 1 : 0);
         LogFmt("config(%s): PlaceScan=%d PlaceScanPerFrame=%ld", g_configFile, g_placeScan, g_placePerFrame);
+        LogFmt("config(%s): BuildScan=%d BuildScanPerFrame=%ld Obs=%d (0 = 只写存活旁路段)",
+               g_configFile, g_buildScan, g_buildPerFrame, g_obsEnabled);
         LogFmt("config(%s): PauseEngineMode=%d PauseTest=%d PauseTestHoldMs=%d",
                g_configFile, g_pauseEngine, g_pauseTest, g_pauseTestHoldMs);
         char buf[256] = "";
@@ -3460,6 +4302,10 @@ extern "C" __declspec(dllexport) HRESULT __cdecl SyringeHandshake(SyringeHandsha
     // 进程启动就把"永不显示窗口 / 永不出声"的导入表补丁装上（早于 WinMain，见文件前部注释）
     InstallQuietPatches("handshake");
     SaveAndZeroMasterSwitches("handshake");
+    // v9（R5）：存活段在进程启动阶段就建立 —— 之后无论进不进局、主段开不开，
+    // 外部都能用 Local\RA_r_live_<hash> 判断"这个进程还在不在推进"。
+    EnsureLive();
+    LiveTick(false, "handshake");
     return S_OK;
 }
 
@@ -3468,6 +4314,7 @@ DEFINE_HOOK(0x7CD810, YRHook_ExeRun, 0x9)
 {
     LogFmt("ExeRun: applying %u raw patches", kRawPatchCount);
     InstallQuietPatches("exe-run");   // 游戏入口点：这里 gamemd.exe 一定已映射
+    EnsureLive();                     // v9（R5）：存活段（幂等）
     bool allOk = true;
     for (unsigned int i = 0; i < kRawPatchCount; ++i) {
         if (!WriteVerified(kRawPatches[i], "ExeRun"))
@@ -3599,7 +4446,9 @@ DEFINE_HOOK(0x6BC0D7, YRHook_WinMain_LoadSettings, 0x5)
     InstallQuietPatches("load-settings");
     LoadSpawnConfig();
     EnsureCtrl();
+    EnsureLive();   // v9（R5）：存活段尽早建立——主段可以关（Obs=0），存活段一直在
     EnsureObs();
+    LiveTick(false, "settings loaded");
     return 0;
 }
 
@@ -3726,6 +4575,7 @@ DEFINE_HOOK(0x55D360, YRHook_FrameStep_Begin, 0x5)
             if (!g_enginePaused)
                 EnginePause("ctrl paused=1");
             PauseSelfTestTick();
+            LiveTick(false, nullptr);   // v9（R2）：引擎暂停期间主段冻结，存活段照写（原因=paused）
             return 0;
         }
         // 跳帧模式（默认）：维持消息泵与计时（等价 Phobos FrameStepMainLoop 的 CallBack），
@@ -3733,6 +4583,7 @@ DEFINE_HOOK(0x55D360, YRHook_FrameStep_Begin, 0x5)
         PauseSelfTestTick();
         Game::CallBack();
         Sleep(1);
+        LiveTick(false, nullptr);       // v9（R2）：跳帧暂停下主段不更新，存活段照写（原因=paused）
         return 0x55DEDB;
     }
     if (g_enginePaused && g_pauseTest == 0)
@@ -3776,6 +4627,8 @@ DEFINE_HOOK(0x55DED5, YRHook_FrameStep_End, 0x6)
     SwFireTestTick();          // 超级武器实测（SwFireTest>0 时动作一次）
     WriteObs();          // 帧边界快照（实体/头部/生产/支援技能）
     WriteTerrain(false); // v6：地形区（按 ObsTerrainPeriod 节流；换图立即全写）
+    // v9（R2/R5）：存活段心跳。mainWrote = 主段这一帧真的写了（Obs=0/映射失败时为 0，原因自动填上）
+    LiveTick(g_obs != nullptr, nullptr);
     return 0;
 }
 
@@ -3840,4 +4693,31 @@ DEFINE_HOOK(0x6BD7CB, YRHook_WinMain_InstallSpawn, 0x5)
     }
     FlushLog();
     return 0;
+}
+
+// ---- DLL 入口：退出时写下最后一条存活状态（v9 / 需求 R2）------------------------------------
+// R2 要求"停更必须说明原因"。进程退出是最常见的停更：共享内存在最后一个句柄关闭时销毁，
+// 但若读侧仍持句柄，页面会继续可读而内容是**陈旧的**——这里留下 reason=exiting 的最后一条，
+// 让"读到陈旧页面"的读侧也能分清"游戏退出了"而不是"写侧卡死了"。
+// 注意：进程终止（lpReserved != NULL）时地址空间正在拆，只做最小写入，不读引擎对象。
+static void LiveMarkExit()
+{
+    if (!g_live)
+        return;
+    g_live->seq += 1;          // 奇：写入中
+    g_live->writer += 1;
+    g_live->tick = (long)GetTickCount();
+    g_live->state = 0;         // 主段不再更新
+    g_live->reason = kLive_Exiting;
+    g_live->seq += 1;          // 偶：稳定
+}
+
+extern "C" BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID lpReserved)
+{
+    if (reason == DLL_PROCESS_DETACH) {
+        LiveMarkExit();
+        if (!lpReserved)          // 正常 FreeLibrary/线程结束路径下可以安全落盘日志
+            FlushLog();
+    }
+    return TRUE;
 }

@@ -13,8 +13,12 @@
   py -3 tools/yr_cmd.py ... deploy --unit 3 --req demo-2 --wait 1
 
 布局（与 docs/bridge-protocol.md §6 对应；c 端只读本文件的契约测试在 tools/protocol_contract.py）：
-  prefix: 2×u32 + 12×long      legacy[16][5]      slots[16]（10×long + 24s type_id + 64s error）
-  末尾: last_status, idempotent_hits
+  prefix: 2×u32 + 12×long      legacy[16][5]      slots[16]（14×long + 64s type_id + 24s ini_name + 64s error）
+  末尾: last_status, idempotent_hits, last_fault
+
+ctrl v4（2026-10-18）：槽里新增 fault（谁的问题：1 模型/2 引擎/3 框架配置/4 前置误判）、
+pre_state/pre_reason（DLL 自己问引擎的前置谓词答案）、type_ini_id/type_ini_name（R6 类型身份）；
+opcode 加 8 canbuild、9 mission。旧脚本只按 legacy 视图读写仍然有效。
 """
 import argparse
 import ctypes
@@ -33,18 +37,30 @@ k32.MapViewOfFile.restype = ctypes.c_void_p
 k32.MapViewOfFile.argtypes = [wt.HANDLE, wt.DWORD, wt.DWORD, wt.DWORD, ctypes.c_size_t]
 
 MAGIC = 0x43724152
-VERSION = 3
+VERSION = 4
 SLOTS = 16
 FLDS = ["magic", "version", "paused", "steps", "frames_ran", "current_frame", "unused", "match_id",
         "seed", "start_frame", "in_match", "cmd_write", "cmd_done", "cmd_err"]
-SLOT_BODY = "llllllllll24s64s"    # 10 longs + type_id[24] + error[64] = 128 B
+# 每槽 14×long + type_id[64] + type_ini_name[24] + error[64] = 208 B（ctrl v4；R4 归属 + R6 类型身份）
+SLOT_BODY = "llllllllllllll64s24s64s"
 SLOT_FMT = "<" + SLOT_BODY
 SLOT_SIZE = struct.calcsize(SLOT_FMT)
-FMT = ("<II" + "l" * (len(FLDS) - 2) + "l" * (SLOTS * 5) + SLOT_BODY * SLOTS + "ll")
+SLOT_FIELDS = ["seq", "opcode", "entity_id", "p1", "p2", "req_lo", "req_hi", "type_hash",
+               "status", "done_frame", "fault", "pre_state", "pre_reason", "type_ini_id",
+               "type_id", "type_ini_name", "error"]
+FMT = ("<II" + "l" * (len(FLDS) - 2) + "l" * (SLOTS * 5) + SLOT_BODY * SLOTS + "lll")
 SIZE = struct.calcsize(FMT)
 FILE_MAP_ALL_ACCESS = 0xF001F
-OPCODES = {"move": 1, "attack": 2, "stop": 3, "deploy": 4, "produce": 5, "place": 6,
-           "canplace": 7}   # canplace：启动"这格能不能放这个建筑"的原生判定扫描（结果在 obs 的 place 段）
+OPCODES = {
+    "move": 1, "attack": 2, "stop": 3, "deploy": 4, "produce": 5, "place": 6,
+    # canplace：启动"这格能不能放这个建筑"的原生判定扫描（结果在 obs 的 place 段）
+    "canplace": 7,
+    # canbuild：给定类型的建造可用性（v9；p1 = 类型 hash（0 = 全表），p2 = 房号）。
+    #   定向查询当场给出三态：pre_state 1 可造 / 0 不可造 / -1 暂不可造 / 9 未知，pre_reason 给原因
+    "canbuild": 8,
+    # mission：把单位任务设成 Mission 下标（p1 = 0..31，p2 = 目标实体 id（<=0 = 无目标））
+    "mission": 9,
+}
 STATUS_TEXT = {
     0: "pending", 1: "accepted", -1: "control is disabled", -2: "unsupported game mode",
     -3: "invalid executor entity", -4: "target cell is invalid", -5: "action is invalid",
@@ -54,7 +70,41 @@ STATUS_TEXT = {
     -26: "no building awaiting placement", -27: "no valid cell near target",
     -28: "type is not a building", -29: "placement query disabled (PlaceScan=0)",
     -30: "placement scan could not start", -31: "map changed during placement scan",
+    -32: "invalid mission index (0..31)", -33: "build query disabled (BuildScan=0)",
+    -34: "type catalog changed during build scan", -35: "build scan could not start",
 }
+# ---- R4：拒绝原因归属（谁的问题）----
+# 1 = 模型/调用方选错（请求本身不成立）  2 = 引擎按自己的规则拒绝（训练侧应能用谓词预判）
+# 3 = 训练框架/配置（控制未开、查询被关闭、幂等重放）  4 = 前置谓词说"可以"、引擎仍拒绝 ⇒ 训练侧没算准
+FAULT_TEXT = {0: "none", 1: "request/model", 2: "engine", 3: "harness/config",
+              4: "precheck-mismatch (trainer-side legality model off)"}
+# 前置谓词/查询答案（pre_state）
+PRE_TEXT = {-9: "not_checked", 1: "yes", 0: "no", -1: "temporarily_no", 9: "unknown"}
+# 建造查询原因（pre_reason，与 obs 建造段的 build_reason 同码）
+BUILD_REASON_TEXT = {0: "none", 1: "no_producer_building", 2: "insufficient_funds",
+                     3: "at_build_limit_or_temporarily_unbuildable",
+                     4: "other_prerequisite_or_tech", 9: "no_type_object"}
+# Mission 名表（与引擎 0x816CAC 的 32 条同名同序；见 docs/actions.md §2）
+MISSIONS = ["Sleep", "Attack", "Move", "QMove", "Retreat", "Guard", "Sticky", "Enter", "Capture",
+            "Eaten", "Harvest", "Area Guard", "Return", "Stop", "Ambush", "Hunt", "Unload",
+            "Sabotage", "Construction", "Selling", "Repair", "Rescue", "Missile", "Harmless",
+            "Open", "Patrol", "Paradrop Approach", "Paradrop Overfly", "Wait", "Attack Move",
+            "Spyplane Approach", "Spyplane Overfly"]
+
+
+def mission_index(name_or_index):
+    """Mission 名 → 下标（接受 'area_guard' / 'Area Guard' / '11' / 11）；越界或未知返回 -1。"""
+    if isinstance(name_or_index, int):
+        return name_or_index if 0 <= name_or_index < len(MISSIONS) else -1
+    s = str(name_or_index).strip()
+    if s.isdigit():
+        v = int(s)
+        return v if 0 <= v < len(MISSIONS) else -1
+    key = s.lower().replace("_", " ").replace("-", " ")
+    for i, m in enumerate(MISSIONS):
+        if m.lower() == key:
+            return i
+    return -1
 
 
 def fnv1a(text: str) -> int:
@@ -99,6 +149,22 @@ def off_slots() -> int:
     return off_legacy() + SLOTS * 5 * 4
 
 
+SLOT_ELEMS = len(SLOT_FIELDS)      # 每槽在 unpack 元组里占的元素数（14×long + 3 字符串）
+
+
+def _slot_from_tuple(f) -> dict:
+    d = {k: int(f[i]) for i, k in enumerate(SLOT_FIELDS[:14])}
+    d["type_id"] = f[14].split(b"\0", 1)[0].decode("latin1", "replace")
+    d["type_ini_name"] = f[15].split(b"\0", 1)[0].decode("latin1", "replace")
+    d["error"] = f[16].split(b"\0", 1)[0].decode("latin1", "replace")
+    d["status_text"] = STATUS_TEXT.get(d["status"], "?")
+    d["fault_text"] = FAULT_TEXT.get(d["fault"], "?")
+    d["pre_text"] = PRE_TEXT.get(d["pre_state"], "?")
+    if d["pre_reason"]:
+        d["pre_reason_text"] = BUILD_REASON_TEXT.get(d["pre_reason"], "?")
+    return d
+
+
 def load(p) -> dict:
     raw = ctypes.string_at(p, SIZE)
     vals = struct.unpack(FMT, raw)
@@ -107,16 +173,12 @@ def load(p) -> dict:
     slot_base = len(FLDS) + SLOTS * 5
     slots = []
     for i in range(SLOTS):
-        f = vals[slot_base + i * 12: slot_base + (i + 1) * 12]   # 每槽 12 个 tuple 元素（10 long + 24s + 64s）
-        slots.append({
-            "seq": f[0], "opcode": f[1], "entity_id": f[2], "p1": f[3], "p2": f[4],
-            "req_lo": f[5], "req_hi": f[6], "type_hash": f[7], "status": f[8], "done_frame": f[9],
-            "type_id": f[10].split(b"\0", 1)[0].decode("latin1", "replace"),
-            "error": f[11].split(b"\0", 1)[0].decode("latin1", "replace"),
-        })
+        f = vals[slot_base + i * SLOT_ELEMS: slot_base + (i + 1) * SLOT_ELEMS]
+        slots.append(_slot_from_tuple(f))
     d["slots"] = slots
-    d["last_status"] = vals[-2]
-    d["idempotent_hits"] = vals[-1]
+    d["last_status"] = vals[-3]
+    d["idempotent_hits"] = vals[-2]
+    d["last_fault"] = vals[-1]
     return d
 
 
@@ -125,26 +187,42 @@ def write_slot(p, idx: int, legacy5: list, slot: dict) -> None:
     ctypes.memmove(p + p_leg, struct.pack("<5l", *legacy5), 20)
     blob = struct.pack(SLOT_FMT,
                        slot["seq"], slot["opcode"], slot["entity_id"], slot["p1"], slot["p2"],
-                       slot["req_lo"], slot["req_hi"], slot["type_hash"], 0, 0,
-                       slot.get("type_id", "").encode("latin1")[:23].ljust(24, b"\0"),
+                       slot["req_lo"], slot["req_hi"], slot["type_hash"], 0, 0, 0, 0, 0, 0,
+                       slot.get("type_id", "").encode("latin1")[:63].ljust(64, b"\0"),
+                       slot.get("type_ini_name", "").encode("latin1")[:23].ljust(24, b"\0"),
                        b"\0" * 64)
     ctypes.memmove(p + off_slots() + idx * SLOT_SIZE, blob, SLOT_SIZE)
 
 
 def read_slot(p, idx: int) -> dict:
     raw = ctypes.string_at(p + off_slots() + idx * SLOT_SIZE, SLOT_SIZE)
-    f = struct.unpack(SLOT_FMT, raw)
-    return {"seq": f[0], "opcode": f[1], "entity_id": f[2], "p1": f[3], "p2": f[4],
-            "req_lo": f[5], "req_hi": f[6], "type_hash": f[7], "status": f[8], "done_frame": f[9],
-            "type_id": f[10].split(b"\0", 1)[0].decode("latin1", "replace"),
-            "error": f[11].split(b"\0", 1)[0].decode("latin1", "replace")}
+    return _slot_from_tuple(struct.unpack(SLOT_FMT, raw))
+
+
+def _result_fields(s: dict) -> dict:
+    """把槽里的回执字段摊平成对训练侧友好的结果（含 R4 归属与 R6 类型身份）。"""
+    out = {"status": s["status"], "status_text": s["status_text"],
+           "fault": s["fault"], "fault_text": s["fault_text"],
+           "pre_state": s["pre_state"], "pre_text": s["pre_text"],
+           "pre_reason": s["pre_reason"], "error": s["error"], "done_frame": s["done_frame"]}
+    if s["pre_reason"]:
+        out["pre_reason_text"] = s.get("pre_reason_text", "?")
+    if s["type_ini_id"] >= 0:
+        out["type_ini_id"] = s["type_ini_id"]
+    if s["type_ini_name"]:
+        out["type_ini_name"] = s["type_ini_name"]
+    if s["type_id"]:
+        out["type_id"] = s["type_id"]
+    return out
 
 
 def send(p, cmd, unit=0, target=0, cell=(0, 0), type_name="", house=-1, req="", wait=0.0,
-         opcode=0) -> dict:
-    """下一条命令（库入口）。返回 {status, status_text, error, done_frame, latency_ms, ...}。
+         opcode=0, mission=None, raw_p1=None, raw_p2=None) -> dict:
+    """下一条命令（库入口）。返回 {status, status_text, fault, fault_text, pre_state, ...,
+    error, done_frame, latency_ms}。
 
-    cmd: move/attack/stop/deploy/produce/place/raw（raw 时要给 opcode）
+    cmd: move/attack/stop/deploy/produce/place/canplace/canbuild/mission/raw（raw 时要给 opcode）
+    mission: 名字（'Guard'/'area_guard'）或 0..31 下标
     """
     d = load(p)
     if d["magic"] != MAGIC:
@@ -176,6 +254,23 @@ def send(p, cmd, unit=0, target=0, cell=(0, 0), type_name="", house=-1, req="", 
         p1 = signed32(fnv1a(type_name))     # p1 = 类型 hash（服务端按它查建筑类型）
         p2 = house                          # p2 = 房号（-1 = 本机玩家）
         type_id = type_name
+    elif cmd == "canbuild":
+        # p1 = 类型 hash（0 = 全表异步扫描），p2 = 房号（-1 = 本机玩家）
+        p1 = signed32(fnv1a(type_name)) if type_name else 0
+        p2 = house
+        type_id = type_name
+    elif cmd == "raw":
+        # raw：允许直接给 p1/p2（排查/演练全部 opcode 与错误码用，例如 mission 下标越界 → -32）
+        p1 = int(raw_p1) if raw_p1 is not None else 0
+        p2 = int(raw_p2) if raw_p2 is not None else 0
+    elif cmd == "mission":
+        mi = mission_index(mission) if mission is not None else -1
+        if mi < 0:
+            return {"error": "未知 mission（给名字或 0..31 下标；名字表见 yr_cmd.MISSIONS）",
+                    "missions": MISSIONS}
+        p1 = mi                             # p1 = Mission 下标
+        p2 = target if target else 0        # p2 = 目标实体 id（0 = 无目标）
+        type_id = MISSIONS[mi]
 
     seq = d["cmd_write"] + 1
     idx = d["cmd_write"] % SLOTS
@@ -198,12 +293,11 @@ def send(p, cmd, unit=0, target=0, cell=(0, 0), type_name="", house=-1, req="", 
                 break
             time.sleep(0.0005)
         s = read_slot(p, idx)
-        result.update({"status": s["status"], "status_text": STATUS_TEXT.get(s["status"], "?"),
-                       "error": s["error"], "done_frame": s["done_frame"],
-                       "latency_ms": round((time.perf_counter() - t0) * 1000.0, 3)})
+        result.update(_result_fields(s))
+        result["latency_ms"] = round((time.perf_counter() - t0) * 1000.0, 3)
     else:
         after = read_slot(p, idx)
-        result.update({"status": after["status"], "status_text": STATUS_TEXT.get(after["status"], "?")})
+        result.update(_result_fields(after))
     result["idempotent_hits"] = load(p)["idempotent_hits"]
     return result
 
@@ -218,6 +312,10 @@ def main() -> int:
     ap.add_argument("--type", type=str, default="", help="produce/place/canplace：类型名（yr_catalog.txt 里的显示名，或 Type->Name）")
     ap.add_argument("--house", type=int, default=-1, help="produce/place：目标房号（默认本机玩家）")
     ap.add_argument("--opcode", type=int, default=0, help="raw：直接给 opcode")
+    ap.add_argument("--mission", type=str, default="",
+                    help="mission：任务名（Guard/Hunt/Area_GUARD…）或 0..31 下标")
+    ap.add_argument("--p1", type=int, default=None, help="raw：直接给 p1")
+    ap.add_argument("--p2", type=int, default=None, help="raw：直接给 p2")
     ap.add_argument("--req", type=str, default="", help="幂等键（同键重复投递只执行一次）")
     ap.add_argument("--wait", type=float, default=0.0, help="秒：轮询直到本槽 status 非 0，打印往返耗时")
     ns = ap.parse_args()
@@ -229,6 +327,7 @@ def main() -> int:
         return 2
     if ns.cmd == "status":
         print(json.dumps({**{k: d[k] for k in FLDS}, "last_status": d["last_status"],
+                          "last_fault": d["last_fault"],
                           "idempotent_hits": d["idempotent_hits"], "version": d["version"],
                           "size": SIZE}, ensure_ascii=False))
         return 0
@@ -242,7 +341,8 @@ def main() -> int:
         raise SystemExit("raw 需要 --opcode N")
 
     res = send(p, ns.cmd, unit=ns.unit, target=ns.target, cell=tuple(ns.cell), type_name=ns.type,
-               house=ns.house, req=ns.req, wait=ns.wait, opcode=ns.opcode)
+               house=ns.house, req=ns.req, wait=ns.wait, opcode=ns.opcode,
+               mission=(ns.mission or None), raw_p1=ns.p1, raw_p2=ns.p2)
     if "error" in res and "status" not in res:
         print(json.dumps(res, ensure_ascii=False))
         return 2

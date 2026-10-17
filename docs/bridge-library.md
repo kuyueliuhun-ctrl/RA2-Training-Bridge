@@ -1,7 +1,7 @@
 # ra_r_bridge：读写桥 Python 库（P4）
 
 > 状态：**已交付并实测**（2026-10-15）。**不含 NEKO 插件壳**（用户明确不做）。
-> 库文件：`tools/ra_r_bridge.py`；底层：`tools/yr_observe.py`（obs **v8** 读）+ `tools/yr_cmd.py`（ctrl v3 写，库入口 `send()`）。
+> 库文件：`tools/ra_r_bridge.py`；底层：`tools/yr_observe.py`（obs **v9** 读 + 存活段 v1）+ `tools/yr_cmd.py`（ctrl **v4** 写，库入口 `send()`）。
 > 验收脚本：`.local/tools/p4_bridge_test.py`（本地，不入库）。
 
 ## 5 行上手
@@ -45,6 +45,36 @@ b.cell_of(entity)                       # 实体世界坐标(lepton,256/格) -> 
 - 异步：每帧评估 `PlaceScanPerFrame` 格（默认 8192），`place_state` 走 1 → 2；**`req` 相同不会重扫**（幂等回放），要重扫请换 `req`。
 - 判定不看视野/迷雾；水中不可放、占位格不可放（实测）；`place` 命令与它是同一个原生函数（`0x464AC0`）。
 - 耗时：原版 Barrel 70×73 = 5110 格全图 0–15 ms；MO `SHEART.MAP` 106×130 = 13,780 格 62 ms。
+
+## 建造可用性 / 任务 / 存活旁路（obs v9 / ctrl v4，2026-10-18 实测）
+
+```python
+b.can_build("GAPOWR")            # 定向：{state: can|cannot|temp|unknown, level, reason, reason_text, ini_name, ini_id, fault, fault_text}
+b.can_build("Allied Power Plant")  # 显示名同样可用（库内部用类型目录换成引擎显示名再下发）
+b.build_table(timeout=30)        # 全表：{state, build_can/build_cannot/build_temp/build_unknown, entries[...]}
+b.build_of("GAPOWR")             # 单条（含 level_name / reason_name / state_name）
+b.mission(unit_id, "Guard")      # 通用任务通道：Guard/Hunt/Retreat/Area Guard/… 或 0..31 下标
+b.mission(unit_id, 15)           # 下标直给（越界在本地就报错，不发出去）
+b.type_of("GAPOWR")              # 类型目录单条（含 ini_name / ini_id / name_truncated）
+b.alive(seconds=1.0)             # 存活段：{frame, frame_delta, in_match, match_id, defeated, state, reason_name, age_ms, verdict}
+b.liveness()                     # 只读一次：加 write_side_alive / stalled / main_age_ms / obs_ok
+```
+
+| 方法 | 说明 |
+|---|---|
+| `can_build(type_name, house=-1, req="")` | **三态**：`state` 取 `can/cannot/temp/unknown`，`reason_text` 给原因（`no_producer_building`/`no_money`/`limit_or_temp`/`other_prerequisite_or_tech`/`no_type_object`）；`ini_name`/`ini_id` 用来对账类型身份（R6） |
+| `build_table(house=-1, timeout=30)` | 全表异步扫描（573 类型约 15 ms 完成），返回三态计数 + 逐条掩码 |
+| `build_of(name_or_index)` | 从最近一次全表结果里取单条 |
+| `mission(unit, name_or_index, target=0)` | opcode 9；`name_or_index` 支持 `Guard`/`Area Guard`/`area_guard`/下标；**越界在本地报错**（不发出去） |
+| `type_of(type_name)` | 用 INI 段名（`GAPOWR`）或显示名查目录条目 |
+| `alive(seconds)` / `liveness()` | R5 存活旁路；主段不可用时 `state()` 退化为 `{obs_unavailable: True, reason, frame, in_match, match_id, defeated, live_reason}`（不抛异常） |
+| `raw(opcode, unit=0, p1=None, p2=None)` | 直接投递 opcode（排查用；`p1/p2` 可显式给，例如 `raw(9, unit=u, p1=99)` → `-32`） |
+
+**类型名口径（R6）**：`canbuild`/`produce`/`place`/`canplace` 现在**同时接受** INI 段名（`GAPOWR`）与引擎显示名（`Allied Power Plant`）——
+库侧 `_resolve_type()` 先查类型目录换成显示名再下发。注意**显示名可能重复**（原版 573 条里 12 个重名，如 `Light`×4），
+唯一指代要用 `hash + ini_id`（或 `ini_name`）；回执里的 `type_ini_id`/`type_ini_name` 就是给这个用的。
+
+**为什么要用 `ini_name` 而不是显示名做训练侧主键**：显示名是本地化字符串（MO 里可能改），且会重名；INI 段名与 `ini_id` 都稳定且唯一。
 ## P4 实测（Barrel.mmx + 100 单位，AIPlayers=0，inst09）
 
 | 项 | 结果 |

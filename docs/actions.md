@@ -136,6 +136,9 @@ do {
 
 1. **该 exe 的 MSVC 结构性 RTTI 被剥掉**：962 个类名串在，但 `type_info`/COL/vtable 指针链不存在（962 个类名串里 0 个被任何 dword 引用；`@6B@` vftable 名串 0 条）→ 虚函数（`Mission_*`、`ClickedEvent`、`ClickedMission`）**不能靠 RTTI 直接定位**。恢复路径见 §7.1。
 2. Ghidra 有分析缺口：0x464AC0 / 0x53FE80 / 0x53FEEC / 0x5CA752 是真实代码但没被切成函数（0x464AC0 已用 capstone 反汇编确认），反编译前需手动 disassemble 一次。
+
+> **21 个动作的落地状态见 `docs/action-mapping.md`（2026-10-18）**：那份文件逐条给出「已实现 / 通道就绪未实测 / 危险 / 未实现 + 由谁承载」，
+> 以及每个动作的问题清单。本节（层 A/B/C 的引擎侧枚举）是它的依据，两者不重复。
 3. 引擎对非法动作多数**静默拒绝**（无日志字符串），因此「非法判定」主要靠读代码而非读日志；只有生产/建造路径有实测字符串。
 4. 未定位：`MEGAMISSION` 的执行/校验入口、`ClickedMission` 各实现的拒绝分支清单。
 

@@ -35,6 +35,10 @@ MO  ：Syringe.exe gamemd.exe -i=Ares.dll -i=Phobos.dll -i=yr_hook.dll --args="g
 | `ForceGameSpeed` | `-1` | `-1` = 不干预（安全默认）；`0..6` = **每帧**把主循环速度字段钉在该档。战役模式默认钉死固定档，用这个夺回控制权 |
 | `DumpScenario` | `0` | `1` = 开局打印任务信息（文件名/简报/胜负文本/非零全局·局部变量/EndOfGame）；`2` = 额外把本关事件与动作对象 dump 到 `yr_triggers.log` |
 | `ObsFilter` | `0` | `1` = 观测只给"本机玩家可见"信息（隐藏单位/未探明区域/敌方经济不外泄，**训练默认口径**） |
+| `Obs` | `1` | `1` = 写主观测段；`0` = **不建主段**，只写 72 B 存活段（§bridge-protocol 2.11；省内存/验证只读旁路） |
+| `BuildScan` | `1` | 建造可用性查询开关：`0` = 关（`canbuild` 直接回 `-33`） |
+| `BuildScanPerFrame` | `32` | `canbuild` 全表扫描每帧评估类型数（clamp 1..1024） |
+| `ProducePrecheck` | `0` | `produce` 前是否做一次 `CanBuild` 前置查询（只为填 `pre_state`；**不是安全开关**，`produce` 本身危险，见 bridge-protocol §2.7） |
 | `Seed` | `0` | `>0` = 固定随机种子（确定性对照用） |
 | `PauseEngineMode` | `0` | `1` = 控制通道 `paused=1` 改用**引擎自带暂停**（`ScenarioClass::PauseGame` 0x684060 / `UnpauseGame` 0x684180）；代价：暂停期间单核 74–81%（默认跳帧暂停仅 0.8–2.3%） |
 | `PauseTest` | `0` | `>0` = 自测 N 轮“引擎暂停 + 取消暂停”并把耗时写进 `yr_hook.log`（`PauseTestHoldMs` 控制每轮保持毫秒） |

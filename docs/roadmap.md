@@ -43,6 +43,18 @@
 | 多实例（MO） | **机制就绪**：任务默认 `MultipleInstances=IgnoreNew` + MO 需提升运行 ⇒ 每实例一个克隆 + 一个任务；`scripts/mo_cluster_prepare.ps1`（克隆、含钩子与配置）与 `scripts/mo_cluster_tasks.ps1`（打印/注册每实例任务，注册需一次提权）已就绪 |
 | 速度实测（MO） | **达成**：遭遇战 `GameSpeed=0` 下关绘制 **1294.7** / 开绘制窗口隐藏 **624.5** / 开绘制窗口可见 **452.3** 帧每秒（×2.07、×2.86），均约 1 核；复现配方见 docs/mental-omega.md §6 |
 
+## 本轮需求（R1–R6）状态表（2026-10-18）
+
+| 需求 | 优先级 | 状态 | 交付物 | 证据 |
+|---|---|---|---|---|
+| **R1** 建造可用性查询：给定类型，三态（可造/不可造含原因/未知），结构同 place 段、异步就绪、独立 seqlock | P0 | ✅ **完成** | obs **v9** `build_*` 段（偏移 2,850,348，`build_seq` 独立 seqlock，`build_mask[2048]` + `build_reason[2048]`）；ctrl opcode 8 `canbuild`（定向 + 全表）；`Bridge.can_build/build_table/build_of`；`yr_observe.py --canbuild/--canbuild-all/--canbuild-type` | 定向：`GAPOWR` 无厂 → `cannot+no_producer_building`；超武 → `unknown+no_type_object`；部署 MCV 后**同类型变 `can`**；全表 573 类型 **15 ms**（can 1 / cannot 560 / unknown 12）；AI 房 can 22。见 bridge-protocol §2.10 |
+| **R2** 观测段不得中途停更：停更要有显式状态位说明原因，不能静默失读 | P0 | ✅ **完成** | 主段「停更镜像」6×long（+2,854,508，写在主 seqlock 之外）＋ 独立存活段 `reason` 0–8；`DllMain(DETACH)` 写 `reason=4` 收尾 | 暂停时主段帧号冻结（224417→224417）而镜像心跳继续；`reason=paused`；退出路径写 `exiting`。见 bridge-protocol §2.11 |
+| **R3** 21 个动作落地映射：每个要么实现，要么明确说由 move/attack 承载，问题逐条列出 | P0 | ✅ **完成** | **新增 `docs/action-mapping.md`**（速览表 21/21 + 逐条问题 40+ 条 + 承载关系图 + 实测记录）；新增 ctrl opcode 9 `mission`（通用任务通道，一次打通 9 个动作） | ✅ 实测 7（stop/move/attack/deploy/guard/hunt/retreat）、🟡 未实测 8、⚠️ 危险 1（produce）、❌ 未实现 5（其中 explore→move、auto_attack→attack+guard 已明确承载） |
+| **R4** 拒绝原因要能区分「谁的问题」：模型选错 vs 训练侧没算准 | P1 | ✅ **完成**（含诚实限制） | ctrl **v4** 每槽加 `fault`（0/1/2/3/4）+ `pre_state`（1/0/-1/9/-9）+ `pre_reason` + `type_ini_id` + trailer `last_fault`；`FaultOf()` 单点判定；`yr_cmd.FAULT_TEXT/PRE_TEXT` | 实测 `-21→fault=1`、`-32→fault=1`、`-3→fault=1`、`-26→fault=2`。**限制**：`fault=4`（训练侧没算准）规则已实现但本轮无真实触发样本，只作为约定记录 |
+| **R5** 只读旁路：极小存活段（帧号/in_match/match_id/defeated），主段失效仍能判断游戏在推进 | P2 | ✅ **完成** | 独立 **72 B** 存活段 `Local\RA_r_live_<hash>`（magic `0x4C724152`，每帧写）；`Obs=0` 时只写它；读侧 `alive_report()` + `verdict`（running/write_side_ok/stalled/**gone**，靠 pid 判进程消失）；`Bridge.alive()/liveness()`，主段缺失时 `state()` 退化不抛异常 | `Obs=0` 实例：主段 `obs_ok=0 main_tick=0`，存活段 1 s 心跳 +8536、`frame=89635 in_match=1 match_id` 正常 ⇒ **主段完全不在了也能判断在推进**；`entities()` 抛明确异常不静默 |
+| **R6** 类型名完整性：要么完整，要么同时给 hash 与 INI id | P1 | ✅ **完成** | 类型项 48→**120 B**：`ini_id`（INI 枚举下标）+ `name_len`（≥64 自证截断）+ `ini_name[24]`（INI 段名）；回执侧 `type_ini_id`/`type_ini_name`；库侧 `type_of()` + `_resolve_type()` 双名支持 | 原版 573 条里**12 个显示名重复**（`Light`/`Telephone Pole`/`Army Tent`/`ZZZ Building` 各×4、`Civilian`×3）⇒ 显示名 hash 必然冲突（实测 12 个冲突哈希）；`ini_name` 无空值、最长显示名 45 字符未截断 |
+
+**契约**：`py -3 tools/protocol_contract.py`（静态）与 `--instance <目录>`（活实例）均通过，退出码 0。
 ## 待验证/风险
 
 - ~~影子 `gamemd.exe` 进程~~ **已查明**：是用户本机 Mental Omega 栈自身启动的（`Syringe.exe` → `gamemd.exe`，以管理员完整性运行故路径不可读），与本项目实例无关。

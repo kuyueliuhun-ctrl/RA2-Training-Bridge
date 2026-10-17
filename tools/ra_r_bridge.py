@@ -40,39 +40,118 @@ class Bridge:
         self.wait = wait
         self._obs = None      # (name, ptr)
         self._ctrl = None
+        self._live = None     # (name, ptr)：极小存活段（R5，主段不可用时仍可用）
+        self._obs_error = None
         self._types = {}      # hash -> name（首次读到类型目录后缓存）
         self._types_neg = {}  # hash -> name（无符号键，便于负数 hash 查询）
 
     # ---------------- 连接 ----------------
-    def attach(self) -> "Bridge":
-        self._obs = obs.attach(self.instance)
+    def attach(self, allow_obs_missing: bool = True) -> "Bridge":
+        """连上三段：存活段（总有）、观测主段（可缺，Obs=0 时它就不存在）、命令段。
+
+        allow_obs_missing=True（默认）时主段缺失不抛异常，后续 state()/liveness() 会退到存活段。
+        """
+        self._live = obs.attach_live(self.instance)
+        try:
+            self._obs = obs.attach(self.instance)
+            if not self.obs_ok():
+                self._obs_error = "obs 段存在但未初始化/版本不符"
+                if not allow_obs_missing:
+                    raise SystemExit(self._obs_error)
+        except SystemExit as ex:
+            if not allow_obs_missing:
+                raise
+            self._obs = None
+            self._obs_error = str(ex)
         self._ctrl = cmd.attach(self.instance)
         return self
 
     @property
     def mapping_names(self):
-        return {"obs": self._obs[0] if self._obs else None, "ctrl": self._ctrl[0] if self._ctrl else None}
+        return {"obs": self._obs[0] if self._obs else None,
+                "ctrl": self._ctrl[0] if self._ctrl else None,
+                "live": self._live[0] if self._live else None}
+
+    def obs_ok(self) -> bool:
+        """主段是否可用（magic/version 都对）。Obs=0 的实例这里返回 False。"""
+        if not self._obs:
+            return False
+        s = obs.snapshot(self._obs[1])
+        return s["magic"] == obs.MAGIC and s["version"] == obs.VERSION
 
     def version(self) -> int:
-        return self._snap()["version"]
+        if not self.obs_ok():
+            return -1
+        return obs.snapshot(self._obs[1])["version"]
 
     def connected(self) -> bool:
-        s = self._snap()
-        return s["magic"] == obs.MAGIC and s["version"] == obs.VERSION
+        return self.obs_ok()
+
+    # ---------------- 存活旁路（v9 / R2 + R5） ----------------
+    def alive(self, seconds: float = 0.0) -> dict:
+        """存活段读取（不需要主段）：帧号/in_match/match_id/defeated/停更原因/是否在推进。
+
+        主段失效（Obs=0、版本不符、暂停导致停更）时，这是唯一能判断"游戏还在不在推进"的口子。
+        """
+        if not self._live:
+            self._live = obs.attach_live(self.instance)
+        d = obs.live(self._live[1])
+        if d is None:
+            return {"error": "存活段未初始化"}
+        if seconds > 0:
+            f0, w0 = d["frame"], d["writer"]
+            time.sleep(seconds)
+            b = obs.live(self._live[1])
+            if b:
+                d = b
+                d["frame_delta"] = b["frame"] - f0
+                d["heartbeat_delta"] = b["writer"] - w0
+                d["progressing"] = bool(b["frame"] > f0)
+        d["obs_ok"] = self.obs_ok()
+        return d
+
+    def liveness(self, stall_ms: int = 1500) -> dict:
+        """一站式：写侧心跳是否在动 + 主段是否在更新 + 停更原因（R2）。"""
+        out = obs.alive_report(self.instance, seconds=0.0, stall_ms=stall_ms)
+        out["obs_ok"] = self.obs_ok()
+        if self._obs_error:
+            out["obs_error"] = self._obs_error
+        return out
 
     # ---------------- 读取 ----------------
     def _snap(self) -> dict:
-        if not self._obs:
-            self.attach()
+        if not self.obs_ok():
+            raise RuntimeError("观测主段不可用（%s）；用 alive()/liveness() 走存活旁路"
+                               % (self._obs_error or "obs not ready"))
         return obs.snapshot(self._obs[1])
 
     def state(self, entities=False, limit=None, **filters) -> dict:
-        """头部状态（帧号/资源/计数）；entities=True 时带上过滤后的实体表。"""
+        """头部状态（帧号/资源/计数）；entities=True 时带上过滤后的实体表。
+
+        主段不可用（Obs=0 / 版本不符）时**不抛异常**，改为回存活旁路（R5）+ 明确原因（R2）。
+        """
+        if not self.obs_ok():
+            lv = self.alive(seconds=0.0)
+            return {"obs_unavailable": True,
+                    "reason": self._obs_error or "obs disabled (Obs=0)",
+                    "frame": lv.get("frame"), "in_match": lv.get("in_match"),
+                    "match_id": lv.get("match_id"), "defeated": lv.get("defeated"),
+                    "live_state": lv.get("state"), "live_reason": lv.get("reason_name"),
+                    "live": lv}
         s = self._snap()
         self._cache_types(s["types"])
         ps = obs.prodsupers(self._obs[1], types=s["types"])
         out = {k: s[k] for k in obs.HEADER}
+        out["obs_houses"] = s["obs_houses"]
         out.update({"prod_count": ps["prod_count"], "super_count": ps["super_count"]})
+        # v9：停更镜像（R2）+ 建造查询状态（R1）
+        out["live"] = obs.live_mirror(self._obs[1])
+        bs = obs.build(self._obs[1], want_mask=False)
+        if bs:
+            out.update({"build_state": bs["build_state"], "build_state_name": bs["state_name"],
+                        "build_can": bs["build_can"], "build_cannot": bs["build_cannot"],
+                        "build_temp": bs["build_temp"], "build_unknown": bs["build_unknown"],
+                        "build_total": bs["build_total"], "build_scanned": bs["build_scanned"]})
         if entities:
             ents = self._filter(s["entities"], **filters)
             out["entities_total"] = len(s["entities"])
@@ -236,7 +315,7 @@ class Bridge:
         返回含 state/place_scanned/place_ok/type_name/bbox/mask（mask 为 bytes，1 = 可放）。
         注意：掩码按**格坐标**索引（origin = place_origin_*），实体坐标要先过 cell_of()。
         """
-        ack = self.cmd("canplace", type_name=type_name, house=house, req=req)
+        ack = self.cmd("canplace", type_name=self._resolve_type(type_name), house=house, req=req)
         if ack.get("status") != 1:
             return {"error": ack}
         r = self.canplace_wait(timeout=timeout)
@@ -265,8 +344,131 @@ class Bridge:
         out["ack"] = ack
         return out
 
+    # ---------------- 建造可用性（v9 / 需求 R1） ----------------
+    def type_of(self, name_or_ini: str) -> dict:
+        """在类型目录里按显示名 / INI 段名 / 前缀找类型。
+
+        R6：返回的条目同时带 hash、ini_name（如 "GAPOWR"）、ini_id（列表次序）与 name（显示名），
+        名字被截断时 name_truncated=1，训练侧仍能用 hash/INI 身份指代。
+        """
+        s = self._snap()
+        self._cache_types(s["types"])
+        want = name_or_ini.lower()
+        rows = s["types"][: max(0, s["type_count"])]
+        for t in rows:
+            if t["name"].lower() == want or t["ini_name"].lower() == want:
+                return dict(t)
+        for t in rows:
+            if want in t["name"].lower() or want in t["ini_name"].lower():
+                return dict(t)
+        return {}
+
+    def _resolve_type(self, type_name: str) -> str:
+        """把 INI 段名 / 显示名统一成**引擎显示名**（命令通道按 Fnv1a(Type->Name) 找类型）。
+
+        R6：类型目录里每条都有 name（显示名）与 ini_name（INI 段名），所以训练侧两种写法都能用；
+        没有主段（Obs=0）时只能原样透传（此时用显示名）。
+        """
+        if not type_name or not self.obs_ok():
+            return type_name
+        e = self.type_of(type_name)
+        return e.get("name") or type_name
+
+    def can_build(self, type_name: str, house=-1, req="") -> dict:
+        """R1：给定类型的建造可用性三态（引擎原生 HouseClass::CanBuild）。
+
+        返回字段：state = can 可造（引擎 1）/ cannot 不可造（引擎 0）/ temp 暂不可造（引擎 -1）/
+        unknown 未知（超武之类没有建造对象）；reason 1 没有生产建筑 / 2 资金不足 /
+        3 到上限或临时不可造 / 4 其它前置 / 9 无类型对象；fault 说明这次交互"谁的问题"（R4）：
+        1 模型/调用方、2 引擎规则、3 框架配置、4 前置谓词说可以但引擎拒绝（训练侧没算准）。
+        """
+        t = self.type_of(type_name) if self.obs_ok() else {}
+        ack = self.cmd("canbuild", type_name=self._resolve_type(type_name), house=house, req=req)
+        if ack.get("status") != 1:
+            return {"error": ack, "fault": ack.get("fault"), "fault_text": ack.get("fault_text")}
+        lvl = ack.get("pre_state", 9)
+        return {"type_name": t.get("name") or type_name,
+                "ini_name": ack.get("type_ini_name") or t.get("ini_name"),
+                "ini_id": ack.get("type_ini_id", t.get("ini_id")),
+                "hash": ack.get("type_hash", t.get("hash")),
+                "level": lvl,
+                "state": {1: "can", 0: "cannot", -1: "temp", 9: "unknown"}.get(lvl, "unknown"),
+                "reason": ack.get("pre_reason", 0),
+                "reason_text": ack.get("pre_reason_text") or cmd.BUILD_REASON_TEXT.get(ack.get("pre_reason", 0), "?"),
+                "fault": ack.get("fault"), "fault_text": ack.get("fault_text"),
+                "ack": ack}
+
+    def build_state(self) -> dict:
+        """建造段当前状态（不读掩码）：state 0 无 / 1 扫描中 / 2 完成 / 负 = 错误码。"""
+        t = obs.build(self._obs[1], want_mask=False)
+        if t is None:
+            return {"error": "建造段不可读（需要 v9 DLL）"}
+        out = dict(t)
+        out["state"] = t["build_state"]
+        return out
+
+    def build_table(self, house=-1, wait=True, timeout=20.0, req="") -> dict:
+        """R1：整个类型目录的建造可用性（异步扫描 + 等就绪）。
+
+        返回 state/state_name、计数（can/cannot/temp/unknown）、掩码，以及逐类型 entries。
+        """
+        ack = self.cmd("canbuild", type_name="", house=house, req=req)
+        if ack.get("status") != 1:
+            return {"error": ack}
+        if wait:
+            t0 = time.time()
+            while True:
+                st = obs.build(self._obs[1], want_mask=False)
+                if st is None:
+                    return {"error": "建造段不可读", "ack": ack}
+                if st["build_state"] == 2 or st["build_state"] < 0 or time.time() - t0 >= timeout:
+                    break
+                time.sleep(0.05)
+        s = self._snap()
+        t = obs.build(self._obs[1], want_mask=True)
+        out = {k: v for k, v in t.items() if k != "reason"}
+        out["state"] = t["build_state"]
+        out["state_name"] = t["state_name"]
+        out["entries"] = obs.build_entries(t, s["types"])
+        out["ack"] = ack
+        return out
+
+    def build_of(self, name_or_ini) -> dict:
+        """从最近一次建造扫描里取单条裁定（按显示名/INI 段名/hash）。"""
+        s = self._snap()
+        t = obs.build(self._obs[1], want_mask=True)
+        if t is None:
+            return {"error": "建造段不可读"}
+        key = name_or_ini
+        if isinstance(name_or_ini, str) and self.obs_ok():
+            e = self.type_of(name_or_ini)
+            if e:
+                key = e["hash"]
+        row = obs.build_cell(t, s["types"], key)
+        return row if row else {"error": "还没有裁定（可能扫描未到该下标）", "state": t["build_state"]}
+
+    # ---------------- Mission（v9 / 需求 R3 的通用承载） ----------------
+    def mission(self, unit, name_or_index, target=0, **kw) -> dict:
+        """把单位任务设成 Mission 下标（guard/hunt/retreat/enter/capture/unload/repair/…）。
+
+        名字表见 cmd.MISSIONS（与引擎 0x816CAC 的 32 条同名同序）。回执里带 fault/pre_state。
+        """
+        return self.cmd("mission", unit=unit, target=target, mission=name_or_index, **kw)
+
+    # 逐个动作的别名（对应训练侧 21 个 action code；见 docs/action-mapping.md）
+    def guard(self, unit, **kw):      return self.mission(unit, "Guard", **kw)
+    def area_guard(self, unit, **kw): return self.mission(unit, "Area Guard", **kw)
+    def hunt(self, unit, **kw):       return self.mission(unit, "Hunt", **kw)
+    def retreat(self, unit, **kw):    return self.mission(unit, "Retreat", **kw)
+    def enter(self, unit, target, **kw):   return self.mission(unit, "Enter", target=target, **kw)
+    def capture(self, unit, target, **kw): return self.mission(unit, "Capture", target=target, **kw)
+    def harvest(self, unit, **kw):    return self.mission(unit, "Harvest", **kw)
+    def return_ore(self, unit, **kw): return self.mission(unit, "Return", **kw)
+    def unload(self, unit, target=0, **kw): return self.mission(unit, "Unload", target=target, **kw)
+    def repair(self, unit, target=0, **kw): return self.mission(unit, "Repair", target=target, **kw)
+
     def frame(self) -> int:
-        return self._snap()["frame"]
+        return self.state()["frame"]
 
     def in_match(self) -> bool:
         return bool(self._snap()["in_match"])
@@ -280,24 +482,28 @@ class Bridge:
 
     # ---------------- 写入 ----------------
     def cmd(self, name, unit=0, target=0, cell=None, type_name="", house=-1, req="", wait=None,
-            opcode=0) -> dict:
+            opcode=0, mission=None, raw_p1=None, raw_p2=None) -> dict:
         if not self._ctrl:
             self.attach()
         if wait is None:
             wait = self.wait
         return cmd.send(self._ctrl[1], name, unit=unit, target=target, cell=cell or (0, 0),
-                        type_name=type_name, house=house, req=req, wait=wait, opcode=opcode)
+                        type_name=type_name, house=house, req=req, wait=wait, opcode=opcode,
+                        mission=mission, raw_p1=raw_p1, raw_p2=raw_p2)
 
     def move(self, unit, x, y, **kw) -> dict:      return self.cmd("move", unit=unit, cell=(x, y), **kw)
     def attack(self, unit, target, **kw) -> dict:  return self.cmd("attack", unit=unit, target=target, **kw)
     def stop(self, unit, **kw) -> dict:            return self.cmd("stop", unit=unit, **kw)
     def deploy(self, unit, **kw) -> dict:          return self.cmd("deploy", unit=unit, **kw)
     def produce(self, type_name, house=-1, **kw) -> dict:
-        return self.cmd("produce", type_name=type_name, house=house, **kw)
+        return self.cmd("produce", type_name=self._resolve_type(type_name), house=house, **kw)
     def place(self, x, y, type_name="", house=-1, **kw) -> dict:
-        return self.cmd("place", cell=(x, y), type_name=type_name, house=house, **kw)
-    def raw(self, opcode, unit=0, **kw) -> dict:
-        return self.cmd("raw", opcode=opcode, unit=unit, **kw)
+        return self.cmd("place", cell=(x, y), type_name=self._resolve_type(type_name), house=house, **kw)
+    def raw(self, opcode, unit=0, p1=None, p2=None, **kw) -> dict:
+        """直接投递 opcode（排查/演练用；p1/p2 可显式给）。"""
+        if not self._ctrl:
+            self.attach()
+        return self.cmd("raw", opcode=opcode, unit=unit, raw_p1=p1, raw_p2=p2, **kw)
 
     # 时间控制（同一 ctrl 块）
     def pause(self) -> dict:

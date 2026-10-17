@@ -39,6 +39,10 @@ param(
   [int]$ObsTerrain = -1,         # -1 = 保留模板值；地形区开关（0/1，v6）
   [int]$ObsTerrainPeriod = -1,   # -1 = 保留模板值；地形扫描周期（帧，v6）
   [int]$MatchDetect = -1,        # -1 = 保留模板值；局身份检测（1 = 开 / 0 = 关 / 2 = 诊断）
+  [int]$Obs = -1,                # -1 = 保留模板值；0 = 不建主观测段，只写极小存活段（R5）
+  [int]$BuildScan = -1,          # -1 = 保留模板值；0 = 关闭 canbuild 建造可用性查询（v9）
+  [int]$ProducePrecheck = -1,    # -1 = 保留模板值；1 = produce 前做 CanBuild 前置查询（实测会让 produce 崩，默认 0）
+  [int]$BuildScanPerFrame = -1,  # -1 = 保留模板值；每帧评估多少类型（1..1024）
   [switch]$KeepMovies,
   [string]$MapSource = 'E:\Mental Omega\spawnmap.ini',
   [string]$SpawnTemplate = 'configs\spawn.default.ini',
@@ -110,6 +114,10 @@ $out = foreach ($line in $tpl) {
   elseif ($ObsTerrain -ge 0 -and $line -match '^\s*ObsTerrain\s*=') { 'ObsTerrain=' + $ObsTerrain }
   elseif ($ObsTerrainPeriod -ge 0 -and $line -match '^\s*ObsTerrainPeriod\s*=') { 'ObsTerrainPeriod=' + $ObsTerrainPeriod }
   elseif ($MatchDetect -ge 0 -and $line -match '^\s*MatchDetect\s*=') { 'MatchDetect=' + $MatchDetect }
+  elseif ($Obs -ge 0 -and $line -match '^\s*Obs\s*=') { 'Obs=' + $Obs }
+  elseif ($BuildScan -ge 0 -and $line -match '^\s*BuildScan\s*=') { 'BuildScan=' + $BuildScan }
+  elseif ($ProducePrecheck -ge 0 -and $line -match '^\s*ProducePrecheck\s*=') { 'ProducePrecheck=' + $ProducePrecheck }
+  elseif ($BuildScanPerFrame -ge 0 -and $line -match '^\s*BuildScanPerFrame\s*=') { 'BuildScanPerFrame=' + $BuildScanPerFrame }
   elseif ($SwFireTest -ge 0 -and $line -match '^\s*SwFireTest\s*=') { 'SwFireTest=' + $SwFireTest }
   else { $line }
 }

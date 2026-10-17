@@ -14,7 +14,10 @@
   py -3 tools/yr_observe.py --instance DIR --canplace-cell 30 30    # 单格：这格能不能放
   py -3 tools/yr_observe.py --instance DIR --canplace-ppm out.pgm   # 可放掩码图（白=可放）
 
-布局版本：v6（2026-10-15 起）。v5 及更早布局不同，本工具会显式报错而不是误读。
+布局版本：v9（2026-10-18 起）。更早布局不同，本工具会显式报错而不是误读（并顺手报存活段）。
+  v9 相比 v8：①类型目录条目 48 -> 120 B（名字 24->64 + ini_name[24] + ini_id/name_len，需求 R6）；
+  ②新增建造可用性段（R1，结构与 place 段同形）；③新增停更镜像 live_*（R2）；
+  ④另有独立极小存活段 Local\\RA_r_live_<hash>（R5，--live 读它，主段不可用时也有效）。
   header（96 B）: magic(I) version(I) + 22×long(seq frame match_id seed in_match player_index money
           power_output power_drain owned_* ×5 defeated houses entity_count type_count rng1 rng2
           obs_filter max_entities)
@@ -46,6 +49,18 @@
   place_mask[262144]（1 B/格；1 = 引擎裁定"可放"；行优先 i = y*width + x，坐标 = origin + 下标）
   place_state: 0 无结果/已作废 / 1 扫描中 / 2 完成 / 负 = 错误码（-22 房没了 -28 类型不是建筑
           -29 查询被配置关闭 -30 地图尺寸无效 -31 扫描中换图）
+  ---- v9 建造可用性（独立 seqlock：build_seq 奇=写入中；需求 R1）----
+  16×long: build_seq build_frame build_match_id build_house build_state build_total build_scanned
+          build_can build_cannot build_temp build_unknown build_req_lo build_req_hi build_flags
+          build_type_hash build_catalog（build_flags b0 = 定向单类型查询）
+  build_mask[2048]（下标 = 类型目录下标；0 未知 1 可造 2 不可造 3 暂不可造）
+  build_reason[2048]（0 无 1 无生产建筑 2 资金不足 3 上限/临时 4 其它前置 9 无类型对象）
+  build_state: 0 无结果/已作废 / 1 扫描中 / 2 完成 / 负 = 错误码（-33 查询被配置关闭 -35 启动失败
+          -34 扫描中类型目录变了）
+  ---- v9 停更镜像（需求 R2；写在主 seqlock 之外，主段冻结仍在更新）----
+  6×long: live_seq live_writer live_tick live_state live_reason live_flags
+          （state: 1 主段在按帧推进 / 0 停更；reason: 0 推进中 1 未进局 2 载入中 3 暂停 4 正在退出
+            5 主段被 Obs=0 关闭 6 引擎未就绪 7 写侧异常 8 对局已结束）
 """
 import argparse
 import ctypes
@@ -63,13 +78,19 @@ k32.MapViewOfFile.restype = ctypes.c_void_p
 k32.MapViewOfFile.argtypes = [wt.HANDLE, wt.DWORD, wt.DWORD, wt.DWORD, ctypes.c_size_t]
 
 MAGIC = 0x4F724152
-VERSION = 8
+VERSION = 9
 HEADER = ["magic", "version", "seq", "frame", "match_id", "seed", "in_match", "player_index",
           "money", "power_output", "power_drain", "owned_units", "owned_buildings",
           "owned_infantry", "owned_aircraft", "owned_navy", "defeated", "houses", "entity_count",
           "type_count", "rng1", "rng2", "obs_filter", "max_entities"]
-TYPE = ["hash", "kind", "sight", "ammo", "passengers", "flags"]
-TYPE_NAME_LEN = 24
+# 类型目录条目（v9 = 8×long + name[64] + ini_name[24] = 120 B）
+#   hash    Fnv1a(显示名)；kind 1 建筑 2 载具 3 步兵 4 飞行器 5 超武
+#   ini_id  类别内下标（= rules(md).ini 列表次序，地图/存档数字 id 同源）—— R6
+#   name_len 显示名真实长度（>= TYPE_NAME_LEN 表示被截断）—— R6
+#   ini_name INI 段名（如 "GAPOWR"）—— R6：类型名不完整时仍有 hash + INI id 可指代
+TYPE = ["hash", "kind", "sight", "ammo", "passengers", "flags", "ini_id", "name_len"]
+TYPE_NAME_LEN = 64
+TYPE_INI_NAME_LEN = 24
 MAX_TYPE = 2048
 HOUSE = ["index", "is_human", "money", "power_output", "power_drain", "units", "buildings",
          "infantry", "aircraft", "defeated"]
@@ -118,8 +139,11 @@ OV_FLAGS = {1: "wall", 2: "rock", 4: "rubble", 8: "tiberium", 16: "crate", 32: "
 TE_FLAGS = {1: "flammable", 2: "water", 4: "spawns_tiberium", 8: "veinhole", 16: "animated"}
 
 # ---- 区段偏移 ----
+TYPE_ENTRY_FMT = "<" + ("l" * len(TYPE)) + ("%ds" % TYPE_NAME_LEN) + ("%ds" % TYPE_INI_NAME_LEN)
+TYPE_ENTRY_SIZE = struct.calcsize(TYPE_ENTRY_FMT)     # v9：120 B
+TYPE_ENTRY_BODY = TYPE_ENTRY_FMT[1:]                 # 不带字节序前缀，供整体 FMT 拼接
 FMT = ("<II" + "l" * (len(HEADER) - 2)
-       + ("llllll24s") * MAX_TYPE
+       + TYPE_ENTRY_BODY * MAX_TYPE
        + "l"
        + "l" * (MAX_HOUSE * len(HOUSE))
        + "l" * (MAX_ENT * len(ENT)))
@@ -146,7 +170,42 @@ PLACE_MASK_CAP = 512 * 512
 PLACE_OFF = PROD_OFF + PROD_SIZE
 PLACE_MASK_OFF = PLACE_OFF + PLACE_HDR_SIZE
 PLACE_STATE = {0: "none", 1: "scanning", 2: "done"}
-SIZE = PLACE_MASK_OFF + PLACE_MASK_CAP        # == 游戏侧 sizeof(ObsBlock)
+
+# ---- 建造可用性段（v9，需求 R1）：结构与 place 段同形（16×long 头 + 1 B/下标掩码），独立 seqlock ----
+# 语义：对"房 H 能不能造类型 T"逐类型调用引擎自己的 HouseClass::CanBuild(0x4F7870)，三态：
+#   掩码取值 0 未知（未扫到/超武没有建造对象）、1 可造、2 不可造、3 暂不可造（引擎 -1）
+#   原因码见 BUILD_REASON（引擎只给三态，原因是独立探针：先看"只查上限"那版，再查生产建筑/资金）
+BUILD_HDR = ["build_seq", "build_frame", "build_match_id", "build_house", "build_state", "build_total",
+             "build_scanned", "build_can", "build_cannot", "build_temp", "build_unknown",
+             "build_req_lo", "build_req_hi", "build_flags", "build_type_hash", "build_catalog"]
+BUILD_HDR_SIZE = 4 * len(BUILD_HDR)
+BUILD_CAP = 2048                     # 容量 = 类型目录容量（下标一一对应）
+BUILD_OFF = PLACE_MASK_OFF + PLACE_MASK_CAP
+BUILD_MASK_OFF = BUILD_OFF + BUILD_HDR_SIZE
+BUILD_REASON_OFF = BUILD_MASK_OFF + BUILD_CAP
+BUILD_STATE = {0: "none", 1: "scanning", 2: "done"}
+BUILD_LEVEL = {0: "unknown", 1: "can", 2: "cannot", 3: "temp"}
+BUILD_REASON = {0: "none", 1: "no_producer_building", 2: "insufficient_funds",
+                3: "at_build_limit_or_temporarily_unbuildable", 4: "other_prerequisite_or_tech",
+                9: "no_type_object"}
+
+# ---- 停更/存活镜像（v9，需求 R2）：写在主 seqlock **之外**，所以暂停/载入/退出时主段快照冻结，
+# 这几个字段仍在更新，读侧据此知道"为什么停"，不会静默失读。权威副本在独立的存活段里
+# （Local\\RA_r_live_<hash>，见下面的 LIVE_* / attach_live / alive_report）。
+LIVE_MIRROR = ["live_seq", "live_writer", "live_tick", "live_state", "live_reason", "live_flags"]
+LIVE_MIRROR_OFF = BUILD_REASON_OFF + BUILD_CAP
+SIZE = LIVE_MIRROR_OFF + 4 * len(LIVE_MIRROR)   # == 游戏侧 sizeof(ObsBlock)
+
+# ---- 独立存活段（v9，需求 R5）：72 B，进程启动就建，每帧都写 ----
+LIVE_MAGIC = 0x4C724152
+LIVE_HDR = ["magic", "version", "seq", "writer", "tick", "frame", "in_match", "match_id", "defeated",
+            "state", "reason", "houses", "obs_ok", "ctrl_ok", "main_tick", "main_frame", "pid", "reserved"]
+LIVE_FMT = "<II" + "l" * (len(LIVE_HDR) - 2)
+LIVE_SIZE = struct.calcsize(LIVE_FMT)
+# 停更/状态原因（rsn）：0 推进中 1 未进局 2 载入中 3 暂停 4 正在退出 5 主段被关闭 6 引擎未就绪 7 写侧异常 8 对局已结束
+LIVE_REASON = {0: "running", 1: "pre_match", 2: "loading", 3: "paused", 4: "exiting",
+               5: "obs_disabled", 6: "engine_not_ready", 7: "writer_error", 8: "match_ended"}
+k32.GetTickCount.restype = wt.DWORD
 
 
 def prodsupers(p, tries=300, types=None):
@@ -235,6 +294,204 @@ def write_place_pgm(t, path):
                     row[x] = 255
             f.write(bytes(row))
 
+# ---- 建造可用性读取（v9，需求 R1）----
+def build(p, tries=300, want_mask=True):
+    """建造可用性查询结果。build_state: 0 无结果/已作废, 1 扫描中, 2 完成, 负 = 错误码。
+
+    返回的 mask/reason 按**类型目录下标**索引（与 types[] 一一对应）。
+    """
+    raw = None
+    for _ in range(tries):
+        a = ctypes.string_at(p + BUILD_OFF, BUILD_HDR_SIZE)
+        va = struct.unpack("<%dl" % len(BUILD_HDR), a)
+        if va[0] & 1:
+            time.sleep(0.0005); continue
+        b = ctypes.string_at(p + BUILD_OFF, BUILD_HDR_SIZE)
+        vb = struct.unpack("<%dl" % len(BUILD_HDR), b)
+        if va[0] == vb[0]:
+            raw = vb
+            break
+        time.sleep(0.0005)
+    if raw is None:
+        return None
+    t = dict(zip(BUILD_HDR, raw))
+    t["state_name"] = BUILD_STATE.get(t["build_state"], ("error" if t["build_state"] < 0 else "?"))
+    t["single"] = 1 if (t["build_flags"] & 1) else 0
+    if want_mask:
+        n = min(t["build_catalog"], BUILD_CAP)
+        t["mask"] = ctypes.string_at(p + BUILD_MASK_OFF, n)
+        t["reason"] = ctypes.string_at(p + BUILD_REASON_OFF, n)
+    return t
+
+
+def build_entries(t, types):
+    """把建造段的掩码解成逐类型的一行（只给"已评估"的条目）。"""
+    out = []
+    mask = t.get("mask", b"")
+    reasons = t.get("reason", b"")
+    n = min(t["build_total"], len(mask)) if t.get("single") else len(mask)
+    start = 0
+    if t.get("single") and t["build_type_hash"]:
+        start = next((i for i, e in enumerate(types) if e["hash"] == t["build_type_hash"]), 0)
+        n = 1
+    for k in range(n):
+        i = start + k
+        if i >= len(mask):
+            break
+        lvl = mask[i]
+        rsn = reasons[i] if i < len(reasons) else 0
+        e = types[i] if i < len(types) else {}
+        out.append({"index": i, "hash": e.get("hash"), "name": e.get("name"), "ini_name": e.get("ini_name"),
+                    "ini_id": e.get("ini_id"), "kind": e.get("kind"),
+                    "level": lvl, "level_name": BUILD_LEVEL.get(lvl, "?"),
+                    "reason": rsn, "reason_name": BUILD_REASON.get(rsn, "?")})
+    return out
+
+
+def build_cell(t, types, hash_or_index):
+    """按类型 hash（推荐）或目录下标读一条建造裁定；返回 dict 或 None（还没扫到）。"""
+    idx = None
+    if isinstance(hash_or_index, str):
+        for i, e in enumerate(types):
+            if e["name"] == hash_or_index or e["ini_name"] == hash_or_index:
+                idx = i
+                break
+        return None if idx is None else build_cell(t, types, idx)
+    idx = int(hash_or_index)
+    if idx < 0:
+        for i, e in enumerate(types):
+            if e["hash"] == (idx & 0xFFFFFFFF) or e["hash"] == idx:
+                idx = i
+                break
+    mask = t.get("mask", b"")
+    if idx is None or idx < 0 or idx >= len(mask) or idx >= t["build_scanned"] + (0 if t.get("single") else 0):
+        if t["build_state"] == 1 and (idx is None or idx >= t["build_scanned"]):
+            return None                     # 扫描还没走到这个下标
+    lvl = mask[idx]
+    rsn = t["reason"][idx] if idx < len(t.get("reason", b"")) else 0
+    e = types[idx] if idx < len(types) else {}
+    return {"index": idx, "hash": e.get("hash"), "name": e.get("name"), "ini_name": e.get("ini_name"),
+            "ini_id": e.get("ini_id"), "kind": e.get("kind"),
+            "level": lvl, "level_name": BUILD_LEVEL.get(lvl, "?"),
+            "reason": rsn, "reason_name": BUILD_REASON.get(rsn, "?"),
+            "state": t["build_state"], "state_name": t["state_name"]}
+
+
+# ---- 独立存活段（v9，需求 R2/R5）----
+def attach_live(instance: str):
+    """打开极小存活段（72 B）。主段（obs）不可用时也能用它判断游戏是否在推进。"""
+    name = "Local\\RA_r_live_%08X" % fnv1a(os.path.abspath(instance).rstrip('\\'))
+    h = k32.CreateFileMappingA(None, None, 0x04, 0, LIVE_SIZE, name.encode())
+    if not h:
+        raise SystemExit("存活段 CreateFileMapping 失败 err=%d (name=%s, size=%d)"
+                         % (ctypes.get_last_error(), name, LIVE_SIZE))
+    q = k32.MapViewOfFile(h, FILE_MAP_ALL_ACCESS, 0, 0, LIVE_SIZE)
+    if not q:
+        raise SystemExit("存活段 MapViewOfFile 失败 err=%d（游戏侧是旧版 DLL 时会尺寸不符）"
+                         % ctypes.get_last_error())
+    return name, q
+
+
+def live(q, tries=200):
+    """读存活段一次（seqlock）。返回 dict；段未初始化时 None。"""
+    raw = None
+    for _ in range(tries):
+        a = struct.unpack(LIVE_FMT, ctypes.string_at(q, LIVE_SIZE))
+        if a[2] & 1:
+            time.sleep(0.0005); continue
+        b = struct.unpack(LIVE_FMT, ctypes.string_at(q, LIVE_SIZE))
+        if a[2] == b[2]:
+            raw = b
+            break
+        time.sleep(0.0005)
+    if raw is None:
+        return None
+    d = dict(zip(LIVE_HDR, raw))
+    if d["magic"] != LIVE_MAGIC:
+        return None
+    now = int(k32.GetTickCount())
+    d["reason_name"] = LIVE_REASON.get(d["reason"], "?")
+    d["age_ms"] = (now - d["tick"]) & 0xFFFFFFFF          # 写侧心跳距今多久（GetTickCount 同机可比）
+    d["main_age_ms"] = (now - d["main_tick"]) & 0xFFFFFFFF
+    return d
+
+
+def live_mirror(p) -> dict:
+    """主段里的停更镜像（R2）。这几个字段写在主 seqlock **之外**，所以主段快照冻结时仍在更新。"""
+    try:
+        vals = {}
+        for i, k in enumerate(LIVE_MIRROR):
+            vals[k] = ctypes.c_int.from_address(p + LIVE_MIRROR_OFF + 4 * i).value
+        vals["reason_name"] = LIVE_REASON.get(vals.get("live_reason"), "?")
+        vals["age_ms"] = (int(k32.GetTickCount()) - vals.get("live_tick", 0)) & 0xFFFFFFFF
+        return vals
+    except Exception:                       # noqa: BLE001
+        return None
+
+
+def _pid_alive(pid: int) -> bool:
+    """存活段里记的写侧进程还在不在（R5：区分"游戏退出了"与"写侧卡死了"）。"""
+    if not pid:
+        return False
+    k32.OpenProcess.restype = wt.HANDLE
+    h = k32.OpenProcess(0x1000, False, int(pid))          # PROCESS_QUERY_LIMITED_INFORMATION
+    if not h:
+        return False
+    try:
+        code = wt.DWORD(0)
+        if not k32.GetExitCodeProcess(h, ctypes.byref(code)):
+            return True                                    # 打不开退出码就当它还活着
+        return code.value == 259                           # STILL_ACTIVE
+    finally:
+        k32.CloseHandle(h)
+
+
+def alive_report(instance: str, seconds: float = 0.0, stall_ms: int = 1500) -> dict:
+    """R2/R5 的一站式判断：读存活段 +（可选）采样一次看帧号是否在推进。
+
+    返回 {frame, in_match, match_id, defeated, state, reason, reason_name, age_ms,
+          main_age_ms, progressing, stalled, verdict}
+    verdict 取值：
+      running           写侧在动、主段也在更新（state=1）
+      write_side_ok     写侧在动，但主段没在更新（state=0，原因见 reason_name）—— 例如暂停/载入/退出中
+      stalled           写侧心跳本身也停了（age_ms > stall_ms，且原因不是已知的"正常停更"）—— 大概率进程卡死/被杀
+      gone              连存活段都读不到（进程没起，或旧版 DLL）
+    """
+    try:
+        name, q = attach_live(instance)
+    except SystemExit as ex:
+        return {"error": str(ex), "verdict": "gone"}
+    a = live(q)
+    if a is None:
+        return {"error": "存活段未初始化（magic 不符）", "verdict": "gone"}
+    out = dict(a)
+    if seconds > 0:
+        f0, w0 = a["frame"], a["writer"]
+        time.sleep(seconds)
+        b = live(q)
+        if b:
+            out["progressing"] = bool(b["frame"] > f0)
+            out["frame_delta"] = b["frame"] - f0
+            out["heartbeat_delta"] = b["writer"] - w0
+            out.update({k: b[k] for k in ("tick", "age_ms", "main_age_ms", "state", "reason", "reason_name",
+                                          "frame", "writer", "in_match", "match_id", "defeated")})
+    age = out.get("age_ms")
+    known_stop = out.get("reason") in (3, 4, 5, 6, 7)      # 暂停/退出/主段关/引擎未就绪/异常
+    out["stalled"] = bool(age is not None and age > stall_ms and not known_stop)
+    out["write_side_alive"] = _pid_alive(out.get("pid", 0))
+    if not out["write_side_alive"]:
+        # 进程没了：写侧最后一条（reason=exiting）说明是正常退出；硬杀时没有最后一条，
+        # 但 pid 已经不存在 —— 两种情况都该报"不在了"，而不是让上层以为"还活着只是没动"。
+        out["verdict"] = "gone"
+    elif out["stalled"]:
+        out["verdict"] = "stalled"
+    elif out.get("state") == 1:
+        out["verdict"] = "running"
+    else:
+        out["verdict"] = "write_side_ok"
+    return out
+
+
 FILE_MAP_ALL_ACCESS = 0xF001F
 
 RELATION = {1: "self", 2: "ally", 3: "enemy", 4: "neutral"}
@@ -264,14 +521,22 @@ def attach(instance: str):
     return name, p
 
 
+TYPE_FIELDS = len(TYPE) + 2      # 每个类型条目在 unpack 元组里占的元素数（8×long + name + ini_name）
+
+
 def _split_types(tuple_slice, base):
     out = []
     for i in range(MAX_TYPE):
-        off = base + i * (len(TYPE) + 1)
+        off = base + i * TYPE_FIELDS
         vals = tuple_slice[off: off + len(TYPE)]
-        raw = tuple_slice[off + len(TYPE)]
-        name = raw.split(b"\0", 1)[0].decode("latin1", "replace")
-        out.append(dict(zip(TYPE, vals), name=name))
+        name = tuple_slice[off + len(TYPE)].split(b"\0", 1)[0].decode("latin1", "replace")
+        ini = tuple_slice[off + len(TYPE) + 1].split(b"\0", 1)[0].decode("latin1", "replace")
+        e = dict(zip(TYPE, vals))
+        # R6：名字完整性 —— name_truncated=1 时靠 hash / ini_name / ini_id 指代，不再"看起来是完整名"
+        e["name_truncated"] = 1 if e["name_len"] >= TYPE_NAME_LEN else 0
+        e["name"] = name
+        e["ini_name"] = ini
+        out.append(e)
     return out
 
 
@@ -287,9 +552,9 @@ def snapshot(p, tries=300):
         time.sleep(0.0005)
     hdr = dict(zip(HEADER, b[:len(HEADER)]))
     tb = len(HEADER)
-    tsplit = b[tb: tb + MAX_TYPE * (len(TYPE) + 1)]
+    tsplit = b[tb: tb + MAX_TYPE * TYPE_FIELDS]
     types = _split_types(tsplit, 0)[: max(0, min(hdr["type_count"], MAX_TYPE))]
-    hb = tb + MAX_TYPE * (len(TYPE) + 1)
+    hb = tb + MAX_TYPE * TYPE_FIELDS
     hcount = b[hb]
     hb += 1
     hdr["obs_house_count"] = hcount
@@ -522,17 +787,41 @@ def main():
                     help="单格查询结果的读取（1 可放 / 0 不可 / null 未扫到）")
     ap.add_argument("--canplace-ppm", type=str, default="", help="把可放掩码写成 PGM（P5，白=可放）")
     ap.add_argument("--canplace-wait", type=float, default=0.0, help="先等扫描完成（秒）")
+    ap.add_argument("--live", action="store_true",
+                    help="存活旁路段（v9 / R5）：帧号/in_match/match_id/defeated/停更原因（不依赖主段）")
+    ap.add_argument("--live-wait", type=float, default=0.0, help="配合 --live：采样 N 秒判断帧号是否在推进")
+    ap.add_argument("--canbuild", action="store_true",
+                    help="建造可用性段（v9 / R1）：状态/进度/可造计数（+ --canbuild-all 打全表三态）")
+    ap.add_argument("--canbuild-type", type=str, default="", help="单条建造裁定（按类型名或 INI 段名）")
+    ap.add_argument("--canbuild-all", action="store_true", help="打印整个类型目录的建造裁定（只列已评估的）")
     ns = ap.parse_args()
+
+    # --live 先处理：它读的是独立的小段，主段版本不符/不可用时照样有效（R5 的意义所在）
+    if ns.live or ns.live_wait > 0:
+        print(json.dumps(alive_report(ns.instance, seconds=ns.live_wait), ensure_ascii=False, indent=1))
+        if ns.live and not (ns.canbuild or ns.canbuild_type):
+            return 0
 
     name, p = attach(ns.instance)
     snap = snapshot(p)
     if snap["magic"] != MAGIC:
-        print(json.dumps({"error": "obs block not initialised", "name": name,
+        # Obs=0（只写存活段）或主段尚未建立：R2/R5 —— 明确报出"主段没用上"以及存活段状态
+        try:
+            extra = alive_report(ns.instance, seconds=ns.live_wait)
+        except Exception as ex:            # noqa: BLE001
+            extra = {"error": str(ex)}
+        print(json.dumps({"error": "obs block not initialised（主段未建立：Obs=0 或写侧还没到；用 --live 走存活旁路）",
+                          "name": name, "live": extra,
                           "raw": {k: snap[k] for k in HEADER}}, ensure_ascii=False))
         return 2
     if snap["version"] != VERSION:
+        # R2/R5：主段不可用时也要能说清"为什么"——顺手把存活段一并报出来
+        try:
+            extra = alive_report(ns.instance, seconds=0.0)
+        except Exception as ex:            # noqa: BLE001
+            extra = {"error": str(ex)}
         print(json.dumps({"error": "obs layout mismatch: 期望 v%d，实际 v%d（需用新版 yr_hook.dll 重新部署实例）" % (VERSION, snap["version"]),
-                          "name": name, "size_expected": SIZE}, ensure_ascii=False))
+                          "name": name, "size_expected": SIZE, "live": extra}, ensure_ascii=False))
         return 3
 
     if ns.production:
@@ -582,6 +871,38 @@ def main():
             out["scanned_ok"] = ok
             if xs:
                 out["bbox"] = {"x0": min(xs), "y0": min(ys), "x1": max(xs), "y1": max(ys)}
+        print(json.dumps(out, ensure_ascii=False, indent=1))
+        return 0
+
+    if ns.canbuild or ns.canbuild_type or ns.canbuild_all:
+        t = build(p, want_mask=True)
+        if t is None:
+            print(json.dumps({"error": "建造段不可读（需要 v9 DLL；或 build_seq 一直为奇）"}, ensure_ascii=False))
+            return 7
+        out = {k: v for k, v in t.items() if k not in ("mask", "reason")}
+        out["type_count"] = snap["type_count"]
+        if t["build_type_hash"]:
+            out["type_name"] = next((e["name"] for e in snap["types"] if e["hash"] == t["build_type_hash"]), "?")
+        if ns.canbuild_type:
+            want = ns.canbuild_type
+            key = None
+            for i, e2 in enumerate(snap["types"][: max(0, snap["type_count"])]):
+                if e2["name"].lower() == want.lower() or e2["ini_name"].lower() == want.lower():
+                    key = i
+                    break
+            if key is None:
+                print(json.dumps({"error": "类型目录里没有这个类型", "want": want,
+                                  "hint": "类型名是引擎显示名（如 'Allied Power Plant'）或 INI 段名（如 'GAPOWR'）"},
+                                 ensure_ascii=False))
+                return 8
+            row = build_cell(t, snap["types"], key)
+            out["entry"] = row if row else {"index": key, "level": 0, "level_name": "unknown",
+                                            "note": "扫描还没走到这个下标（build_state=%d）" % t["build_state"]}
+        if ns.canbuild_all:
+            rows = build_entries(t, snap["types"])
+            out["entries_total"] = len(rows)
+            out["entries"] = [r for r in rows if r["level"] != 0]
+            out["entries_unknown"] = [r for r in rows if r["level"] == 0][:10]
         print(json.dumps(out, ensure_ascii=False, indent=1))
         return 0
 
@@ -664,6 +985,15 @@ def main():
         out["prod_count"] = ps2["prod_count"]
         out["super_count"] = ps2["super_count"]
         out["layout_size"] = SIZE
+        # v9：停更原因（R2：主段冻结时也说得清为什么）+ 建造查询状态（R1）
+        out["live"] = live_mirror(p)
+        bs = build(p, want_mask=False)
+        if bs:
+            out["build_state"] = bs["build_state"]
+            out["build_state_name"] = bs["state_name"]
+            out["build_can"] = bs["build_can"]
+            out["build_cannot"] = bs["build_cannot"]
+            out["build_temp"] = bs["build_temp"]
         if fps is not None:
             out["fps_sample"] = fps
         if ns.entities:
