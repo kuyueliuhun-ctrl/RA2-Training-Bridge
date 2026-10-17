@@ -809,6 +809,11 @@ static long g_buildPerFrame = 32;   // BuildScanPerFrame（每帧评估多少类
 // 就缺原版侧栏那套记账，见 docs/bridge-protocol.md §2.7）。默认关闭，需要 pre_state/fault=4 判定时
 // 显式打开，并接受该风险。canbuild 查询本身（573 类型 × 2 次 CanBuild）多次实测无问题。
 static int  g_producePrecheck = 0;
+// ProduceStep（默认 2）：把 produce 拆段执行。3 会调 FactoryClass::Unsuspend(false)，
+// 而实测这一步会让引擎销毁工厂并崩（日志 factories: array=1 -> 0 + internal error，复现 4 次），
+// 所以默认停在 2：建筑/单位照样能造出并生效，代价是不扣钱、progress 恒 0。
+// 详见 docs/produce-crash.md。  1 = 只 DemandProduction；2 = +主工厂/队列；3 = +开工（危险）
+static int  g_produceStep = 2;
 static const long kObsTerrDictCap   = 256;         // 类型字典容量（用引擎数组下标直存）
 static const long kObsTerrHpCap     = 2048;        // 可破坏物 HP 稀疏表容量
 static const long kObsTerrChangeCap = 256;         // 变化环容量
@@ -3759,9 +3764,17 @@ void ProcessCommands()
                            pBld->Type ? pBld->Type->Name : "?", (unsigned)(uintptr_t)pFactory);
                     FlushLog();
                     if (!pFactory) {
-                        LogFmt("produce: B calling GameCreate<FactoryClass>");
+                        // 关键：必须用引擎自己的分配器（0x7C8E17 = operator new 包装；原版在 0x45036C 就是
+                        // push 0x74 + call 0x7C8E17，0x74 = sizeof(FactoryClass) = 116），再调构造 0x4C98B0。
+                        // 用 GameCreate（GameAllocator 那套堆）实测会被引擎当异物销毁：
+                        // 日志 factories: array=1 -> 0，随后弹 internal error（干净实例复现 2 次）。
+                        void* const mem = reinterpret_cast<void*(__cdecl*)(size_t)>(0x7C8E17u)(0x74u);
+                        LogFmt("produce: B engine-alloc 0x74 -> %08X", (unsigned)(uintptr_t)mem);
                         FlushLog();
-                        pFactory = GameCreate<FactoryClass>();
+                        if (mem) {
+                            pFactory = reinterpret_cast<FactoryClass*>(mem);
+                            reinterpret_cast<void(__thiscall*)(void*)>(0x4C98B0u)(pFactory);
+                        }
                         LogFmt("produce: C created %08X", (unsigned)(uintptr_t)pFactory);
                         FlushLog();
                         if (!pFactory) {
@@ -3776,13 +3789,31 @@ void ProcessCommands()
                     if (pFactory) {
                         LogFmt("produce: E calling DemandProduction(type=%s)", pType->Name);
                         FlushLog();
-                        bool const ok = pFactory->DemandProduction(pType, pOwner, true);
+                        // shouldQueue 必须为 false：原版 AI 路径实测是 `push ebx`（ebx=0），见
+                        // docs/architecture.md:250-258 的反汇编（00450395 push ebx = shouldQueue=false）。
+                        // 传 true 会让引擎只排队不启动（实测：status=1 但 money 不扣、progress 恒 0）。
+                        bool const ok = pFactory->DemandProduction(pType, pOwner, false);
                         LogFmt("produce: F DemandProduction(queue) -> %d (progress=%d q=%d obj=%08X susp=%d)",
                                ok ? 1 : 0, pFactory->GetProgress(), pFactory->QueuedObjects.Count,
                                (unsigned)(uintptr_t)pFactory->Object, (int)pFactory->IsSuspended);
                         FlushLog();
-                        if (ok) {
+                        if (ok && g_produceStep >= 2) {
                             // 侧栏点击路径同样会做这两步：登记主工厂 + 通知该房更新队列
+                            // v10 修复（produce 崩溃根因）：引擎靠 HouseClass::FactoryPlants 找主工厂/排队，
+                            // 这个数组由**建筑正常完工**时填（我们不经过那条路，所以实测恒为 0）。
+                            // 直接调 SetPrimaryFactory 时它会在空数组上取 front() → 引擎崩（实测 3/4 崩）。
+                            // 因此这里先补登记（幂等：已在表里就不加）。
+                            // 崩溃根因（2026-10-18 干净实例复现）：引擎调 SetPrimaryFactory/Update_FactoriesQueues 时
+                            // 会在 HouseClass::FactoryPlants 上取条目；我们不经过「建筑正常完工」那条路，所以该数组恒为 0
+                            // （日志实证 plants=0），随后引擎在空数组上取 front() → 销毁工厂（array=1 -> 0）→ 崩。
+                            // 修法：调用前把这座生产建筑登记进去（幂等）。
+                            if (pOwner->FactoryPlants.FindItemIndex(pBld) < 0) {
+                                bool const added = pOwner->FactoryPlants.AddItem(pBld);
+                                LogFmt("produce: F1 registered plant %s -> %d (count=%d cap=%d)",
+                                       pBld->Type ? pBld->Type->Name : "?", added ? 1 : 0,
+                                       pOwner->FactoryPlants.Count, pOwner->FactoryPlants.Capacity);
+                                FlushLog();
+                            }
                             pOwner->SetPrimaryFactory(pFactory, pType->WhatAmI(), pType->Naval, BuildCat::DontCare);
                             pOwner->Update_FactoriesQueues(pType->WhatAmI(), pType->Naval, BuildCat::DontCare);
                             LogFmt("produce: F2 primary+queues updated (plants=%d)", pOwner->FactoryPlants.Count);
@@ -3790,7 +3821,7 @@ void ProcessCommands()
                         }
                         if (!ok) {
                             err = 10;       // 排产被拒（资金/前置/上限）
-                        } else {
+                        } else if (g_produceStep >= 3) {
                             LogFmt("produce: G calling Unsuspend");
                             FlushLog();
                             pFactory->Unsuspend(false);
@@ -4321,6 +4352,10 @@ void LoadSpawnConfig()
         g_obsTerrainPeriod  = ini->ReadInteger(S, "ObsTerrainPeriod", 4);
         g_obsProduction     = ini->ReadInteger(S, "ObsProduction", 1);
         g_obsProdDebug      = ini->ReadInteger(S, "ObsProdDebug", 0);
+        g_produceStep       = ini->ReadInteger(S, "ProduceStep", 2);
+        if (g_produceStep < 1) g_produceStep = 1;
+        if (g_produceStep > 3) g_produceStep = 3;
+        LogFmt("config(SPAWN.INI): ProduceStep=%d (1=只排产 2=+主工厂/队列 3=+开工)", g_produceStep);
         g_matchDetect       = ini->ReadInteger(S, "MatchDetect", 1);   // 0 = 关掉局身份检测
         g_placeScan         = ini->ReadInteger(S, "PlaceScan", 1);     // 0 = 关闭 canplace 查询
         g_placePerFrame     = ini->ReadInteger(S, "PlaceScanPerFrame", 8192);

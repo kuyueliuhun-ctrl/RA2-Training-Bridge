@@ -143,6 +143,12 @@ use b                        # seq 稳定且为偶 → 一致快照
 
 ### 2.7 生产队列 / 支援技能（v7，偏移 2,431,452；主 `seq` 保护）
 
+> **produce 的当前状态（2026-10-18 更新，详见 `docs/produce-crash.md`）**：
+> `produce`+`place` 能完整造出建筑并生效（电厂落地 `power_output` +200），也能造出单位（实测 `Chrono Miner`）。
+> 但原版序列的最后一步 `FactoryClass::Unsuspend(false)` **会让引擎销毁工厂并崩溃**
+> （`factories: array=1 → 0` + `internal error`，复现 4 次），所以默认 `ProduceStep=2` 跳过它。
+> 代价：**不扣钱**、`progress_x1000` 恒 0。训练侧按 `GetCost` 自行记账，用「产物是否出现在实体表」判完成。
+
 **生产 `prod[256]`（24 B/项）**：`house, kind, type_hash, progress_x1000, queued, flags`
 （kind 1 建筑 2 载具 3 步兵 4 飞行器；flags b0 完工待放 `IsSuspended`、b1 本机玩家）。
 来源：逐房建筑上的 `BuildingClass::Factory` + 逐房 `Primary_For*` + **本 DLL 自建工厂登记表**（三源按指针去重）。
@@ -452,6 +458,7 @@ use b                        # seq 稳定且为偶 → 一致快照
 | `BuildScan` | 1 | 建造可用性查询开关：0 = 关（canbuild 直接回 -33） |
 | `BuildScanPerFrame` | 32 | canbuild 全表扫描每帧评估类型数（clamp 1..1024） |
 | `OrePerFrame` | 4096 | **v10（R8）** 矿格扫描每帧评估格数（clamp 64..65536）；越小单帧越轻、扫完越慢 |
+| `ProduceStep` | **2** | produce 执行到哪一步：1 只排产 / **2 +主工厂与队列（默认）** / 3 +`Unsuspend`（**危险，会崩**）。见 `docs/produce-crash.md` |
 | `ProducePrecheck` | 0 | produce 前是否做一次 `CanBuild` 前置查询（只为把答案记进 `pre_state`）；**不是安全开关**，见 §2.7 |
 | `NoWindow` | 1 | 关窗口（IAT 打补丁，`ShowWindow`/`CreateWindowExA`） |
 | `NoSound` | 1 | 关声（IAT 打补丁，Bink/DirectSound；`DirectSoundCreate` 回 `DSERR_NODRIVER`） |

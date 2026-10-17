@@ -418,6 +418,14 @@ def build_cell(t, types, hash_or_index):
     if idx is None or idx < 0 or idx >= len(mask) or idx >= t["build_scanned"] + (0 if t.get("single") else 0):
         if t["build_state"] == 1 and (idx is None or idx >= t["build_scanned"]):
             return None                     # 扫描还没走到这个下标
+    if idx >= len(mask):                      # 类型下标超出本次扫描写入的掩码长度（未评估到）
+        e0 = types[idx] if idx < len(types) else {}
+        return {"index": idx, "hash": e0.get("hash"), "name": e0.get("name"),
+                "ini_name": e0.get("ini_name"), "ini_id": e0.get("ini_id"), "kind": e0.get("kind"),
+                "level": 0, "level_name": BUILD_LEVEL.get(0, "unknown"),
+                "reason": 0, "reason_name": BUILD_REASON.get(0, "none"),
+                "state": t["build_state"], "state_name": t["state_name"],
+                "note": "not evaluated yet (index beyond scanned mask)"}
     lvl = mask[idx]
     rsn = t["reason"][idx] if idx < len(t.get("reason", b"")) else 0
     e = types[idx] if idx < len(types) else {}
