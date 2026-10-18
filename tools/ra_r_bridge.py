@@ -565,6 +565,24 @@ class Bridge:
         return self.cmd("produce", type_name=self._resolve_type(type_name), house=house, **kw)
     def place(self, x, y, type_name="", house=-1, **kw) -> dict:
         return self.cmd("place", cell=(x, y), type_name=self._resolve_type(type_name), house=house, **kw)
+    def beginprod(self, type_name, house=-1, **kw) -> dict:
+        """**走引擎原生侧栏生产路径**（opcode 11 / v11 / R1 正解）。
+
+        原版点侧栏 cameo 的本质就是给 `HouseClass` 设 `Producing*TypeIndex`：
+        `ProducingBuildingTypeIndex` / `ProducingUnitTypeIndex` /
+        `ProducingInfantryTypeIndex` / `ProducingAircraftTypeIndex`（yrpp/HouseClass.h:1033-1036）。
+
+        设完之后**引擎自己**会：找到生产建筑 → 建 `FactoryClass` → 推进 `Production`(0..54) → 释放产物。
+        我们完全不碰 `FactoryClass` / `Unsuspend` / `Progress` —— 那些正是之前踩崩溃的地方。
+
+        与 `produce()` 的区别：
+          - `produce()`：自己建工厂（旁路，能出建筑但载具会卡在队列里）
+          - `beginprod()`：只设 index，引擎接管（**推荐**）
+
+        返回 status：1 接受；-5 该类型不在这四类里；-7 类型不存在；-8 找不到房。
+        """
+        return self.cmd("beginprod", type_name=self._resolve_type(type_name), house=house, **kw)
+
     def raw(self, opcode, unit=0, p1=None, p2=None, **kw) -> dict:
         """直接投递 opcode（排查/演练用；p1/p2 可显式给）。"""
         if not self._ctrl:

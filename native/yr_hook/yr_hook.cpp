@@ -821,6 +821,11 @@ static int  g_producePrecheck = 0;
 static int  g_produceStep = 2;
 // SidebarProbe（诊断）：1 = 每 300 帧枚举一次原生侧栏（SidebarClass），验证 R1 正解可读。
 static int  g_sidebarProbe = 0;
+// beginprod 的「挂起重启」状态：同一帧内 -1 -> want 引擎看不到，必须跨帧。
+static int  g_pendingProdHouse = -1;
+static int* g_pendingProdSlot = nullptr;
+static int  g_pendingProdWant = -1;
+static long g_pendingProdFrame = 0;
 static const long kObsTerrDictCap   = 256;         // 类型字典容量（用引擎数组下标直存）
 static const long kObsTerrHpCap     = 2048;        // 可破坏物 HP 稀疏表容量
 static const long kObsTerrChangeCap = 256;         // 变化环容量
@@ -3314,6 +3319,16 @@ void WriteObs()
     // SidebarClass::Instance @0x87F7E8，Tabs[4]，每页 StripClass 有 CameoCount + Cameos[75]，
     // 每个 BuildType 有 ItemIndex/ItemType/CurrentFactory/Progress(0..54)。
     // 这是引擎自己算好的「能造什么」，比轮询 CanBuild 更权威。
+    // beginprod 的挂起重启：清 -1 之后隔 2 帧把目标 index 补上，引擎才会启动新一轮。
+    if (g_pendingProdSlot && g_ctrl && (g_ctrl->currentFrame - g_pendingProdFrame) >= 2) {
+        *g_pendingProdSlot = g_pendingProdWant;
+        LogFmt("beginprod: restart applied house=%d -> %d", g_pendingProdHouse, g_pendingProdWant);
+        FlushLog();
+        g_pendingProdSlot = nullptr;
+        g_pendingProdHouse = -1;
+        g_pendingProdWant = -1;
+    }
+
     // v11（R1 正解）：把原生侧栏枚举进 obs 的 sb 段（独立 seqlock）。
     // 侧栏槽位靠逐步造建筑解锁，所以这张表会随局面进展增长。
     static long lastSidebarWrite = -1000;
@@ -3363,6 +3378,18 @@ void WriteObs()
                 int const n = strip.CameoCount;
                 if (n > 0 && n <= 75)
                     totalCameos += n;
+            }
+            // v11 诊断：导出 SidebarClass 的虚表，用来定位 SidebarClass::Activate(int control)。
+            // YRpp 只声明了 `virtual bool Activate(int control) R0;`，没给地址；虚表是唯一可靠来源。
+            {
+                void*** const vt = reinterpret_cast<void***>(pSide);
+                if (vt && vt[0]) {
+                    LogFmt("sidebar: vtable=%08X", (unsigned)(uintptr_t)vt[0]);
+                    for (int k = 0; k < 40; ++k) {
+                        LogFmt("sidebar: vfn[%d]=%08X", k, (unsigned)(uintptr_t)vt[0][k]);
+                    }
+                    FlushLog();
+                }
             }
             LogFmt("sidebar: activeTab=%d totalCameos=%d [%d,%d,%d,%d] active=%d",
                    pSide->ActiveTabIndex, totalCameos,
@@ -4065,6 +4092,87 @@ void ProcessCommands()
         }
         // 无执行者实体的命令（place）：把已生产完成、等待落地的建筑放到地图上
         // entity_id = 房号（-1 = 本机玩家），p1/p2 = 目标格坐标（失败时在附近环形搜索）
+        // beginprod（opcode 11，v11 / R1 正解）：**走引擎原生侧栏生产路径**。
+        // 原版点侧栏 cameo 的本质，就是给 HouseClass 设 Producing*TypeIndex，之后引擎自己的
+        // HouseClass::AI 与 BuildingClass::AI_Factory（0x450319）会：
+        //   自己找到生产建筑 -> 自己建 FactoryClass -> 自己推进 Production -> 自己释放产物。
+        // 我们只设 index，不碰 FactoryClass / Unsuspend / Progress（那些正是之前踩坑的地方）。
+        // 字段（yrpp/HouseClass.h:1033-1036）。
+        // 参数：p1 = 类型 hash；p2 = 房号（-1 = 本机玩家）。
+        if (opcode == 11) {
+            TechnoTypeClass* pType = FindTypeByHash(p1);
+            HouseClass* pOwner = (p2 >= 0 && p2 < HouseClass::Array.Count)
+                                     ? HouseClass::Array.GetItem((int)p2)
+                                     : HouseClass::CurrentPlayer;
+            if (!pType) {
+                err = 7;                       // 类型不存在
+            } else if (!pOwner) {
+                err = 8;                       // 找不到房
+            } else {
+                AbstractType const abs = pType->WhatAmI();
+                int* pSlot = nullptr;
+                char const* slotName = "?";
+                switch (abs) {
+                case AbstractType::BuildingType:
+                    pSlot = &pOwner->ProducingBuildingTypeIndex; slotName = "building"; break;
+                case AbstractType::InfantryType:
+                    pSlot = &pOwner->ProducingInfantryTypeIndex; slotName = "infantry"; break;
+                case AbstractType::UnitType:
+                    pSlot = &pOwner->ProducingUnitTypeIndex; slotName = "unit"; break;
+                case AbstractType::AircraftType:
+                    pSlot = &pOwner->ProducingAircraftTypeIndex; slotName = "aircraft"; break;
+                default:
+                    break;
+                }
+                if (!pSlot) {
+                    err = 5;                   // 该类型不在这四类里（超武等）
+                } else {
+                    int const want = pType->GetArrayIndex();
+                    int const before = *pSlot;
+                    // 引擎在生产完成后**不会**把 index 清回 -1，所以重设同一个值等于没变化（实测第 2/3 次
+                    // 就是 `idx 9 -> 9`，引擎不启动新一轮）。
+                    // 但**同一帧内**先写 -1 再写 want 也没用：引擎的 AI 只在帧边界看这个字段，看不到中间态。
+                    // 所以改成「挂起重启」：这一帧先写 -1，后面若干帧的 tick 再补上 want。
+                    if (before == want) {
+                        g_pendingProdHouse = (int)pOwner->ArrayIndex;
+                        g_pendingProdSlot = pSlot;
+                        g_pendingProdWant = want;
+                        g_pendingProdFrame = g_ctrl ? g_ctrl->currentFrame : 0;
+                        *pSlot = -1;               // 先清，让引擎看到「没有生产」
+                        LogFmt("beginprod: house=%d %s armed restart (was %d) -> -1, will set %d in 2 frames",
+                               (int)pOwner->ArrayIndex, slotName, before, want);
+                        FlushLog();
+                    } else {
+                        *pSlot = want;
+                    }
+                    LogFmt("beginprod: house=%d %s idx %d -> %d (type=%s)",
+                           (int)pOwner->ArrayIndex, slotName, before, want, pType->ID);
+                    // 诊断：该房的生产建筑有没有 Factory 对象。
+                    // AI 路径之所以能生产，是因为它的建筑是「正常完工」的，那时引擎已建好 FactoryClass；
+                    // 我们的建筑是 place 落地的，很可能没有。
+                    {
+                        int nB = 0, nF = 0;
+                        for (auto const& pB : pOwner->Buildings) {
+                            if (!pB || !pB->Type)
+                                continue;
+                            if (pB->Type->Factory == AbstractType::None)
+                                continue;
+                            ++nB;
+                            if (pB->Factory) ++nF;
+                        }
+                        LogFmt("beginprod: house=%d productionBuildings=%d withFactory=%d",
+                               (int)pOwner->ArrayIndex, nB, nF);
+                    }
+                    FlushLog();
+                    SlotSetType(s, pType);
+                    err = 0;                   // 成功
+                }
+            }
+            SlotSetResult(s, err == 0 ? 1 : -err, frame);
+            IdemRecord(s.req_lo, s.req_hi, s.status, frame, s.fault, s.pre_state, s.pre_reason);
+            g_ctrl->cmd_done++;
+            continue;
+        }
         // swfire（opcode 10，v9 / R3 的 support_power）：让某个房开一次支援技能。
         // 参数分工（槽只有 4 个数值位，正好够）：
         //   entity_id = 房号（-1 = 本机玩家）

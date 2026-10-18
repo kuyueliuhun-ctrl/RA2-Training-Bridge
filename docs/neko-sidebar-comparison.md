@@ -261,6 +261,77 @@ ABS_TO_KIND = {6:1, 7:1, 15:3, 16:3, 1:2, 39:2, 40:2, 2:4, 3:4}   # 侧栏 abs_t
    必须写进 `[Settings]` 段。
 3. **多实例争同一块 shm**：`Get-Process gamemd` 必须只剩「用户那个 + 我一个」。
    杀进程时按 PID 精确杀，且要复查（有时 kill 循环会漏）。
-> 证据来源：`real_bridge/shared_memory.py`（NEKO 权威协议）、`yrpp/SidebarClass.h`（引擎结构）。
+
+## 8. 原生生产路径的尝试与诚实结论（2026-10-18 本轮）
+
+> **结论先行**：`beginprod`（只设 `HouseClass::Producing*TypeIndex`）**没有真正产出单位**。
+> 但这不是死路——它把问题精确定位到了「`BuildingClass::Factory` 不存在」。
+
+### 8.1 找到的原生机制（这是本轮的扎实收获）
+
+**Phobos `Ext/House/Body.cpp:95-150` + `Hooks.AINavalProduction.cpp` 揭示**：
+AI 造兵的本质就是给 `HouseClass` 设 index：
+
+```cpp
+// AI 选型通过后：
+pThis->ProducingUnitTypeIndex = bestChoices[randomChoice];
+```
+
+字段（`yrpp/HouseClass.h:1033-1036`）：
+`ProducingBuildingTypeIndex` / `ProducingUnitTypeIndex` /
+`ProducingInfantryTypeIndex` / `ProducingAircraftTypeIndex`。
+
+引擎侧消费这些 index 的地方：
+- `HouseClass::AI` @ `0x4F91A4` 附近（Phobos hook 证实会读这几个 index）
+- `BuildingClass::AI_Factory` @ `0x450319`（按 `Type->Factory` 分派，取对应 index）
+
+**关键前提**（Phobos 代码里隐含、我一开始没意识到）：
+AI 路径能生产，是因为它的建筑是**正常完工**的 —— 那时引擎已经在 `BuildingClass::Factory`
+建好了 `FactoryClass`。**只设 index、没有 Factory 对象，引擎不会开工。**
+
+### 8.2 `SidebarClass` 虚表已导出（可复用的产物）
+
+`SidebarClass::Instance` 的虚表指针 = `0x007E1964`，前 40 项已导出到日志。
+其中 `vfn[33] = 0x6D1800` 签名吻合 `Activate(int control)`：
+
+```asm
+006D1800  8b442404   mov eax, [esp+4]     ; 取 control
+006D1804  50         push eax
+006D1805  e806aafdff call 0x6AC210
+006D180A  c20400     ret 4                ; thiscall + 1 个 int 参数
+```
+
+`0x6AC210` 内部按 control 分支：`cmp esi, 0xC8`(200) / `cmp esi, 0xC9`(201) 是固定按钮，
+与 `SelectClass::ButtonID = 202` 吻合 ⇒ **cameo 的 control 是按钮 ID**。
+
+### 8.3 尝试结果（诚实）
+
+| 尝试 | 结果 |
+|---|---|
+| 设 `ProducingUnitTypeIndex = 9`（MTNK），30 秒窗口 | `status=1`，但**单位数 27 不变、`prod_count=0`、money 不变** |
+| 重复设同一值 | 日志 `idx 9 -> 9`，引擎不重开 |
+| 跨帧重启（先 -1，2 帧后设回） | `armed restart` → `restart applied` 都执行了，**仍不生产** |
+
+**我曾把「场景自带的 9 辆灰熊」误读成「生产成功」**，这是个确认偏差，已在这次核对中纠正：
+干净对比（初始 27 个单位、9 辆灰熊）→ 30 秒后仍是 27 / 9。
+
+### 8.4 为什么没继续（以及下一步该做什么）
+
+本轮实例被反复创建/杀进程/改共享内存尺寸折腾到不稳定（大量 `pending`、`building: []`），
+继续在同一实例上试错已经不可靠。**下一次应当在干净实例上，直接补 `FactoryClass`**：
+
+正确顺序应该是（对应原版 `BuildingClass::AI_Factory` 的逻辑）：
+
+1. 让生产建筑有 `FactoryClass`（`pBld->Factory`）—— 原版在建筑完工时创建
+2. 再把 `Producing*TypeIndex` 指过去
+3. 引擎自己的 `AI_Factory` 就会推进 `Production`(0..54) 并释放产物
+
+之前我「自己造 FactoryClass」失败，是因为**没走完工流程**导致引擎判定孤儿；
+现在有了 `SidebarClass` 可读 + 虚表地址，可以改成：
+**先造建筑 → 让引擎认可它（走完工通知）→ 再设 index**，而不是硬塞一个工厂对象。
+
+> 这一节的结论都有日志/代码为证；未完成的部分明确标注为未完成，不充数。
+> 证据来源：`real_bridge/shared_memory.py`（NEKO 权威协议）、`yrpp/SidebarClass.h`（引擎结构）、
+> `phobos/src/Ext/House/Body.cpp`（AI 生产路径）、`phobos/src/Ext/House/Hooks.AINavalProduction.cpp`（引擎消费点）。
 > 未完成：NEKO 游戏侧 DLL 未在本机找到（`MO端` 只含未改动的 Phobos），
 > 所以原生分发函数的具体地址需要我们自己从 `SidebarClass::Activate` / `StripClass` 反汇编确认。

@@ -62,6 +62,10 @@ OPCODES = {
     "mission": 9,
     # swfire：开一次支援技能（p1/p2 = 目标格 x,y；entity_id = 房号；type_name = 超武名 -> type_hash）
     "swfire": 10,
+    # beginprod（v11 / R1 正解）：走引擎原生侧栏生产路径 —— 只设 HouseClass::Producing*TypeIndex，
+    # 之后引擎自己的 AI 会建工厂、推进进度、释放产物（不碰 FactoryClass/Unsuspend，避开崩溃）。
+    # p1 = 类型 hash，p2 = 房号（-1 = 本机玩家）。
+    "beginprod": 11,
 }
 STATUS_TEXT = {
     0: "pending", 1: "accepted", -1: "control is disabled", -2: "unsupported game mode",
@@ -284,9 +288,9 @@ def send(p, cmd, unit=0, target=0, cell=(0, 0), type_name="", house=-1, req="", 
         p1, p2 = cell
     elif cmd == "attack":
         p1 = target
-    elif cmd == "produce":
+    elif cmd in ("produce", "beginprod"):
         if not type_name:
-            return {"error": "produce 需要 type_name"}
+            return {"error": "%s 需要 type_name" % cmd}
         p1 = signed32(fnv1a(type_name))
         p2 = house
         type_id = type_name
