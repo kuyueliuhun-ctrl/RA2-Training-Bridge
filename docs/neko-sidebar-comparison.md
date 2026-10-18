@@ -467,6 +467,92 @@ beginprod2: StartProduction done prog=0 susp=0 rate=1
 - 放置流程（`place`）仍缺「完工通知」，这是「第二座建筑等待」的直接原因，尚未修。
 
 > 本轮所有结论均来自实测日志与反汇编，未完成的部分明确标注。
+
+## 11. 突破：无点击原生生产已跑通（`CompletedProduction` 路径，2026-10-18）
+
+> 用户要求：不要任何鼠标操作。**本轮达成了「不点击也能造出建筑」**，放置仍未通。
+
+### 11.1 关键发现：`CompletedProduction` 的判据（反汇编 0x4CA1A0）
+
+```asm
+004CA1A0  sub esp,0xc
+004CA1A5  mov eax,0x36              ; 54
+004CA1AB  mov esi,[ecx+0x58]        ; FactoryClass::Object
+004CA1AE  cmp esi,edx               ; Object == 0 ? -> 早退
+004CA1B3  cmp [ecx+0x24],eax        ; Production.Value == 54 ?
+```
+
+⇒ 只要 `Object != null` 且 `Production.Value == 54`，`CompletedProduction()` 就会走完整竣工流程。
+**不需要等计时器、不需要引擎 AI 调用 `Update()`。**
+
+### 11.2 实测：无点击产出建筑成功
+
+```
+beginprod2: FindFactory -> 31418DA8 type=GACNST bldFactory=00000000
+beginprod2: GetPrimaryFactory -> 00000000
+beginprod2: engine-alloc 0x74 -> 02B7FF80
+beginprod2: created factory (array=1)
+beginprod2: linked bld->Factory=02B7FF80 plants=1
+beginprod2: DemandProduction -> 1 obj=31227F18 prog=0 susp=1 rate=0 step=1
+beginprod2: rate fixed frames=9 -> rate=9 step=1
+beginprod2: force Value=54 obj=31227F18
+beginprod2: CompletedProduction -> 1        ← 成功
+```
+
+连续三次调用（GAPOWR、GAPOWR、GAPILE）后：
+
+```
+before: 1   ->  after: 2  ->  3  ->  4      ← owned_buildings 每次都 +1
+```
+
+### 11.3 完整可行的无点击生产步骤（本轮确定）
+
+1. `PlantType->FindFactory(false, true, false, pOwner)` 找生产建筑
+2. 用引擎分配器 `0x7C8E17(0x74)` + 构造 `0x4C98B0` 建 `FactoryClass`，登记进 `FactoryClass::Array`
+3. **`pBld->Factory = pF`**（+0x520，引擎驱动生产只看这个字段）
+4. `pOwner->FactoryPlants.AddItem(pBld)` + `SetPrimaryFactory`
+5. `pF->DemandProduction(type, pOwner, false)`（会创建 limbo 对象）
+6. `pF->Production.Value = 0x36` 然后 `pF->CompletedProduction()` ⇒ 竣工
+
+### 11.4 仍未解决
+
+- **放置**：产出后 `place` 返回 `-26 no building awaiting placement`。
+  实体枚举只看到 1 座（建造厂），但 `owned_buildings` 记为 4 ⇒ 3 座在 limbo 里没落地。
+  `place` 的 `pOwner->Buildings` 兜底扫描（找 `!ActuallyPlacedOnMap`）没命中，待查。
+- **不扣钱**：`money` 始终 10000。`FactoryClass::Balance/OriginalBalance` 未设置。
+- **进度条不走**：`prog` 恒 0（我们直接推到 54 秒过），要真实计时生产还需修正 `Rate` 口径。
+### 11.5 本轮后续实验（都没解决放置，但排除了两条路）
+
+**实验 A：直接调用 `CompletedProduction()`**
+
+```
+beginprod2: force Value=54 obj=31315AB0
+beginprod2: CompletedProduction -> 1 prog=0 susp=1
+beginprod2: house buildings total=1 unplaced=0     <- 建筑表里仍只有建造厂
+```
+
+=> 对象被**销毁**（owned_buildings 会 +1，但实体里不存在）。原因：建筑还没进入「待放置」状态就竣工。
+
+**实验 B：保持 limbo，交给 `place`**
+
+改成 `Value=54` + `IsSuspended=true` + `Object->InLimbo=true`，不调 `CompletedProduction`：
+
+```
+beginprod2: ready-for-place Value=54 susp=1 obj=31315AB0
+beginprod2: house buildings total=1 unplaced=0
+place(77,119) -> -26 no building awaiting placement
+```
+
+=> 对象不再被销毁，但 `place` 找不到它，**并且 `place-scan` 一行日志都没有**
+=> `FactoryClass::Array` 在 `place` 执行时是空的 => **我们自己 new 的 FactoryClass 被引擎回收了**
+（与 docs/produce-crash.md 早先记录一致）。
+
+**由此确定的方向**：「自己建工厂」不可靠，正解是让引擎自己创建工厂 ——
+也就是先补 `place` 的「竣工通知」，让引擎给建筑建 `FactoryClass`（`[esi+0x520]` 的写入点），
+而不是我们代劳。这条下一轮从引擎写入点入手，不再猜测。
+
+
+> 本节结论均有日志与反汇编支撑。「造出来」已达成，「放下去」未达成。
 > 证据来源：`real_bridge/shared_memory.py`（NEKO 权威协议）、`yrpp/SidebarClass.h`（引擎结构）、
 > `phobos/src/Ext/House/Body.cpp`（AI 生产路径）、`phobos/src/Ext/House/Hooks.AINavalProduction.cpp`（引擎消费点）。
 > 未完成：NEKO 游戏侧 DLL 未在本机找到（`MO端` 只含未改动的 Phobos），

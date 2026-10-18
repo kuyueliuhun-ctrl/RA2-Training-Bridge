@@ -3384,11 +3384,12 @@ void WriteObs()
                     if (!pf || !pf->Object)
                         continue;
                     ObjectTypeClass* const ot = pf->Object->GetType();
-                    LogFmt("TP   f%d owner=%d obj=%08X type=%s prog=%d/54 susp=%d stage=%d",
+                    LogFmt("TP   f%d owner=%d obj=%08X type=%s prog=%d/54 susp=%d stage=%d rate=%d step=%d",
                            i, pf->Owner ? (int)pf->Owner->ArrayIndex : -1,
                            (unsigned)(uintptr_t)pf->Object,
                            ot ? ot->ID : "?", pf->GetProgress(),
-                           (int)pf->IsSuspended, (int)pf->Production.Value);
+                           (int)pf->IsSuspended, (int)pf->Production.Value,
+                           (int)pf->Production.Rate, (int)pf->Production.Step);
                 }
                 {
                     SidebarClass* const pSb = &SidebarClass::Instance;
@@ -4309,19 +4310,52 @@ void ProcessCommands()
                             // 用引擎自己的 GetBuildTimeFrames() 算：54 步走完，每步 rate 帧。
                             // （用户手动点击时实测每 9 帧 +1，与此口径一致。）
                             if (pF->Production.Rate <= 0) {
-                                int const frames = pF->GetBuildTimeFrames();
-                                int rate = (frames > 0) ? (frames / 54) : 9;
-                                if (rate < 1) rate = 1;
+                                int frames = pF->GetBuildTimeFrames();
+                                if (frames <= 0) frames = 54 * 9;
+                                // 口径（用户手动点击实录）：54 步、每步 9 帧 => Rate = 帧/步。
+                                // GetBuildTimeFrames 若返回的是**总帧数**，Rate = 总帧/54；
+                                // 若它本身已经是“每步帧数”，则直接用它。这里按总帧数处理，并夹到合理区间。
+                                int rate = frames / 54;
+                                if (rate < 1) rate = frames > 54 ? 1 : frames;
+                                if (rate < 1) rate = 9;
                                 pF->Production.Rate = rate;
                                 pF->Production.Step = 1;
                                 pF->Production.Timer.Start(rate);
-                                LogFmt("beginprod2: rate fixed frames=%d rate=%d", frames, rate);
+                                LogFmt("beginprod2: rate fixed frames=%d -> rate=%d step=1", frames, rate);
                             }
                             pF->IsSuspended = false;
-                            pF->StartProduction();
-                            LogFmt("beginprod2: StartProduction done prog=%d susp=%d rate=%d step=%d",
-                                   pF->GetProgress(), (int)pF->IsSuspended,
-                                   (int)pF->Production.Rate, (int)pF->Production.Step);
+                            // 引擎的 FactoryClass::CompletedProduction @0x4CA1A0 判据（反汇编）：
+                            //   [ecx+0x58] (Object) != 0  且  [ecx+0x24] (Production.Value) == 0x36(54)
+                            // 满足就走完整竣工流程（释放产物、回收工厂、建筑落地）。
+                            // 所以这里直接把 Value 推到 54，再调它 —— 不依赖计时器/引擎 AI 是否调用 Update。
+                            // 实测：直接 CompletedProduction 会把对象**销毁**（house buildings 仍是 1、unplaced=0），
+                            // 因为建筑需要「先进入待放置状态」才能竣工。所以这里**不**调 CompletedProduction，
+                            // 改成只把进度设到 54 并保持 IsSuspended=1（= 完工待放置），
+                            // 让已有的 place（opcode 6）去扫描 FactoryClass::Array 里的 limbo 建筑并落地。
+                            pF->Production.Value = 0x36;
+                            pF->IsSuspended = true;
+                            pF->Object->InLimbo = true;
+                            LogFmt("beginprod2: ready-for-place Value=54 susp=1 obj=%08X",
+                                   (unsigned)(uintptr_t)pF->Object);
+                            // 注意：**不调用** CompletedProduction —— 实测它会把对象销毁
+                            // （house buildings 仍 1、unplaced=0），因为建筑还没进入待放置状态。
+                            // 保持 FactoryClass::Object + susp=1 + InLimbo=1，交给 place（opcode 6）落地。
+                            // 竣工后确认对象去哪了：房建筑表里几座、有没有未落地的。
+                            {
+                                int total = 0, unplaced = 0;
+                                for (auto const& pB2 : pOwner->Buildings) {
+                                    if (!pB2 || !pB2->Type) continue;
+                                    ++total;
+                                    bool const placedOnMap = pB2->ActuallyPlacedOnMap;
+                                    if (!placedOnMap) {
+                                        ++unplaced;
+                                        LogFmt("beginprod2:   limbo id=%d %s limbo=%d placed=%d",
+                                               (int)(uintptr_t)pB2, pB2->Type->ID,
+                                               (int)pB2->InLimbo, (int)placedOnMap);
+                                    }
+                                }
+                                LogFmt("beginprod2: house buildings total=%d unplaced=%d", total, unplaced);
+                            }
                             *ppPrimary = pF;
                             if (dp) {
                                 SlotSetType(s, ptc);
