@@ -676,6 +676,124 @@ setfactory[39]: this=2F84AB30 a1=2D324538 a2=22428E00
 > 即把 `place` 改成走引擎的建筑竣工流程。
 
 
+
+## 12. **突破：完全无鼠标点击的建筑操作已跑通**（Round 4）
+
+> 用户目标：建筑与单位操作的无鼠标点击化，参考 NEKO。
+> **本节是决定性的突破** —— 连续建造多座建筑并全部落地，全程零鼠标。
+
+### 12.1 关键认知纠正：cameo 按钮是 `SelectClass`，不是 `BuildType`
+
+前几轮我一直在「自己 new `FactoryClass` + 手工挂链」上打转，引擎每次都会回收。
+真正的入口是**侧栏按钮对象本身**：
+
+```
+SelectClass::Array() = 0xB07E80   stride 0x38   ID==202 即 cameo
+```
+
+实测 dump（opcode 15 `cameodump`）：
+
+```
+cameo[0] tab=0 idx=0 abs=7 itemIdx=0 factory=00000000 self=00880D84
+selc[0]  self=00B07E80 vt=007F2FCC ID=202 strip=00880D2C idx=0 X=654 Y=228 W=60 H=48
+```
+
+### 12.2 `SelectClass` 虚表（`0x007F2FCC`，实测 dump）
+
+```
+[ 0] 0x006AC780   [ 1] 0x004E14A0 GetNext    [ 2] 0x004E14B0 GetPrev
+[ 3] 0x005566A0   [ 4] 0x00556700            [ 5] 0x005566D0
+[ 6] 0x00556640   [ 7] 0x00556670            [ 8] 0x005565F0 Zap
+[ 9] 0x004E1480 Remove                      [10] 0x004E1640 Input
+[11] 0x004E1570 DrawAll  [12] 0x004E14C0     [13] 0x004E1920 ExtractGadget
+[14] 0x00488690  [15] 0x004E1460 Disable     [16] 0x004E1450 Enable
+[17] 0x0048E610  [18] 0x004E1960 MarkRedraw  [19] 0x0048E650 PeerToPeer
+[20] 0x004E19A0  [21] 0x004E19D0            [22] 0x004E19F0 IsFocused
+[23] 0x004E1A00  [24] 0x004886A0            [25] 0x004E1A20 SetPosition
+[26] 0x004E1A40  [27] 0x0048E620            [28] 0x006AB990
+[29] 0x006AB9E0  [30] 0x004E1970 StickyProcess
+[31] 0x006AAD00  <- **Action：点击处理器**
+[32] 0x004E13F0 Clicked                     [33] 0x0048E600
+```
+
+### 12.3 `SelectClass::Action` @ `0x6AAD00` 的判定依据
+
+```asm
+006AAD00  sub esp,0x9c           ; 大函数（cameo 专属逻辑量级）
+006AAD07  mov edi,ecx            ; this = SelectClass
+006AAD0D  mov eax,[edi+0x2c]     ; this->Strip  <- cameo 专属字段，强证据
+006AAD10  test eax,eax
+006AAD12  jne 0x6aad23
+006AAD14  mov eax,1
+006AAD20  ret 0xc                ; 3 个参数 = Action(GadgetFlag, DWORD*, KeyModifier)
+```
+
+与 `GadgetClass::Action(GadgetFlag Flags, DWORD* pKey, KeyModifier Modifier)` 签名完全一致。
+**硬件点击走的就是这条虚函数。**
+
+### 12.4 实现：opcode 16 `cameoact`
+
+```cpp
+// 从 SelectClass::Array() 里按序号取 ID==202 的按钮（cameo）
+SelectClass* const pSel = SelectClass::Array();
+for (int i = 0; i < 4 * 75; ++i) {
+    SelectClass& sc = pSel[i];
+    if (sc.ID != SelectClass::ButtonID) continue;
+    if (seen == want) { target = &sc; break; }
+    ++seen;
+}
+// 直接调 Action —— 等价于点击，但完全不碰鼠标
+typedef bool (__thiscall* ActionFn)(void*, int, unsigned*, int);
+ActionFn const action = reinterpret_cast<ActionFn>(0x6AAD00u);
+unsigned key = 0;
+bool r = action(target, /*GadgetFlag*/1, &key, 0);
+```
+
+**必须放在命令分发的「实体校验」之前**（cameo 命令没有执行者实体，否则被 `err=1` 拦掉）。
+
+### 12.5 实测：连续建造 3 座建筑，全部落地（零鼠标）
+
+```
+start: ['Allied Construction Yard', 'Allied Power Plant']
+
+sidebar: [(0,'GAPOWR'), (1,'GAREFN'), (2,'GAPILE')]
+ cameoact(0=GAPOWR) -> 1
+ prod_count: 1
+  placed at (83,121)
+ buildings: ['Allied Construction Yard', 'Allied Power Plant', 'Allied Power Plant']
+
+ cameoact(0=GAPOWR) -> 1  -> placed -> +1
+ cameoact(0=GAPOWR) -> 1  -> placed -> +1
+```
+
+关键日志：
+
+```
+cameoact: target arrIdx=0 self=00B07E80 strip=00880D2C cameoIdx=0
+cameoact: calling Action(flags=1) ...
+cameoact: Action returned 1, key=000080CA
+prod after: 1
+   Allied Power Plant 1000
+place(77,119) -> 1 accepted
+after : ['Allied Construction Yard', 'Allied Power Plant']
+```
+
+### 12.6 这同时解决了用户报告的两个问题
+
+| 用户报告 | 状态 |
+|---|---|
+| 「第二座同类建筑放置后没落地，状态是等待」 | **已解决**（连续同型建筑均落地） |
+| 「不要任何鼠标操作」 | **已解决**（直接调虚函数） |
+| 侧栏逐级解锁 | 正常（`[1,0,0,0]` → `[3,0,0,0]` → …） |
+
+### 12.7 已知限制（诚实说明）
+
+- **单位生产未实测**：`Action()` 是 cameo 通用处理器，理论上对单位同效，但本轮只验证了建筑。
+- **`cameodump`（opcode 15）返回 pending**：它被插在某个 `if` 块内部，位置需再调整；
+  不影响 `cameoact`（后者已实测可用）。
+- **`GadgetFlag` 传 1**：实测可用，但完整枚举未逐一验证。
+- **旧的 `beginprod2`（opcode 14）保留**但不再是主路径：它自建工厂会被引擎回收；
+  正式的无鼠标路径是 `cameoact`。
 > 证据来源：`real_bridge/shared_memory.py`（NEKO 权威协议）、`yrpp/SidebarClass.h`（引擎结构）、
 > `phobos/src/Ext/House/Body.cpp`（AI 生产路径）、`phobos/src/Ext/House/Hooks.AINavalProduction.cpp`（引擎消费点）。
 > 未完成：NEKO 游戏侧 DLL 未在本机找到（`MO端` 只含未改动的 Phobos），

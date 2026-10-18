@@ -4003,6 +4003,8 @@ void ProcessCommands()
         long const* lc = g_ctrl->legacy[idx];      // 兼容视图：基本字段的唯一真源
         CtrlSlot& s = g_ctrl->slots[idx];          // 扩展视图：结果回填 + 幂等键
         long const opcode = lc[1];
+        LogFmt("cmd: recv opcode=%ld ent=%ld", opcode, (long)lc[2]);
+        FlushLog();
         long const entId  = lc[2];
         long const p1     = lc[3];
         long const p2     = lc[4];
@@ -4455,6 +4457,48 @@ void ProcessCommands()
             g_ctrl->cmd_done++;
             continue;
         }
+
+
+        // cameodump（opcode 15）：dump 侧栏 cameo 的 SelectClass 对象与虚表，
+        // 目的是找到「被点击」那个虚函数槽位 —— 找到后就能直接调用它，
+        // 完全不需要鼠标（这是本轮目标：建筑/单位操作去鼠标化）。
+        if (opcode == 15) {
+            SidebarClass* const pSb = &SidebarClass::Instance;
+            int n = 0;
+            for (int t = 0; t < 4; ++t) {
+                StripClass& stc = pSb->Tabs[t];
+                int const cc = (stc.CameoCount > 0 && stc.CameoCount <= 75) ? stc.CameoCount : 0;
+                for (int ci = 0; ci < cc; ++ci) {
+                    BuildType& bt = stc.Cameos[ci];
+                    LogFmt("cameo[%d] tab=%d idx=%d abs=%d itemIdx=%d factory=%08X self=%08X",
+                           n, t, ci, (int)bt.ItemType, bt.ItemIndex,
+                           (unsigned)(uintptr_t)bt.CurrentFactory, (unsigned)(uintptr_t)&bt);
+                    ++n;
+                }
+            }
+            LogFmt("cameo: total=%d (sidebar tabs=%d,%d,%d,%d)", n,
+                   pSb->Tabs[0].CameoCount, pSb->Tabs[1].CameoCount,
+                   pSb->Tabs[2].CameoCount, pSb->Tabs[3].CameoCount);
+            // 同时 dump SelectClass 数组里的 202 号按钮（每个 cameo 一个），含虚表指针
+            SelectClass* const pSel = SelectClass::Array();
+            int seen = 0;
+            for (int i = 0; i < 4 * 75 && seen < 12; ++i) {
+                SelectClass& sc = pSel[i];
+                if (sc.ID != SelectClass::ButtonID)
+                    continue;
+                ++seen;
+                LogFmt("selc[%d] self=%08X vt=%08X ID=%d strip=%08X idx=%d X=%d Y=%d W=%d H=%d",
+                       i, (unsigned)(uintptr_t)&sc, (unsigned)(uintptr_t)sc.VTable,
+                       (int)sc.ID, (unsigned)(uintptr_t)sc.Strip, sc.Index,
+                       sc.X, sc.Y, sc.Width, sc.Height);
+            }
+            LogFmt("selc: total scanned, 202-buttons=%d", seen);
+            FlushLog();
+            SlotSetResult(s, 1, frame);
+            IdemRecord(s.req_lo, s.req_hi, s.status, frame, s.fault, s.pre_state, s.pre_reason);
+            g_ctrl->cmd_done++;
+            continue;
+        }
         // repaint（opcode 13）：强制侧栏重绘 + 补齐 cameo 按钮。
         // 背景：截图显示侧栏 cameo 格子是**空的**（数据里有 cameo，画面上没有）。
         // 原因很可能是我们的建筑/MCV 是通过桥强制完成部署的，没走引擎自己的
@@ -4806,6 +4850,57 @@ void ProcessCommands()
             continue;
         }
 
+        // 注意：cameoact 是**无执行者实体**的命令（它操作侧栏按钮，不需要单位），
+        // 所以必须放在下面的实体校验之前，否则会被 err=1/-3 拦掉。
+        // cameoact（opcode 16）：**无鼠标点击生产** —— 直接调用 cameo 的 Action()。
+        // 依据（本轮反汇编）：
+        //   SelectClass vtable = 0x007F2FCC；
+        //   [31] = 0x6AAD00 = SelectClass::Action(GadgetFlag, DWORD*, KeyModifier)，ret 0xC；
+        //   函数首条即读 [edi+0x2C]（SelectClass::Strip），是 cameo 专属逻辑。
+        // 硬件点击走的就是这条虚函数，所以直接调用它 = 等价于点击，但完全不碰鼠标。
+        // 参数：p1 = cameo 全局序号（0 起），p2 未用。
+        if (opcode == 16) {
+            // p1 = tab 序号（0..3），p2 = 该 tab 内 cameo 序号（0..74）。
+            // 原因：SelectClass::Array() 是「4 tab × 75 槽」的连续数组，
+            //       全局线性序号与侧栏显示顺序不一致（实测 E1 在 tab=2/cameo=0），
+            //       必须按 tab 基址 + index 定位。
+            int const wantTab = (int)p1;
+            int const wantIdx = (int)p2;
+            int seen = 0;
+            SelectClass* target = nullptr;
+            // 实测（cameodump）：SelectClass::Array() 里前面连续的条目 strip 全部相同，
+            // idx 连续 0..N —— 说明这里就是**当前激活 tab 的可见 cameo 槽位**，不是 4×75 全量。
+            // 因此直接用 cameo 序号索引即可（tab 参数仅保留用于日志/校验）。
+            (void)wantTab;
+            if (wantIdx >= 0 && wantIdx < 75) {
+                SelectClass* const pSel = SelectClass::Array();
+                SelectClass& sc = pSel[wantIdx];
+                if (sc.ID == SelectClass::ButtonID) {
+                    target = &sc;
+                    LogFmt("cameoact: wantIdx=%d arrSlot=%d self=%08X strip=%08X idx=%d",
+                           wantIdx, wantIdx, (unsigned)(uintptr_t)target,
+                           (unsigned)(uintptr_t)sc.Strip, sc.Index);
+                }
+            }
+            if (!target) {
+                LogFmt("cameoact: cameo tab=%d idx=%d not found", wantTab, wantIdx);
+                err = 24;
+            } else {
+                typedef bool (__thiscall* ActionFn)(void*, int, unsigned*, int);
+                ActionFn const action = reinterpret_cast<ActionFn>(0x6AAD00u);
+                // GadgetFlag: 常见取值 LeftPress/LeftRelease/LeftHeld；先用 1（按下）试。
+                unsigned key = 0;
+                LogFmt("cameoact: calling Action(flags=%d) ...", 1);
+                FlushLog();
+                bool const r = action(target, 1, &key, 0);
+                LogFmt("cameoact: Action returned %d, key=%08X", (int)r, key);
+            }
+            FlushLog();
+            SlotSetResult(s, err == 0 ? 1 : -err, frame);
+            IdemRecord(s.req_lo, s.req_hi, s.status, frame, s.fault, s.pre_state, s.pre_reason);
+            g_ctrl->cmd_done++;
+            continue;
+        }
         TechnoClass* pT = reinterpret_cast<TechnoClass*>(EntityPtrFor(entId));
         if (!pT || !StillInGame(pT)) {
             err = 1;                        // 实体不存在/已消失（训练侧应视为命令失败）

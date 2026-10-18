@@ -72,6 +72,10 @@ OPCODES = {
     "clickcameo": 12,
     # beginprod2（v11）：**无鼠标操作**的原生生产。Primary_For* + DemandProduction + StartProduction。
     "beginprod2": 14,
+    # cameodump（v11）：dump 侧栏 cameo 的 SelectClass 对象与虚表，用于找「被点击」那个虚函数。
+    "cameodump": 15,
+    # cameoact（v11）：直接调用 cameo 的 Action() 虚函数 = 等价点击，但完全不碰鼠标。
+    "cameoact": 16,
 }
 STATUS_TEXT = {
     0: "pending", 1: "accepted", -1: "control is disabled", -2: "unsupported game mode",
@@ -290,7 +294,11 @@ def send(p, cmd, unit=0, target=0, cell=(0, 0), type_name="", house=-1, req="", 
         return {"error": "未知命令: %s" % cmd}
     p1 = p2 = 0
     type_id = ""
-    if cmd == "move":
+    if cmd in ("cameoact", "cameodump"):
+        # cameo 命令：p1 = tab 序号，p2 = tab 内 cameo 序号；不需要执行者实体。
+        p1 = int(raw_p1) if raw_p1 is not None else 0
+        p2 = int(raw_p2) if raw_p2 is not None else 0
+    elif cmd == "move":
         p1, p2 = cell
     elif cmd == "attack":
         p1 = target
