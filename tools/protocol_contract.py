@@ -16,7 +16,7 @@ import yr_observe as y   # noqa: E402
 EXPECT = {
     "MAGIC": 0x4F724152,
     "VERSION": 10,
-    "SIZE": 3575496,          # == 游戏侧 sizeof(ObsBlock)（v10 = v9 + 模式 + 矿格段）
+    "SIZE": 3580360,          # == 游戏侧 sizeof(ObsBlock)（v10 = v9 + 模式 + 矿格段）
     "PLACE_OFF": 2784752,     # 放置查询段起始（v10 头部 +4，整体后移）
     "BUILD_OFF": 3046960,     # v9：建造可用性段起始（紧跟放置掩码）
     "LIVE_MIRROR_OFF": 3051120,   # v9：停更镜像（主 seqlock 之外写）
@@ -71,7 +71,8 @@ def check_static() -> list:
         + 4 * 4 + 4 * (y.PROD_CAP * len(y.PROD) + y.SUPER_CAP * len(y.SUPER)) \
         + y.PLACE_HDR_SIZE + y.PLACE_MASK_CAP \
         + y.BUILD_HDR_SIZE + 2 * y.BUILD_CAP + 4 * len(y.LIVE_MIRROR) \
-        + y.ORE_HDR_SIZE + 2 * y.ORE_CAP
+        + y.ORE_HDR_SIZE + 2 * y.ORE_CAP \
+        + y.SB_HDR_SIZE + 4 * 4 * y.SB_CAP   # v11：原生侧栏段
     if calc != y.SIZE:
         bad.append("FMT 尺寸自洽失败：%d != %d" % (calc, y.SIZE))
     return bad

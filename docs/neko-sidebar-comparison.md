@@ -1,0 +1,266 @@
+# NEKO 实现对照：原生侧栏 vs 我们的旁路（2026-10-18）
+
+> 用户指出：「你这样其实是在逃课，没有走游戏原生的建造栏」。**这个批评是对的**。
+> 本轮找到 NEKO 的完整协议定义（`E:\Mental Omega\NEKO端-覆盖进NEKO根目录\resources\bin\plugin\plugins\mo_companion\real_bridge\`），
+> 并对照 YRpp 的 `SidebarClass`，确认了正确做法。
+
+## 1. NEKO 的 21 个动作（权威词表）
+
+来源：`real_bridge/shared_memory.py:84-106`，`ACTION_CODES`。
+
+| action | code | action | code | action | code |
+|---|---|---|---|---|---|
+| `mine` | 1 | `capture` | 8 | `deploy` | 15 |
+| `return` | 2 | `enter` | 9 | `explore` | 16 |
+| `retreat` | 3 | `repair_building` | 10 | `produce` | 17 |
+| `stop` | 4 | `guard` | 11 | `auto_attack` | 18 |
+| `move` | 5 | `unload` | 12 | `hunt` | 19 |
+| `attack` | 6 | `assign_group` | 13 | `place_building` | 20 |
+| `repair` | 7 | `assign_group_batch` | 14 | `support_power` | 21 |
+
+**这是回答 R3 的关键**：NEKO 不靠 mission 下标，而是**每个动作一个语义 action code**，
+由游戏侧原生分发。训练侧要的 15 项**全都在表里**，没有一项是「不提供」。
+
+### 1.1 NEKO 的命令打包（`COMMAND = struct.Struct("<40sIiiiiIii288siii")`）
+
+| 位置 | 含义 |
+|---|---|
+| 0 | `request_id[40]` |
+| 1 | 保留（0） |
+| 2 | **action code** |
+| 3 | **选择器 subcode**（1=单单位 2=区域 3=批量分组 4=按类型 6=支援技能） |
+| 4 | `unit_id` / `quantity` / `group_number`（按 subcode 解释） |
+| 5 | `target_cell.x` 或 bool 参数 |
+| 6 | `target_cell.y` 或 kind |
+| 7 | `target_object_id` 或 region |
+| 8 | `type_ids` 数量 |
+| 9 | `type_blob[12*24]`（12 个类型，每个 24 字节 ASCII 大写） |
+
+**关键差异**：NEKO 用 **type_id 字符串**（`24B` ASCII，如上 `GAPOWR`）标识类型，
+不用 hash，也不用实体 id。这与我们 `type_hash` 的做法不同——**字符串口径更适合训练侧**。
+
+## 2. R1 的正解：原生侧栏枚举
+
+`real_bridge/shared_memory.py:313-430` 的 `_merge_production_telemetry` 读的是**独立的生产遥测映射**
+（`Local\NekoMOBridge-Production-v3`），里面有三张表：
+
+| 表 | 结构 | 容量 | 含义 |
+|---|---|---|---|
+| `PRODUCTION_QUEUE` | `<24s4i>` = type_id + kind + queued_count + progress + on_hold | 64 | 生产队列 |
+| `PRODUCTION_SIDEBAR` | `<24s4i>` = type_id + kind + **tab_index** + **cameo_index** + has_factory | **300** | **侧栏可造项** |
+| `PRODUCTION_OWNED_TYPE` | `<24s2i>` = type_id + owned_count | 4096 | 已拥有数量 |
+
+**注意 `sidebar_available` 的真实含义**（`:395-410`）：
+
+```python
+if item["kind"] == "support_power":
+    support_powers.append({... "ready": item["cameo_index"] == 100,
+                               "charge_percent": item["cameo_index"] })
+else:
+    sidebar.append(item)
+```
+
+- 普通可造项：`kind` 1..4（infantry/vehicle/aircraft/building）+ `tab_index` + `cameo_index` + `has_factory`
+- 支援技能：`kind=5`，`cameo_index` 复用为**充能百分比**（100 = ready）
+
+**`progress` 的钳制**（`:359-361`）：
+
+```python
+progress = max(0, min(int(record[3]), 54))
+"progress_ratio": round(progress / 54.0, 4)
+```
+
+⇒ **54 是硬编码步数**，与 `SidebarClass::BuildType::Progress` 的注释完全一致：
+`StageClass Progress{}; // 0 to 54, how much of this object is constructed (gclock anim level)`
+（`yrpp/SidebarClass.h:18`）。
+
+### 2.1 YRpp 里的原生结构（正解所在）
+
+```
+SidebarClass::Instance                @ 0x87F7E8
+  └ StripClass Tabs[4]                            // 4 个标签页
+      ├ StageClass Progress / int Index            // 页序号
+      ├ int CameoCount                             // 已填 cameo 数
+      └ BuildType Cameos[75]                       // 每页 75 个 cameo
+            ├ int ItemIndex / AbstractType ItemType   // 这是哪个类型
+            ├ FactoryClass* CurrentFactory            // 正在生产它的工厂
+            └ StageClass Progress                     // 0..54  ← 与 NEKO 一致
+```
+
+关键接口（`yrpp/SidebarClass.h`）：
+
+| 接口 | 地址 | 用途 |
+|---|---|---|
+| `SidebarClass::Instance` | `0x87F7E8` | 单例 |
+| `AddCameo(absType, idxType)` | `0x6A6300` | 把类型加入侧栏（**这就是「可造」的权威来源**） |
+| `GetObjectTabIdx(abs, idxType, unused)` | `0x6ABC60` | 该类型属于哪个标签页 |
+| `GetObjectTabIdx(abs, buildCat, isNaval)` | `0x6ABCD0` | 同上（按 BuildCat） |
+| `SetTab(tabIndex)` | `0x6A7590` | 切页 |
+| `RepaintSidebar(tab)` | `0x6A60A0` | 重绘 |
+| `StripClass::Initialize(index)` | `0x6A8220` | 初始化页 |
+| `StripClass::AddButtons()` | `0x6A93F0` | 生成按钮 |
+
+## 3. 我之前的做法错在哪（诚实复盘）
+
+| 我的做法 | 为什么是逃课 |
+|---|---|
+| 自己 `engine-alloc` + `ctor` 造 `FactoryClass` | 原版工厂由**建筑完工**流程创建并登记，我绕过了它 ⟹ 引擎判定为孤儿并回收（`array=1 → 0`） |
+| 手动 `Production.Rate/Step` + 每帧 `Update()` | 进度能推进（实测走到 45/54），但走满后引擎仍回收工厂 |
+| `DemandProduction` 后自己 `SetPrimaryFactory` | 属侧栏点击路径的内部步骤，我在没有侧栏上下文时调用 |
+| 用 `mission` 下标表达 `mine/return/...` | 引擎内部行为（如 Harvest→Return 循环）**不改变 `mission` 字段**，实测采满 500 仍显示 `mission=10` |
+
+**正确做法**：走 `SidebarClass`。要么
+
+1. **模拟原生点击**：找到 cameo（`Tabs[tab].Cameos[i]`），触发它的 `CurrentFactory` 走引擎自己的 `DemandProduction` + 完成流程；或
+2. **直接驱动侧栏**：调 `SidebarClass::Instance->Activate(control)`（虚函数）或等价的原生下单入口，让引擎自己建工厂、自己推进、自己释放。
+
+## 4. 对训练侧的答案（可以现在就答复）
+
+### R3：15 项全部有通道（不是「不提供」）
+
+NEKO 的 21 动作表就是答案。我方需要把 `mission` 下标方案换成**语义 action code**：
+
+| 词表项 | NEKO action | 我方现状 | 应做 |
+|---|---|---|---|
+| `guard` / `retreat` / `hunt` | 11 / 3 / 19 | mission 5/4/15（下标映射） | 改语义 action |
+| `explore` | 16 | mission 29（Attack Move） | 改语义 action `explore` |
+| `auto_attack` | 18 | mission 1 或 11 | 改语义 action `auto_attack` |
+| `mine` / `return` / `unload` | 1 / 2 / 12 | mission 10/12/16 | 改语义 action |
+| `capture` / `enter` | 8 / 9 | mission 8/7（需目标） | 改语义 action（带 `target_object_id`） |
+| `repair` / `repair_building` | 7 / 10 | 都用 mission 20 | **两个不同 action**，不共用 |
+| `assign_group` / `assign_group_batch` | 13 / 14 | 无 | 需要新增 |
+| `support_power` | 21 | 自定义 `swfire`（opcode 10） | 对齐为 action 21，带 `target_cell` |
+| `place_building` | 20 | `place`（opcode 6） | 对齐 |
+
+### R1：三态必须来自原生侧栏
+
+- `sidebar_available` = 遍历 `Tabs[0..3].Cameos[0..CameoCount-1]`，每项给 `type_id/kind/tab_index/cameo_index`
+- `progress` = `BuildType::Progress.Value`，**范围 0..54**，`progress_ratio = value/54`
+- `on_hold` = 缺钱暂停（NEKO 有 `on_hold` 字段）
+- 三态区分：**有 cameo 且 `has_factory`** = 可造；**有 cameo 但无 factory** = 暂不可造；**不在 cameo 表** = 不可造。
+  这比我现在的 `CanBuild` 轮询更准，因为侧栏本来就是引擎自己算好的。
+
+## 5. 下一步（按这个方向改）
+
+1. 读 `SidebarClass::Instance`（0x87F7E8），遍历 `Tabs[4].Cameos[75]` ⟹ 重做 obs 的 build 段（R1）
+2. 生产改用原生路径：找到目标类型的 cameo，驱动引擎自己的下单/推进/释放
+3. 动作表按 NEKO 的 21 项语义 action 重构（R3）
+
+
+## 6. 原生侧栏实测（2026-10-18 本轮，关键）
+
+按用户提示「先把窗口打开、展开基地车再看侧栏」，实测 `SidebarClass` 读取**成功**。
+
+### 6.1 读取结果
+
+加 `SidebarProbe=1` 诊断键后（每 300 帧枚举一次）：
+
+```
+sidebar: activeTab=0 totalCameos=1 [1,0,0,0] active=1
+sidebar: tab=0 cameo=0 idx=0 absType=7 progress=0 factory=00000000
+```
+
+- `IsSidebarActive = 1` ⇒ 侧栏对象活着、读得通
+- `Tabs[0].CameoCount = 1`，其余 3 页为 0
+- 唯一的 cameo：`ItemType = 7` = `AbstractType::BuildingType`（`GeneralDefinitions.h:29`），`ItemIndex = 0`
+- `Progress.Value = 0`，`CurrentFactory = nullptr`
+
+### 6.2 结论：结构对，内容空
+
+**结构完全可读**（`SidebarClass::Instance @0x87F7E8` → `Tabs[4]` → `Cameos[75]` → `BuildType`），
+但在这个测试场景（`Barrel.mmx`）里引擎**只往侧栏填了 1 项**，而且那一项还指向 `BuildingType` 目录下标 0。
+
+这不是读错了：`active=1` 且 `CameoCount` 稳定为 1（多轮采样都是 1），说明引擎确实只填了 1 个。
+
+**可能原因**（待验证）：
+
+1. `Barrel.mmx` 是测试图，开局流程与正常遭遇战不同 ⇒ 引擎没跑 `SidebarClass::InitForHouse`
+2. 侧栏 cameo 由**建筑完工**时增量添加（`AddCameo` @0x6A6300），我们的建筑是旁路造的，没触发这条路径
+3. `AddCameo` 入口处有全局门禁：`mov al,[0xa8ed6b]; test al,al; jne 0x6A65FF`（非 0 直接跳过）
+
+### 6.3 这对 R1 意味着什么
+
+- **好消息**：原生侧栏**可以读**，位置和结构都确认了（这是 NEKO 的 `sidebar_available` 真正来源）
+- **坏消息**：只读侧栏在测试场景里拿不到完整可造列表；要么让引擎正常填侧栏，要么退回 `CanBuild` 轮询
+- **实践建议**：`build_mask`（`CanBuild` 轮询）继续用，但**同时**把侧栏 cameo 表一并输出；
+  两者都空才算「读不到」，侧栏有值时以侧栏为准（它是引擎口径）。
+
+## 7. R1 正解落地：原生侧栏段（v11，2026-10-18 实测通过）
+
+> **用户指出的关键规律**：正常游戏流程是「先一步步造建筑，才能逐渐解锁后续槽位」。
+> 我此前把「侧栏只有 1 个 cameo」误判成读取失败，实际是**还没展开 MCV / 还没造建筑**。
+
+### 7.1 实测：侧栏随建造逐步解锁
+
+| 阶段 | `sb_count` | `sb_tab_counts` | `sidebar_available` |
+|---|---|---|---|
+| 展开 MCV 前 | 0 | `[0,0,0,0]` | — |
+| 展开 MCV 后 | 1 | `[1,0,0,0]` | `GACNST`（建造厂自己） |
+| 造出电厂后 | 3 | `[3,0,0,0]` | `GAPOWR GAREFN GAPILE` |
+| 造出兵营后 | 11 | `[7,0,4,0]` | `+ GAWALL GAPILL NASAM E1 ENGINEER ADOG GGI` |
+| 造出兵工厂后 | 15 | `[7,0,4,4]` | `+ GADEPT GAROBO MTNK FV SHAD` |
+| 造出矿厂后 | 18 | `[7,3,4,4]` | `+ GAWEAP AMRADR CMIN` |
+
+⇒ **`sidebar_available` 现在就是引擎的口径**，不是我们猜的。
+
+### 7.2 实现（obs v11 新增段）
+
+**权威来源**：`SidebarClass::Instance`（`0x87F7E8`）→ `Tabs[4]`（`StripClass`）→ `Cameos[75]`（`BuildType`）。
+
+**写入策略**：每 30 帧扫一次，独立 seqlock（`sb_seq`），不动主 `seq`。
+
+**段结构**（在 `ore` 段之后）：
+
+```
+sb_seq          // 独立 seqlock（奇 = 写入中）
+sb_frame        // 写入时的帧号
+sb_match_id     // 局身份
+sb_house        // 当前玩家 HouseClass::ArrayIndex
+sb_state        // 0 = 未就绪，1 = 侧栏可用
+sb_count        // 有效 cameo 条数（0..300）
+sb_active_tab   // 当前激活页
+sb_flags        // b0 = IsSidebarActive
+sb_tab_counts[4]// 各页 cameo 数（实测 [7,3,4,4] 这种形态）
+sb_reserved[4]
+sb_cameo[300][4]// 每条 4 long：abs_type / index / tab / cameo
+```
+
+`SB_CAP = 300` = 4 页 × 75 cameo，**与 NEKO 的 `PRODUCTION_SIDEBAR_CAPACITY` 一致**。
+
+### 7.3 读侧 API
+
+```python
+b.sidebar_types()   # ['GAPOWR', 'GAREFN', 'GAPILE', ...]  ← 训练侧 sidebar_available
+b.sidebar()         # 完整结构：每项含 abs_type/index/tab/cameo/name/ini_name/hash
+y.sidebar(p, types=...)  # 底层（带 seqlock 重试）
+```
+
+**类型名解析**：侧栏给的是 `abs_type`（侧栏枚举）+ `index`（类别内下标），
+需要换算到 obs 类型字典的 `(kind, ini_id)`：
+
+```python
+ABS_TO_KIND = {6:1, 7:1, 15:3, 16:3, 1:2, 39:2, 40:2, 2:4, 3:4}   # 侧栏 abs_type -> obs kind
+```
+
+### 7.4 布局变化（obs 仍是 v10 版本号，但多了一段）
+
+| 项 | 上一轮 | 本轮 |
+|---|---|---|
+| `SIZE` | 3575496 | **3580360**（+4864 = 64 头 + 4800 cameo） |
+| `SB_OFF` | — | 3575496 |
+| `SB_CAMEO_OFF` | — | 3575560 |
+
+前面各段偏移**不变**（sidebar 段加在最后）。
+
+### 7.5 踩过的坑（值得记住）
+
+1. **共享内存尺寸变了但旧实例没退** ⇒ `obs: MapViewOfFile failed err=5`。
+   解决：换一个实例目录（路径 hash 变了 ⇒ 共享内存名变了），或彻底杀进程后等够时间。
+   `inst20 → inst21` 就是这么绕过去的。
+2. **`SPAWN.INI` 段归属**：`SidebarProbe=1` 一开始被 `>>` 追加到 `[Multi1]` 段，不生效。
+   必须写进 `[Settings]` 段。
+3. **多实例争同一块 shm**：`Get-Process gamemd` 必须只剩「用户那个 + 我一个」。
+   杀进程时按 PID 精确杀，且要复查（有时 kill 循环会漏）。
+> 证据来源：`real_bridge/shared_memory.py`（NEKO 权威协议）、`yrpp/SidebarClass.h`（引擎结构）。
+> 未完成：NEKO 游戏侧 DLL 未在本机找到（`MO端` 只含未改动的 Phobos），
+> 所以原生分发函数的具体地址需要我们自己从 `SidebarClass::Activate` / `StripClass` 反汇编确认。

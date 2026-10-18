@@ -31,6 +31,7 @@
 #include <RulesClass.h>
 #include <HouseClass.h>
 #include <TiberiumClass.h>   // v10（R8）：cargo_cap 的价值口径换算需要 TiberiumClass::Value
+#include <SidebarClass.h>    // v11（R1 正解）：原生侧栏枚举（NEKO 同款口径）
 #include <MPGameModeClass.h>
 #include <WWMouseClass.h>
 #include <MapClass.h>
@@ -786,6 +787,8 @@ static const long kObsPlaceHdrLongs = 16;          // v8：放置查询头部字
 static const long kObsBuildMax      = 2048;   // 建造查询容量（= 类型目录容量，下标一一对应）
 // v10（R8）：矿格容量（与地形区同口径 512x512；u16/格 ⇒ 512 KB）。
 static const long kObsOreMax        = 512 * 512;
+// v11（R1）：原生侧栏 cameo 容量。4 页 × 75 cameo = 300（与 NEKO 的 PRODUCTION_SIDEBAR_CAPACITY 一致）。
+static const long kObsSidebarMax    = 300;
 static const long kObsBuildHdrLongs = 16;     // 建造查询头部字段数（16×long = 64 B）
 // build_mask 取值（三态 + 未知）
 static const long kBuild_Unknown = 0;   // 未知：还没扫到 / 该下标没有可评估的类型（超武等）
@@ -816,6 +819,8 @@ static int  g_producePrecheck = 0;
 // 所以默认停在 2：建筑/单位照样能造出并生效，代价是不扣钱、progress 恒 0。
 // 详见 docs/produce-crash.md。  1 = 只 DemandProduction；2 = +主工厂/队列；3 = +开工（危险）
 static int  g_produceStep = 2;
+// SidebarProbe（诊断）：1 = 每 300 帧枚举一次原生侧栏（SidebarClass），验证 R1 正解可读。
+static int  g_sidebarProbe = 0;
 static const long kObsTerrDictCap   = 256;         // 类型字典容量（用引擎数组下标直存）
 static const long kObsTerrHpCap     = 2048;        // 可破坏物 HP 稀疏表容量
 static const long kObsTerrChangeCap = 256;         // 变化环容量
@@ -1019,6 +1024,22 @@ struct ObsBlock
     // 逐格：u16 价值（0 = 无矿）。为什么是 u16：单格矿价值实测在千级，u16 足够；
     // 训练侧主要用它判断哪片矿多 / 是否挖空，量级够用。
     unsigned short ore_cell_value[kObsOreMax];
+    // ---- v11（R1 正解）：原生侧栏枚举。权威来源 = SidebarClass::Instance（0x87F7E8）。
+    // 侧栏槽位靠逐步造建筑解锁，所以这张表会随局面进展增长——这正是训练侧要的
+    // sidebar_available（不是我们猜的「按类型目录轮询 CanBuild」）。
+    // 每项 4×long：abs_type(Tab 所属 AbstractType) / idx(该类型的目录下标) /
+    //             tab(标签页 0..3) / cameo(页内序号)。类型名/INI 名由读侧用 type 字典解析。
+    volatile long sb_seq;         // 独立 seqlock（奇 = 写入中）
+    volatile long sb_frame;
+    volatile long sb_match_id;
+    volatile long sb_house;
+    volatile long sb_state;       // 0 = 未就绪；1 = 侧栏可用
+    volatile long sb_count;       // 有效 cameo 条数
+    volatile long sb_active_tab;  // 当前激活页
+    volatile long sb_flags;       // b0 = IsSidebarActive
+    volatile long sb_tab_counts[4];  // 各页 cameo 数
+    volatile long sb_reserved[4];
+    long sb_cameo[kObsSidebarMax][4];   // [abs_type, idx, tab, cameo]
 };
 static const unsigned int kObsMagic = 0x4F724152u;  // "RArO"
 ObsBlock* g_obs = nullptr;
@@ -3289,6 +3310,128 @@ void WriteObs()
     }
     g_obs->entity_count = n;
 
+    // v11（R1 正解，NEKO 同款口径）：原生侧栏枚举诊断。
+    // SidebarClass::Instance @0x87F7E8，Tabs[4]，每页 StripClass 有 CameoCount + Cameos[75]，
+    // 每个 BuildType 有 ItemIndex/ItemType/CurrentFactory/Progress(0..54)。
+    // 这是引擎自己算好的「能造什么」，比轮询 CanBuild 更权威。
+    // v11（R1 正解）：把原生侧栏枚举进 obs 的 sb 段（独立 seqlock）。
+    // 侧栏槽位靠逐步造建筑解锁，所以这张表会随局面进展增长。
+    static long lastSidebarWrite = -1000;
+    if (g_ctrl && (g_ctrl->currentFrame - lastSidebarWrite) >= 30) {
+        lastSidebarWrite = g_ctrl->currentFrame;
+        SidebarClass* const pSb = &SidebarClass::Instance;
+        ++g_obs->sb_seq;                       // 奇 = 写入中
+        g_obs->sb_frame = g_ctrl->currentFrame;
+        g_obs->sb_match_id = g_ctrl->matchId;
+        g_obs->sb_house = (long)(HouseClass::CurrentPlayer ? HouseClass::CurrentPlayer->ArrayIndex : -1);
+        if (pSb) {
+            g_obs->sb_state = 1;
+            g_obs->sb_active_tab = pSb->ActiveTabIndex;
+            g_obs->sb_flags = pSb->IsSidebarActive ? 1 : 0;
+            long n = 0;
+            for (int tab = 0; tab < 4; ++tab) {
+                StripClass& strip = pSb->Tabs[tab];
+                int const cnt = strip.CameoCount;
+                g_obs->sb_tab_counts[tab] = (cnt > 0 && cnt <= 75) ? cnt : 0;
+                if (cnt <= 0 || cnt > 75)
+                    continue;
+                for (int c = 0; c < cnt && n < kObsSidebarMax; ++c) {
+                    BuildType& b = strip.Cameos[c];
+                    g_obs->sb_cameo[n][0] = (long)b.ItemType;
+                    g_obs->sb_cameo[n][1] = (long)b.ItemIndex;
+                    g_obs->sb_cameo[n][2] = (long)tab;
+                    g_obs->sb_cameo[n][3] = (long)c;
+                    ++n;
+                }
+            }
+            g_obs->sb_count = n;
+        } else {
+            g_obs->sb_state = 0;
+            g_obs->sb_count = 0;
+        }
+        ++g_obs->sb_seq;                       // 偶 = 写完
+    }
+
+    static long lastSidebarProbe = -1000;
+    if (g_ctrl && g_sidebarProbe && (g_ctrl->currentFrame - lastSidebarProbe) >= 300) {
+        lastSidebarProbe = g_ctrl->currentFrame;
+        SidebarClass* const pSide = &SidebarClass::Instance;   // Instance 是引用（0x87F7E8）
+        if (pSide) {
+            int totalCameos = 0;
+            for (int tab = 0; tab < 4; ++tab) {
+                StripClass& strip = pSide->Tabs[tab];
+                int const n = strip.CameoCount;
+                if (n > 0 && n <= 75)
+                    totalCameos += n;
+            }
+            LogFmt("sidebar: activeTab=%d totalCameos=%d [%d,%d,%d,%d] active=%d",
+                   pSide->ActiveTabIndex, totalCameos,
+                   pSide->Tabs[0].CameoCount, pSide->Tabs[1].CameoCount,
+                   pSide->Tabs[2].CameoCount, pSide->Tabs[3].CameoCount,
+                   (int)pSide->IsSidebarActive);
+            FlushLog();
+            for (int tab = 0; tab < 4; ++tab) {
+                StripClass& strip = pSide->Tabs[tab];
+                int const n = strip.CameoCount;
+                if (n <= 0 || n > 75)
+                    continue;
+                for (int c = 0; c < n; ++c) {
+                    BuildType& b = strip.Cameos[c];
+                    LogFmt("sidebar: tab=%d cameo=%d idx=%d absType=%d progress=%d factory=%08X",
+                           tab, c, b.ItemIndex, (int)b.ItemType, b.Progress.Value,
+                           (unsigned)(uintptr_t)b.CurrentFactory);
+                }
+            }
+            FlushLog();
+        } else {
+            LogFmt("sidebar: Instance is null");
+        }
+    }
+
+    // v10（ProduceStep=4）：手动推进生产计时器。
+    // 依据：FactoryClass+0x24 是 Production.Value（StageClass，走满 54 步算完工），
+    // StageClass::Update() 只在 Rate!=0 且 Timer 到期时 Value += Step；
+    // 而这个 Update 由 FactoryClass::AI() 调——引擎不会对我们自建的工厂调 AI。
+    // 所以这里每帧替它调一次。只处理自己的、未挂起的、有产物的工厂。
+    if (g_produceStep == 4 && g_ctrl && (g_ctrl->currentFrame & 1) == 0) {
+        for (auto const& pF : FactoryClass::Array) {
+            if (!pF || !pF->Owner || pF->Owner != HouseClass::CurrentPlayer)
+                continue;
+            if (!pF->Object)
+                continue;
+            // DemandProduction 会把 IsSuspended 置 1（等待完工释放）。手动驱动模式下我们自己清掉它，
+            // 否则下面的 Update() 永远不会被走到（这也是之前 F4 一行都没打的原因）。
+            if (pF->IsSuspended) {
+                pF->IsSuspended = false;
+                LogFmt("produce: F4a cleared suspended obj=%08X", (unsigned)(uintptr_t)pF->Object);
+            }
+            if (pF->Production.Rate == 0)
+                continue;
+            bool const changed = pF->Production.Update();
+            if (changed) {
+                // 关键探针：Value 走满 54 时，手动置「完工」状态并试着自己释放物件。
+                // 依据 CompletedProduction(0x4CA1A0) 的核心逻辑：Object!=null && Value==0x36 时
+                //   Object=null; IsSuspended=1; [0x5d]=1; Value=0  ⇒ 物件被「释放」出去。
+                if (pF->Production.Value >= 54) {
+                    TechnoClass* const pObj = pF->Object;
+                    LogFmt("produce: F5 done! value=%d obj=%08X type=%08X -> releasing",
+                           54, (unsigned)(uintptr_t)pObj,
+                           pObj ? (unsigned)(uintptr_t)pObj->GetType() : 0u);
+                    FlushLog();
+                    // 调用引擎自己的完成流程
+                    bool const okDone = pF->CompletedProduction();
+                    LogFmt("produce: F6 CompletedProduction -> %d (value=%d obj=%08X susp=%d)",
+                           okDone ? 1 : 0, pF->Production.Value,
+                           (unsigned)(uintptr_t)pF->Object, (int)pF->IsSuspended);
+                    FlushLog();
+                } else if ((pF->Production.Value % 9) == 0) {
+                    LogFmt("produce: F4 tick value=%d/%d rate=%d obj=%08X",
+                           pF->Production.Value, 54, pF->Production.Rate, (unsigned)(uintptr_t)pF->Object);
+                }
+            }
+        }
+    }
+
     // 生产监视（ProbeBeginProd=1）：每 60 帧记录本机玩家的生产建筑与它的工厂对象状态。
     // 注意：先确认 FactoryClass 仍在 FactoryClass::Array 里再解引用（否则可能是已释放指针）。
     if (g_probeBeginProd && g_ctrl && (g_ctrl->currentFrame % 300) == 0) {
@@ -3861,6 +4004,23 @@ void ProcessCommands()
                         }
                         if (!ok) {
                             err = 10;       // 排产被拒（资金/前置/上限）
+                        } else if (g_produceStep == 4) {
+                            // ProduceStep=4：**手动驱动**生产计时器，不碰 Unsuspend，也不依赖引擎 FactoryClass::AI。
+                            // 依据（反汇编 + YRpp）：
+                            //   FactoryClass+0x24 是 Production.Value（StageClass），硬编码走满 54 步算完工；
+                            //   StageClass::Update() 只在 Rate != 0 且 Timer 到期时推进 Value；
+                            //   0x4C98B0 ctor 把 +0x34(Rate)/+0x38(Step) 都清 0（mov [esi+0x34], ebx / [esi+0x38], ebx），
+                            //   Rate 本该由 DemandProduction 按 GetBuildTimeFrames() 设——实测没设上，所以 progress 恒 0。
+                            // 这里直接把 Rate 设成整条建造时间（54 步 = 每帧 1 步），Step=1，并 Start 计时器。
+                            int const frames = pFactory->GetBuildTimeFrames();
+                            int const rate = (frames > 0) ? (frames / 54) : 1;
+                            pFactory->Production.Rate = (rate > 0) ? rate : 1;
+                            pFactory->Production.Step = 1;
+                            pFactory->Production.Timer.Start(pFactory->Production.Rate);
+                            LogFmt("produce: F3 manual drive rate=%d step=%d frames=%d value=%d",
+                                   pFactory->Production.Rate, pFactory->Production.Step, frames,
+                                   pFactory->Production.Value);
+                            FlushLog();
                         } else if (g_produceStep >= 3) {
                             // Unsuspend 前诊断：它内部会调 Object 的虚函数（0x6F47A0 里 [eax+0x88] 取类型），
                             // 若 Object 不是有效 Techno 实例就会崩。把关键事实先记下来。
@@ -4411,8 +4571,8 @@ void LoadSpawnConfig()
         g_obsProdDebug      = ini->ReadInteger(S, "ObsProdDebug", 0);
         g_produceStep       = ini->ReadInteger(S, "ProduceStep", 2);
         if (g_produceStep < 1) g_produceStep = 1;
-        if (g_produceStep > 3) g_produceStep = 3;
-        LogFmt("config(SPAWN.INI): ProduceStep=%d (1=只排产 2=+主工厂/队列 3=+开工)", g_produceStep);
+        if (g_produceStep > 4) g_produceStep = 4;   // 4 = 手动驱动计时器（不碰 Unsuspend）
+        LogFmt("config(SPAWN.INI): ProduceStep=%d (1=只排产 2=+主工厂/队列 3=+Unsuspend[危险] 4=手动驱动计时器)", g_produceStep);
         g_matchDetect       = ini->ReadInteger(S, "MatchDetect", 1);   // 0 = 关掉局身份检测
         g_placeScan         = ini->ReadInteger(S, "PlaceScan", 1);     // 0 = 关闭 canplace 查询
         g_placePerFrame     = ini->ReadInteger(S, "PlaceScanPerFrame", 8192);
@@ -4423,6 +4583,8 @@ void LoadSpawnConfig()
         if (g_orePerFrame < 64)    g_orePerFrame = 64;
         if (g_orePerFrame > 65536) g_orePerFrame = 65536;
         g_orePeriod         = ini->ReadInteger(S, "OrePeriod", 300);     // v10：扫完一遍后隔多少帧重扫（0 = 不重扫）
+        g_sidebarProbe      = ini->ReadInteger(S, "SidebarProbe", 0);    // v11：原生侧栏枚举诊断
+        LogFmt("config(SPAWN.INI): SidebarProbe=%d (1 = 每 300 帧枚举原生侧栏)", g_sidebarProbe);
         if (g_orePeriod < 0)     g_orePeriod = 0;
         if (g_orePeriod > 100000) g_orePeriod = 100000;
         g_buildScan         = ini->ReadInteger(S, "BuildScan", 1);     // 0 = 关闭 canbuild 查询

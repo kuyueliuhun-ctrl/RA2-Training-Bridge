@@ -462,6 +462,32 @@ class Bridge:
         row = obs.build_cell(t, s["types"], key)
         return row if row else {"error": "还没有裁定（可能扫描未到该下标）", "state": t["build_state"]}
 
+    # ---------------- 原生侧栏（v11 / 需求 R1 正解） ----------------
+    def sidebar(self) -> dict:
+        """原侧栏 cameo 表 —— 训练侧要的 `sidebar_available`。
+
+        **这是引擎自己算好的「现在能造什么」**，权威来源 `SidebarClass::Instance`（0x87F7E8）。
+
+        重要：侧栏槽位**靠逐步造建筑解锁**（实测）：
+          展开 MCV 前    count=0  tabs=[0,0,0,0]
+          展开 MCV 后    count=1  tabs=[1,0,0,0]   ← 只有建造厂
+          造出电厂后     count=3  tabs=[3,0,0,0]   ← 电厂/矿厂/兵营
+          造出兵营+兵工厂 count=15 tabs=[5,3,4,3]  ← 四页全开
+
+        所以「侧栏为空」通常是「还没展开 MCV」，不是桥坏了。
+        返回项：abs_type/abs_type_name、index（类别内下标）、tab（页 0..3）、cameo（页内序号）、
+        name/ini_name/hash（用类型字典解析出来的）。
+        """
+        if not self.obs_ok():
+            return {"error": "obs 不可读"}
+        s = obs.snapshot(self._obs[1])
+        return obs.sidebar(self._obs[1], types=s["types"])
+
+    def sidebar_types(self) -> list:
+        """只返回可造类型的名字列表（`sidebar_available` 的扁平形态）。"""
+        sb = self.sidebar()
+        return [it.get("ini_name") or it.get("name") for it in sb.get("cameos", [])]
+
     # ---------------- Mission（v9 / 需求 R3 的通用承载） ----------------
     def swfire(self, sw_name: str, x: int, y: int, house=-1, **kw) -> dict:
         """开一次支援技能（R3 的 support_power，opcode 10）。

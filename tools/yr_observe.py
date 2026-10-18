@@ -212,7 +212,23 @@ ORE_CAP = 512 * 512
 ORE_OFF = LIVE_MIRROR_OFF + 4 * len(LIVE_MIRROR)
 ORE_CELL_OFF = ORE_OFF + ORE_HDR_SIZE
 FMT_ORE_HDR = "<%dI" % len(ORE_HDR)
-SIZE = ORE_CELL_OFF + 2 * ORE_CAP            # == 游戏侧 sizeof(ObsBlock)
+# ---- v11（R1 正解）：原生侧栏枚举段 ----
+# 权威来源 SidebarClass::Instance（0x87F7E8）。侧栏槽位靠逐步造建筑解锁，
+# 所以这张表随局面进展增长 —— 这才是训练侧要的 sidebar_available。
+SB_CAP = 300                                  # 4 页 × 75 cameo（与 NEKO 一致）
+SB_OFF = ORE_CELL_OFF + 2 * ORE_CAP
+SB_HDR = ["sb_seq", "sb_frame", "sb_match_id", "sb_house", "sb_state",
+          "sb_count", "sb_active_tab", "sb_flags",
+          "sb_tab0", "sb_tab1", "sb_tab2", "sb_tab3",
+          "sb_reserved0", "sb_reserved1", "sb_reserved2", "sb_reserved3"]
+SB_HDR_SIZE = 4 * len(SB_HDR)
+SB_CAMEO_OFF = SB_OFF + SB_HDR_SIZE
+FMT_SB_HDR = "<%dl" % len(SB_HDR)
+FMT_SB_CAMEO = "<%dl" % (4 * SB_CAP)
+
+SIZE = SB_CAMEO_OFF + 4 * 4 * SB_CAP         # == 游戏侧 sizeof(ObsBlock)
+
+SB_STATE = {0: "unavailable", 1: "ready"}
 
 
 # ---- 矿格储量（v10，需求 R8）----
@@ -260,6 +276,65 @@ LIVE_SIZE = struct.calcsize(LIVE_FMT)
 LIVE_REASON = {0: "running", 1: "pre_match", 2: "loading", 3: "paused", 4: "exiting",
                5: "obs_disabled", 6: "engine_not_ready", 7: "writer_error", 8: "match_ended"}
 k32.GetTickCount.restype = wt.DWORD
+
+
+def sidebar(p, types=None, tries=200):
+    """原生侧栏 cameo 表（v11 / R1 正解）。
+
+    侧栏槽位靠**逐步造建筑**解锁：只有建造厂时通常只有 1 个 cameo，
+    造出电厂/兵营/兵工厂后会增长到 [5,3,4,3] 这类形态（实测）。
+    返回的每一项都是引擎自己算好的「可以造」，不是我们猜的。
+    """
+    seq1 = seq2 = None
+    hdr = cam = None
+    for _ in range(tries):
+        seq1 = ctypes.c_int.from_address(p + SB_OFF).value
+        if seq1 & 1:
+            time.sleep(0.0005); continue
+        h0 = ctypes.string_at(p + SB_OFF, SB_HDR_SIZE)
+        c0 = ctypes.string_at(p + SB_CAMEO_OFF, 4 * 4 * SB_CAP)
+        seq2 = ctypes.c_int.from_address(p + SB_OFF).value
+        if seq1 == seq2:
+            hdr, cam = h0, c0
+            break
+        time.sleep(0.0005)
+    if hdr is None:
+        raise RuntimeError("sidebar: no consistent snapshot (seq=%s)" % seq1)
+
+    out = dict(zip(SB_HDR, struct.unpack(FMT_SB_HDR, hdr)))
+    out["sb_tab_counts"] = [out.pop("sb_tab%d" % i) for i in range(4)]
+    out["sb_state_name"] = SB_STATE.get(out["sb_state"], "unknown")
+    out["sb_active"] = bool(out["sb_flags"] & 1)
+    vals = struct.unpack(FMT_SB_CAMEO, cam)
+    n = max(0, min(out["sb_count"], SB_CAP))
+    # 类型字典的 kind 与侧栏的 abs_type 是不同枚举，需要换算：
+    #   obs kind: 1 建筑 2 载具 3 步兵 4 飞行器 5 超武
+    #   侧栏 abs_type: 6 Building 7 BuildingType 15 Infantry 16 InfantryType
+    #                 39 Unit 40 UnitType 1 Unit/2 Aircraft（不同版本略有差异，见 GeneralDefinitions.h）
+    ABS_TO_KIND = {6: 1, 7: 1, 15: 3, 16: 3, 1: 2, 39: 2, 40: 2, 2: 4, 3: 4}
+    name_of = {}
+    if types:
+        for e in types:
+            name_of[(e.get("kind"), e.get("ini_id"))] = e
+            name_of[e.get("hash")] = e
+    items = []
+    ABS_NAME = {7: "building", 16: "infantry", 40: "unit", 1: "unit", 2: "aircraft"}
+    for i in range(n):
+        b = 4 * i
+        abs_type, idx, tab, cameo = vals[b], vals[b+1], vals[b+2], vals[b+3]
+        ent = name_of.get((ABS_TO_KIND.get(abs_type), idx)) or {}
+        items.append({
+            "abs_type": abs_type,
+            "abs_type_name": ABS_NAME.get(abs_type, "type%d" % abs_type),
+            "index": idx,
+            "tab": tab,
+            "cameo": cameo,
+            "name": ent.get("name"),
+            "ini_name": ent.get("ini_name"),
+            "hash": ent.get("hash"),
+        })
+    out["cameos"] = items
+    return out
 
 
 def prodsupers(p, tries=300, types=None):
