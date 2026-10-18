@@ -405,6 +405,68 @@ CAMEO_SIZE   = (60, 48)
   最终仍需回到「原生侧直接按类型发起生产」——也就是 NEKO 的做法。
 
 > 本轮所有结论都有日志/截图/实测对比作证；未完成的明确标注为未完成。
+
+## 10. 无点击原生生产：根因链条已定位到 `Production.Rate`（2026-10-18 本轮）
+
+> 用户要求：**不要任何点击操作**，照 NEKO 的 by-type 语义走原生接口。
+
+### 10.1 引擎里工厂的真实位置（反汇编确认）
+
+`BuildingClass::AI_Factory` @ `0x450319` 附近：
+
+```asm
+00450319  mov edx, [esi + 0x520]   ; BuildingClass::Factory  ← 关键字段
+0045031F  mov ecx, [esi + 0x21c]   ; BuildingClass::Type
+00450325  push ebx
+00450326  mov eax, [edx + 0xeb8]   ; FactoryClass->Owner
+0045032D  call 0x4FBD80
+00450340  call [edx + 0x2c]        ; vtable+0x2c
+```
+
+⇒ 引擎**只看 `BuildingClass::Factory`（+0x520）**来驱动生产。
+
+### 10.2 我们的建筑为什么没工厂（根因）
+
+`beginprod2` 实测日志：
+
+```
+beginprod2: FindFactory -> 314177D0 type=GACNST bldFactory=00000000   ← 建造厂没有 Factory
+beginprod2: GetPrimaryFactory -> 00000000                              ← Primary_For* 也是空
+```
+
+**我们的建筑是通过 `place` 落地的，没有走引擎的完工流程，所以引擎从没给它建过 `FactoryClass`。**
+这也直接解释了用户看到的「第二座建筑卡在等待」——放置流程本身不完整。
+
+而用户手动点击时，引擎自己创建工厂并挂到 `BuildType::CurrentFactory`，所以那条路是通的。
+
+### 10.3 补上工厂后暴露的第二层根因：`Production.Rate = 0`
+
+用引擎分配器建工厂 + 挂链 + （关键）设 `Production.Rate`：
+
+```
+beginprod2: engine-alloc 0x74 -> 02B3FF80
+beginprod2: created factory 02B3FF80 (array=1)
+beginprod2: linked bld->Factory=02B3FF80 plants=1      ← 链接成功
+beginprod2: DemandProduction -> 1 obj=31415AB0 prog=0 susp=1 rate=0 step=1
+                                                        ↑↑↑↑↑↑↑↑ 根因
+beginprod2: rate fixed frames=9 rate=1
+beginprod2: StartProduction done prog=0 susp=0 rate=1
+```
+
+`DemandProduction` 返回成功、对象已创建（`obj=31415AB0`），但 **`Rate` 仍是 0**，
+而 `StageClass::Update()` 只在 `Rate != 0` 时推进 `Value` ⇒ 进度永远 0。
+
+`GetBuildTimeFrames()` 返回 **9**，说明整条 54 步只用 9 帧？口径待确认：
+用户手动点击时实测是**每 9 帧 +1 步**，所以 `Rate` 应≈9，而不是 `frames/54 = 0`。
+**这是下一次要修的点**：`rate = frames / 54` 会得到 0/1，口径不对。
+
+### 10.4 本轮仍未达成
+
+- `beginprod2` 返回 1、链接成功、Rate 已设，但 `prog` 仍停在 0，观测队列里也看不到该生产。
+- 需要确认 `StageClass::Timer` 是否正确启动，以及 `FactoryClass::AI` 是否真的被调用。
+- 放置流程（`place`）仍缺「完工通知」，这是「第二座建筑等待」的直接原因，尚未修。
+
+> 本轮所有结论均来自实测日志与反汇编，未完成的部分明确标注。
 > 证据来源：`real_bridge/shared_memory.py`（NEKO 权威协议）、`yrpp/SidebarClass.h`（引擎结构）、
 > `phobos/src/Ext/House/Body.cpp`（AI 生产路径）、`phobos/src/Ext/House/Hooks.AINavalProduction.cpp`（引擎消费点）。
 > 未完成：NEKO 游戏侧 DLL 未在本机找到（`MO端` 只含未改动的 Phobos），

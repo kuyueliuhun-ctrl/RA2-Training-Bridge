@@ -617,6 +617,15 @@ class Bridge:
     CAMEO_PITCH = (63, 50)
     CAMEO_SIZE = (60, 48)
 
+    def beginprod2(self, type_name, house=-1, **kw) -> dict:
+        """**无鼠标操作的原生生产**（opcode 14，照 NEKO 的 by-type 语义）。
+
+        路径：HouseClass::Primary_ForBuildings/Vehicles/Infantry/Aircraft -> FactoryClass
+              -> DemandProduction -> StartProduction。
+        不点侧栏、不模拟鼠标，纯原生接口。
+        """
+        return self.cmd("beginprod2", type_name=self._resolve_type(type_name), house=house, **kw)
+
     def cameo_cell(self, idx):
         """页内 cameo 序号 -> 客户端坐标（格子中心）。实测网格 2 列 × N 行。"""
         row, col = divmod(int(idx), 2)

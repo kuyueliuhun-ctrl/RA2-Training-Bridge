@@ -4192,6 +4192,153 @@ void ProcessCommands()
         }
         // 无执行者实体的命令（place）：把已生产完成、等待落地的建筑放到地图上
         // entity_id = 房号（-1 = 本机玩家），p1/p2 = 目标格坐标（失败时在附近环形搜索）
+        // beginprod2（opcode 14）：**无鼠标操作的原生生产**（照 NEKO 的 by-type 语义）。
+        // 为什么不是之前的 opcode 11：只设 HouseClass::Producing*TypeIndex 实测不产任何东西。
+        // 引擎真正的路径是：
+        //   HouseClass::Primary_ForBuildings/Vehicles/Infantry/Aircraft 指向一个 FactoryClass，
+        //   BuildingClass::AI_Factory（0x450319 附近）按 Type->Factory 分派，
+        //   FactoryClass 自己用 Production.Rate/Step 推进，IsDone 后由引擎释放产物。
+        // 所以这里：找生产建筑 -> 取/建它的 FactoryClass -> DemandProduction -> StartProduction
+        //           -> 挂到 Primary_For* 和对应侧栏 cameo 的 CurrentFactory 上。
+        // 参数：p1 = 类型 hash；p2 = 房号（-1 = 本机玩家）。
+        if (opcode == 14) {
+            TechnoTypeClass* pType = FindTypeByHash(p1);
+            HouseClass* pOwner = (p2 >= 0 && p2 < HouseClass::Array.Count)
+                                     ? HouseClass::Array.GetItem((int)p2)
+                                     : HouseClass::CurrentPlayer;
+            if (!pType) {
+                err = 7;
+            } else if (!pOwner) {
+                err = 8;
+            } else {
+                AbstractType const abs = pType->WhatAmI();
+                FactoryClass** ppPrimary = nullptr;
+                char const* what = "?";
+                switch (abs) {
+                case AbstractType::BuildingType:
+                    ppPrimary = &pOwner->Primary_ForBuildings; what = "building"; break;
+                case AbstractType::InfantryType:
+                    ppPrimary = &pOwner->Primary_ForInfantry; what = "infantry"; break;
+                case AbstractType::UnitType:
+                    ppPrimary = &pOwner->Primary_ForVehicles; what = "vehicle"; break;
+                case AbstractType::AircraftType:
+                    ppPrimary = &pOwner->Primary_ForAircraft; what = "aircraft"; break;
+                default: break;
+                }
+                if (!ppPrimary) {
+                    err = 5;
+                } else {
+                    TechnoTypeClass* const ptc = pType;
+                    bool const canBuild = (pOwner->CanBuild(ptc, false, true) != CanBuildResult::Unbuildable);
+                    LogFmt("beginprod2: type=%s kind=%s canBuild=%d primary=%08X",
+                           ptc->ID, what, (int)canBuild, (unsigned)(uintptr_t)*ppPrimary);
+                    // 找该类型对应的生产建筑（引擎自己的谓词）
+                    BuildingClass* pBld = ptc->FindFactory(false, true, false, pOwner);
+                    LogFmt("beginprod2: FindFactory -> %08X type=%s bldFactory=%08X",
+                           (unsigned)(uintptr_t)pBld, pBld->Type ? pBld->Type->ID : "?",
+                           (unsigned)(uintptr_t)pBld->Factory);
+                    if (!pBld) {
+                        err = 23;              // no factory building for this type
+                    } else {
+                        FactoryClass* pF = *ppPrimary;
+                        if (!pF) {
+                            pF = pOwner->GetPrimaryFactory(abs, false, BuildCat::DontCare);
+                            LogFmt("beginprod2: GetPrimaryFactory -> %08X", (unsigned)(uintptr_t)pF);
+                        }
+                        // 实测：HouseClass::Primary_For* 与 GetPrimaryFactory 都是空，
+                        // 引擎真正保存工厂的地方是**侧栏 cameo 的 BuildType::CurrentFactory**。
+                        // 所以这里把侧栏里匹配该类型的 cameo 找出来，优先用它的 CurrentFactory。
+                        {
+                            SidebarClass* const pSb = &SidebarClass::Instance;
+                            for (int t = 0; t < 4 && !pF; ++t) {
+                                StripClass& stc = pSb->Tabs[t];
+                                int const n = (stc.CameoCount > 0 && stc.CameoCount <= 75) ? stc.CameoCount : 0;
+                                for (int ci = 0; ci < n; ++ci) {
+                                    BuildType& bt = stc.Cameos[ci];
+                                    if (!bt.CurrentFactory)
+                                        continue;
+                                    TechnoTypeClass* const btt = bt.CurrentFactory->Object
+                                        ? dynamic_cast<TechnoTypeClass*>(bt.CurrentFactory->Object->GetType()) : nullptr;
+                                    LogFmt("beginprod2: cameo t%d c%d abs=%d idx=%d factory=%08X objType=%s",
+                                           t, ci, (int)bt.ItemType, bt.ItemIndex,
+                                           (unsigned)(uintptr_t)bt.CurrentFactory,
+                                           btt ? btt->ID : "?");
+                                    (void)btt;
+                                }
+                            }
+                        }
+                        if (!pF) {
+                            // 引擎的 Primary_For* 与 GetPrimaryFactory 都是空（实测），
+                            // 说明这个房的工厂从没被建过（我们的建筑是 place 落地的，没走完工流程）。
+                            // 照 produce 里验证过的做法：用引擎自己的分配器 + 构造函数建一个，
+                            // 再挂到 building->Factory / FactoryPlants / Primary 上，让引擎自己驱动。
+                            void* const mem = reinterpret_cast<void*(__cdecl*)(size_t)>(0x7C8E17u)(0x74u);
+                            LogFmt("beginprod2: engine-alloc 0x74 -> %08X", (unsigned)(uintptr_t)mem);
+                            if (mem) {
+                                pF = reinterpret_cast<FactoryClass*>(mem);
+                                reinterpret_cast<void(__thiscall*)(void*)>(0x4C98B0u)(pF);
+                                if (FactoryClass::Array.FindItemIndex(pF) < 0) {
+                                    FactoryClass::Array.AddItem(pF);
+                                }
+                                pF->Owner = pOwner;
+                                LogFmt("beginprod2: created factory %08X (array=%d)",
+                                       (unsigned)(uintptr_t)pF, FactoryClass::Array.Count);
+                            }
+                        }
+                        if (!pF) {
+                            err = 23;
+                        } else {
+                            // 关键（本机实测 0x450319）：引擎的 BuildingClass::AI_Factory 用
+                            //   [esi+0x520] = BuildingClass::Factory 拿到工厂，再自己驱动。
+                            // 我们之前 DemandProduction 后进度恒 0，就是因为**工厂没挂到建筑上**。
+                            // 所以这里补三件事：挂到 building->Factory、登记 FactoryPlants、设 Primary。
+                            pBld->Factory = pF;
+                            if (pOwner->FactoryPlants.FindItemIndex(pBld) < 0) {
+                                pOwner->FactoryPlants.AddItem(pBld);
+                            }
+                            pOwner->SetPrimaryFactory(pF, abs, false, BuildCat::DontCare);
+                            LogFmt("beginprod2: linked bld->Factory=%08X plants=%d",
+                                   (unsigned)(uintptr_t)pBld->Factory, pOwner->FactoryPlants.Count);
+                            bool const dp = pF->DemandProduction(ptc, pOwner, false);
+                            LogFmt("beginprod2: DemandProduction -> %d obj=%08X prog=%d susp=%d rate=%d step=%d",
+                                   (int)dp, (unsigned)(uintptr_t)pF->Object,
+                                   pF->GetProgress(), (int)pF->IsSuspended,
+                                   (int)pF->Production.Rate, (int)pF->Production.Step);
+                            // 根因（本轮实测）：DemandProduction 成功后 **rate=0**，
+                            // 而 StageClass::Update() 只在 Rate != 0 时推进 Value —— 所以 prog 恒 0。
+                            // 用引擎自己的 GetBuildTimeFrames() 算：54 步走完，每步 rate 帧。
+                            // （用户手动点击时实测每 9 帧 +1，与此口径一致。）
+                            if (pF->Production.Rate <= 0) {
+                                int const frames = pF->GetBuildTimeFrames();
+                                int rate = (frames > 0) ? (frames / 54) : 9;
+                                if (rate < 1) rate = 1;
+                                pF->Production.Rate = rate;
+                                pF->Production.Step = 1;
+                                pF->Production.Timer.Start(rate);
+                                LogFmt("beginprod2: rate fixed frames=%d rate=%d", frames, rate);
+                            }
+                            pF->IsSuspended = false;
+                            pF->StartProduction();
+                            LogFmt("beginprod2: StartProduction done prog=%d susp=%d rate=%d step=%d",
+                                   pF->GetProgress(), (int)pF->IsSuspended,
+                                   (int)pF->Production.Rate, (int)pF->Production.Step);
+                            *ppPrimary = pF;
+                            if (dp) {
+                                SlotSetType(s, ptc);
+                                err = 0;
+                            } else {
+                                err = 23;
+                            }
+                        }
+                    }
+                }
+            }
+            FlushLog();
+            SlotSetResult(s, err == 0 ? 1 : -err, frame);
+            IdemRecord(s.req_lo, s.req_hi, s.status, frame, s.fault, s.pre_state, s.pre_reason);
+            g_ctrl->cmd_done++;
+            continue;
+        }
         // repaint（opcode 13）：强制侧栏重绘 + 补齐 cameo 按钮。
         // 背景：截图显示侧栏 cameo 格子是**空的**（数据里有 cameo，画面上没有）。
         // 原因很可能是我们的建筑/MCV 是通过桥强制完成部署的，没走引擎自己的

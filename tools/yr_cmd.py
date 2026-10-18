@@ -70,6 +70,8 @@ OPCODES = {
     # 内部调 SidebarClass::Activate(control)，control = 202 + row*2 + col。
     # p1 = cameo 页内序号（0..74），p2 = 房号（-1 = 本机玩家）。
     "clickcameo": 12,
+    # beginprod2（v11）：**无鼠标操作**的原生生产。Primary_For* + DemandProduction + StartProduction。
+    "beginprod2": 14,
 }
 STATUS_TEXT = {
     0: "pending", 1: "accepted", -1: "control is disabled", -2: "unsupported game mode",
@@ -292,7 +294,7 @@ def send(p, cmd, unit=0, target=0, cell=(0, 0), type_name="", house=-1, req="", 
         p1, p2 = cell
     elif cmd == "attack":
         p1 = target
-    elif cmd in ("produce", "beginprod"):
+    elif cmd in ("produce", "beginprod", "beginprod2"):
         if not type_name:
             return {"error": "%s 需要 type_name" % cmd}
         p1 = signed32(fnv1a(type_name))
