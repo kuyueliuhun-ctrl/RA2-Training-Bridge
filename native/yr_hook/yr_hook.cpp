@@ -824,6 +824,8 @@ static int  g_sidebarProbe = 0;
 // TracePlay：用户手动操作时，逐帧记录游戏状态变化（生产 index / 工厂对象 / 侧栏 cameo / 生产建筑）。
 // 只在签名变化时打详细行，避免刷屏。
 static int  g_tracePlay = 0;
+// SetFactory 探测开关（配置项 SetFactoryProbe，默认开）：记录引擎设置建筑工厂的真实调用。
+static int  g_setFactoryProbe = 1;
 // beginprod 的「挂起重启」状态：同一帧内 -1 -> want 引擎看不到，必须跨帧。
 static int  g_pendingProdHouse = -1;
 static int* g_pendingProdSlot = nullptr;
@@ -1685,6 +1687,60 @@ static void SwFireTestTick()
 }
 
 // 训练用可选补丁：入口处校验原字节后写入 E9 rel32（与生态 Apply_LJMP 等价）
+
+// ---- SetFactory 探测（本轮）：记录 0x43B740 的每次调用现场 ----
+// 引擎自己设置 BuildingClass::Factory 时一定走这里（反汇编 0x43B756 = mov [esi+0x520],ecx）。
+// 目的：拿到引擎真实调用时的参数形态，之后我们照同样的形态调用，而不是自己拼装工厂。
+// 做法：入口 5 字节改成 jmp 到 thunk；thunk 先记录 ecx/[esp+4]/[esp+8]，
+//       再原样执行被覆盖的两条指令（8B 44 24 08 / 53）并跳回 0x43B745。
+static volatile long g_setFactoryHits = 0;
+static void __cdecl SetFactoryProbe_Log(void* thisPtr, void* a1, void* a2)
+{
+    if (g_setFactoryHits < 40) {
+        LogFmt("setfactory[%ld]: this=%08X a1=%08X a2=%08X",
+               g_setFactoryHits, (unsigned)(uintptr_t)thisPtr,
+               (unsigned)(uintptr_t)a1, (unsigned)(uintptr_t)a2);
+        FlushLog();
+    }
+    ++g_setFactoryHits;
+}
+
+// 裸 thunk：无 prologue，保存现场 -> 调 C 函数 -> 还原 -> 重放 -> 跳回
+__declspec(naked) static void SetFactoryProbe_Thunk()
+{
+    __asm {
+        pushad
+        pushfd
+        // 栈布局修正：pushfd(4) + pushad(32) = 36 字节压在本 thunk 入口 esp 之上。
+        // 原调用者的 [esp+4] 现在位于 当前esp + 36 + 4 = esp+40；[esp+8] 在 esp+44。
+        mov  eax, [esp+40]      // a1 = 原 [esp+4]  (FactoryClass*)
+        mov  edx, [esp+44]      // a2 = 原 [esp+8]
+        push edx
+        push eax
+        push ecx                // this
+        call SetFactoryProbe_Log
+        add  esp, 12
+        popfd
+        popad
+        // 重放被覆盖的前 5 字节：
+        //   0x43B740: 8B 44 24 08   mov eax, [esp+8]
+        //   0x43B744: 53            push ebx
+        mov  eax, [esp+8]
+        push ebx
+        // 跳回 0x43B745
+        push 0x43B745
+        ret
+    }
+}
+
+bool PatchJumpN(unsigned int va, void const* target, unsigned char const* expect, int n, char const* name);
+
+bool PatchSetFactoryProbe()
+{
+    static unsigned char const expect[5] = { 0x8B, 0x44, 0x24, 0x08, 0x53 };
+    return PatchJumpN(0x43B740, &SetFactoryProbe_Thunk, expect, 5, "setfactory-probe");
+}
+
 bool PatchJump5(unsigned int va, unsigned int target, unsigned char const* expect, char const* name)
 {
     unsigned char* p = reinterpret_cast<unsigned char*>(va);
@@ -4203,6 +4259,8 @@ void ProcessCommands()
         //           -> 挂到 Primary_For* 和对应侧栏 cameo 的 CurrentFactory 上。
         // 参数：p1 = 类型 hash；p2 = 房号（-1 = 本机玩家）。
         if (opcode == 14) {
+            LogFmt("beginprod2: ENTER p1=%08X p2=%ld", (unsigned)p1, p2);
+            FlushLog();
             TechnoTypeClass* pType = FindTypeByHash(p1);
             HouseClass* pOwner = (p2 >= 0 && p2 < HouseClass::Array.Count)
                                      ? HouseClass::Array.GetItem((int)p2)
@@ -4229,18 +4287,23 @@ void ProcessCommands()
                 if (!ppPrimary) {
                     err = 5;
                 } else {
+                    LogFmt("beginprod2: step=canbuild");
+                    FlushLog();
                     TechnoTypeClass* const ptc = pType;
                     bool const canBuild = (pOwner->CanBuild(ptc, false, true) != CanBuildResult::Unbuildable);
                     LogFmt("beginprod2: type=%s kind=%s canBuild=%d primary=%08X",
                            ptc->ID, what, (int)canBuild, (unsigned)(uintptr_t)*ppPrimary);
                     // 找该类型对应的生产建筑（引擎自己的谓词）
                     BuildingClass* pBld = ptc->FindFactory(false, true, false, pOwner);
-                    LogFmt("beginprod2: FindFactory -> %08X type=%s bldFactory=%08X",
-                           (unsigned)(uintptr_t)pBld, pBld->Type ? pBld->Type->ID : "?",
-                           (unsigned)(uintptr_t)pBld->Factory);
                     if (!pBld) {
+                        // 注意：这里必须**先判空再解引用**。之前把 pBld->Type 写在日志里，
+                        // pBld 为空时直接崩（实测：日志停在 step=canbuild，进程无输出地挂掉）。
+                        LogFmt("beginprod2: FindFactory -> NULL (no factory building for %s)", ptc->ID);
                         err = 23;              // no factory building for this type
                     } else {
+                        LogFmt("beginprod2: FindFactory -> %08X type=%s bldFactory=%08X",
+                               (unsigned)(uintptr_t)pBld, pBld->Type ? pBld->Type->ID : "?",
+                               (unsigned)(uintptr_t)pBld->Factory);
                         FactoryClass* pF = *ppPrimary;
                         if (!pF) {
                             pF = pOwner->GetPrimaryFactory(abs, false, BuildCat::DontCare);
@@ -4302,6 +4365,16 @@ void ProcessCommands()
                             //   [esi+0x520] = BuildingClass::Factory 拿到工厂，再自己驱动。
                             // 我们之前 DemandProduction 后进度恒 0，就是因为**工厂没挂到建筑上**。
                             // 所以这里补三件事：挂到 building->Factory、登记 FactoryPlants、设 Primary。
+                            // 关键（本轮探测实测）：引擎给每座建筑都调用 SetFactory(this, factory, flag)，
+                            // 参数形态来自 hook 记录：this=BuildingClass*, a1=FactoryClass*(同型共享), a2=常量标志。
+                            // 而我们的建筑是 place 落地的、从未走这条路径 => Factory 恒为 0。
+                            // 所以直接调引擎自己的 SetFactory(0x43B740)，让它把工厂正确挂上
+                            // （连同 C4Timer / FactoryRetryTimer 一起初始化，避免我们手工置字段漏项）。
+                            // 【已放弃】调用引擎 SetFactory(0x43B740) 给它挂工厂：
+                            //   探测到引擎确实对每座建筑调用它（40 次、a1 同型共享、a2 恒为某个对象地址），
+                            //   但**我们主动调用会让主循环卡死**（两次实测：帧计数停住、命令不再被消费，
+                            //   a2 传抓到的值或传 NULL 都一样）。它内部还调 0x6F2B40 做链表重算，
+                            //   依赖我们没有建立的上下文。撤回，改回直接赋值（安全，不崩）。
                             pBld->Factory = pF;
                             if (pOwner->FactoryPlants.FindItemIndex(pBld) < 0) {
                                 pOwner->FactoryPlants.AddItem(pBld);
@@ -5690,6 +5763,14 @@ DEFINE_HOOK(0x6BD7CB, YRHook_WinMain_InstallSpawn, 0x5)
             g_matchScenHook = -2;
             LogFmt("match: detection disabled (MatchDetect=0)");
         }
+
+        // SetFactory 探测：记录引擎给建筑设置 FactoryClass 的真实调用现场。
+        // 目的：拿到参数形态后，我们照同样形态调用，而不是自己拼装工厂（自己 new 会被引擎回收）。
+        // SetFactory 探测 hook 已停用（2026-10-18 实测）：
+        // naked thunk 里 push 0x43B745 / ret 与原始返回地址叠加，破坏栈平衡，
+        // 导致主循环卡死（帧计数停住）。参数形态已经从一次成功运行中取到，见文档 §11.8，
+        // 因此不再需要常驻 hook。
+        LogFmt("setfactory-probe: disabled (removed; see docs/neko-sidebar-comparison.md §11.8)");
     }
     FlushLog();
     return 0;

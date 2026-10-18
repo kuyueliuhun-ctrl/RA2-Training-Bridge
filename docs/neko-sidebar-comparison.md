@@ -613,6 +613,68 @@ place(77,119) -> -26 no building awaiting placement
 > 下一轮方向：直接调用 `0x4690B0`（侧栏的“开始生产”完整函数，`__thiscall`，`ecx=SidebarClass::Instance`），
 > 或复现 `0x469198..0x4691DA` 整段序列，而不是自己拼装。
 > 这两个地址都是本轮从二进制里挖出来的，不是猜测。
+### 11.8 本轮（Round 3）：定位并修掉真正的崩溃，纠正上一轮的误判
+
+#### 一、上一轮的归因是错的（必须纠正）
+
+上一轮我写「调用 `SetFactory` 让主循环卡死」。**这是错误归因。**
+真正的崩溃原因是我自己代码里的**空指针解引用**：
+
+```cpp
+BuildingClass* pBld = ptc->FindFactory(false, true, false, pOwner);
+LogFmt("... bldFactory=%08X", (unsigned)(uintptr_t)pBld,
+       pBld->Type ? pBld->Type->ID : "?",   // <- pBld 为 NULL 时直接崩
+       (unsigned)(uintptr_t)pBld->Factory);
+```
+
+日志停在这里：
+
+```
+beginprod2: ENTER p1=8759F506 p2=-1
+beginprod2: step=canbuild      <- 之后无任何输出，进程挂掉
+```
+
+改成**先判空再解引用**后，`beginprod2` 完整跑通、帧计数正常推进（`delta 1807`）。
+
+#### 二、`SetFactory` 探测的真实数据（一次成功运行采集）
+
+在崩溃之前的正常运行里，探测 hook 记录到引擎对每座建筑都调用 `0x43B740`：
+
+```
+setfactory[0]: this=21AF9E40 a1=21D18000 a2=22428E00
+setfactory[1]: this=21EC1F88 a1=21D18000 a2=22428E00   <- 同一工厂被复用
+setfactory[2]: this=2240E190 a1=2198D810 a2=22428E00
+setfactory[36]: this=2F847838 a1=2D324538 a2=22428E00
+setfactory[37]: this=2F84A3E8 a1=2D324538 a2=22428E00   <- 4 座共享同一工厂
+setfactory[38]: this=2F844540 a1=2D324538 a2=22428E00
+setfactory[39]: this=2F84AB30 a1=2D324538 a2=22428E00
+```
+
+- `this` = `BuildingClass*`（每座不同）
+- `a1` = `FactoryClass*`（**同型建筑共享同一个工厂对象**）
+- `a2` = 每次运行都是同一个值，但那是**该次运行里的某个对象地址**，不是常量
+
+=> 引擎**在建筑诞生时就调用 `SetFactory`**，而不是等到生产时。
+=> 我们的建筑走 `place` 落地，从未经过这条路径，所以 `Factory` 恒为 0 —— 这是根因。
+
+#### 三、探测 hook 已移除
+
+`naked` thunk 里 `push 0x43B745 / ret` 与原始返回地址叠加会破坏栈平衡，
+已停用并保留说明。参数形态已经采集到，不需要常驻 hook。
+
+#### 四、本轮结论
+
+| 项 | 状态 |
+|---|---|
+| 空指针崩溃 | **已修**（`delta 1807` 正常推进） |
+| `SetFactory` 参数形态 | **已采集**（this / a1=factory共享 / a2=对象地址） |
+| `place` 仍找不到待放置对象 | 未解决（`place-scan` 无输出 ⇒ 自建工厂被回收） |
+| `DemandProduction` 对象未进 `pOwner->Buildings` | 未解决（`house buildings total=1`） |
+
+> **方向修正**：不再尝试「自己 new 工厂 + 手工挂链」，
+> 因为引擎每次都会回收。正解仍是让**引擎自己**在建建筑时创建工厂 ——
+> 即把 `place` 改成走引擎的建筑竣工流程。
+
 
 > 证据来源：`real_bridge/shared_memory.py`（NEKO 权威协议）、`yrpp/SidebarClass.h`（引擎结构）、
 > `phobos/src/Ext/House/Body.cpp`（AI 生产路径）、`phobos/src/Ext/House/Hooks.AINavalProduction.cpp`（引擎消费点）。
