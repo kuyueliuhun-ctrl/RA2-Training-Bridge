@@ -50,7 +50,7 @@
 #include <Memory.h>
 
 // ---- 窗口控制：启动阶段隐藏、进局显示（只按本进程 PID 找窗口，不依赖窗口标题）------------
-namespace { void LogFmt(char const* fmt, ...); void FlushLog(); }   // 定义在后面；窗口/静音 thunk 也用它
+namespace { void LogFmt(char const* fmt, ...); void FlushLog(); }
 namespace {
 struct FindWndCtx { DWORD pid; HWND titled; HWND any; };
 BOOL CALLBACK FindWndProc(HWND h, LPARAM lp)
@@ -821,6 +821,9 @@ static int  g_producePrecheck = 0;
 static int  g_produceStep = 2;
 // SidebarProbe（诊断）：1 = 每 300 帧枚举一次原生侧栏（SidebarClass），验证 R1 正解可读。
 static int  g_sidebarProbe = 0;
+// TracePlay：用户手动操作时，逐帧记录游戏状态变化（生产 index / 工厂对象 / 侧栏 cameo / 生产建筑）。
+// 只在签名变化时打详细行，避免刷屏。
+static int  g_tracePlay = 0;
 // beginprod 的「挂起重启」状态：同一帧内 -1 -> want 引擎看不到，必须跨帧。
 static int  g_pendingProdHouse = -1;
 static int* g_pendingProdSlot = nullptr;
@@ -3329,6 +3332,103 @@ void WriteObs()
         g_pendingProdWant = -1;
     }
 
+    // ---- TracePlay（教学用）：逐帧捕捉「玩家操作触发了什么」 ----
+    // 用户手动操作时，把每一次状态变化写清楚：生产 index、工厂对象、侧栏 cameo、生产建筑。
+    // 只在「签名变化」时打详细行，避免刷屏；每 600 帧补一条全量快照。
+    if (g_tracePlay && g_ctrl) {
+        HouseClass* const me = HouseClass::CurrentPlayer;
+        if (me) {
+            static long sigPrev = -1;
+            static long snapPrev = -1000;
+            long sig = 0;
+            sig = sig * 31 + me->ProducingBuildingTypeIndex;
+            sig = sig * 31 + me->ProducingUnitTypeIndex;
+            sig = sig * 31 + me->ProducingInfantryTypeIndex;
+            sig = sig * 31 + me->ProducingAircraftTypeIndex;
+            sig = sig * 31 + FactoryClass::Array.Count;
+            {
+                long acc = 0;
+                for (int i = 0; i < FactoryClass::Array.Count; ++i) {
+                    FactoryClass* const pf = FactoryClass::Array.GetItem(i);
+                    if (pf) acc += pf->GetProgress() * 7 + (pf->IsSuspended ? 13 : 0) + (i + 1);
+                }
+                sig = sig * 31 + acc;
+            }
+            {
+                SidebarClass* const pSb = &SidebarClass::Instance;
+                long acc = pSb->Tabs[0].CameoCount + pSb->Tabs[1].CameoCount * 3
+                         + pSb->Tabs[2].CameoCount * 7 + pSb->Tabs[3].CameoCount * 11;
+                sig = sig * 31 + acc;
+                long cf = 0;
+                for (int t = 0; t < 4; ++t) {
+                    StripClass& st = pSb->Tabs[t];
+                    int const n = (st.CameoCount > 0 && st.CameoCount <= 75) ? st.CameoCount : 0;
+                    for (int c = 0; c < n; ++c)
+                        if (st.Cameos[c].CurrentFactory) cf += 1 + t * 5 + c;
+                }
+                sig = sig * 31 + cf;
+            }
+            sig = sig * 31 + me->Buildings.Count;
+            // 不再用「每 600 帧强制快照」——那会把日志撑爆，反而冲掉真正的操作事件。
+            // 只在真实状态变化时记录（sig 已包含全部关键量）。
+
+            if (sig != sigPrev) {
+                sigPrev = sig;
+                LogFmt("TP @%ld ==== change ====", g_ctrl->currentFrame);
+                LogFmt("TP producer: building=%d unit=%d infantry=%d aircraft=%d",
+                       me->ProducingBuildingTypeIndex, me->ProducingUnitTypeIndex,
+                       me->ProducingInfantryTypeIndex, me->ProducingAircraftTypeIndex);
+                LogFmt("TP factories: count=%d", FactoryClass::Array.Count);
+                for (int i = 0; i < FactoryClass::Array.Count; ++i) {
+                    FactoryClass* const pf = FactoryClass::Array.GetItem(i);
+                    if (!pf || !pf->Object)
+                        continue;
+                    ObjectTypeClass* const ot = pf->Object->GetType();
+                    LogFmt("TP   f%d owner=%d obj=%08X type=%s prog=%d/54 susp=%d stage=%d",
+                           i, pf->Owner ? (int)pf->Owner->ArrayIndex : -1,
+                           (unsigned)(uintptr_t)pf->Object,
+                           ot ? ot->ID : "?", pf->GetProgress(),
+                           (int)pf->IsSuspended, (int)pf->Production.Value);
+                }
+                {
+                    SidebarClass* const pSb = &SidebarClass::Instance;
+                    LogFmt("TP sidebar: active=%d tab=%d counts=[%d,%d,%d,%d]",
+                           (int)pSb->IsSidebarActive, pSb->ActiveTabIndex,
+                           pSb->Tabs[0].CameoCount, pSb->Tabs[1].CameoCount,
+                           pSb->Tabs[2].CameoCount, pSb->Tabs[3].CameoCount);
+                    for (int t = 0; t < 4; ++t) {
+                        StripClass& st = pSb->Tabs[t];
+                        int const n = (st.CameoCount > 0 && st.CameoCount <= 75) ? st.CameoCount : 0;
+                        for (int c = 0; c < n; ++c) {
+                            BuildType& bt = st.Cameos[c];
+                            if (!bt.CurrentFactory)
+                                continue;
+                            TechnoTypeClass* const tp2 = g_catType[0];
+                            (void)tp2;
+                            LogFmt("TP   cf t%d c%d abs=%d idx=%d factory=%08X prog=%d",
+                                   t, c, (int)bt.ItemType, bt.ItemIndex,
+                                   (unsigned)(uintptr_t)bt.CurrentFactory, bt.Progress.Value);
+                        }
+                    }
+                }
+                {
+                    int nb = 0;
+                    for (auto const& pB : me->Buildings) {
+                        if (!pB || !pB->Type)
+                            continue;
+                        if (pB->Type->Factory == AbstractType::None)
+                            continue;
+                        ++nb;
+                        LogFmt("TP   bld id=%d %s factory=%08X",
+                               (int)(uintptr_t)pB, pB->Type->ID,
+                               (unsigned)(uintptr_t)pB->Factory);
+                    }
+                    LogFmt("TP prodBuildings: %d", nb);
+                }
+            }
+            (void)snapPrev;
+        }
+    }
     // v11（R1 正解）：把原生侧栏枚举进 obs 的 sb 段（独立 seqlock）。
     // 侧栏槽位靠逐步造建筑解锁，所以这张表会随局面进展增长。
     static long lastSidebarWrite = -1000;
@@ -4092,6 +4192,95 @@ void ProcessCommands()
         }
         // 无执行者实体的命令（place）：把已生产完成、等待落地的建筑放到地图上
         // entity_id = 房号（-1 = 本机玩家），p1/p2 = 目标格坐标（失败时在附近环形搜索）
+        // repaint（opcode 13）：强制侧栏重绘 + 补齐 cameo 按钮。
+        // 背景：截图显示侧栏 cameo 格子是**空的**（数据里有 cameo，画面上没有）。
+        // 原因很可能是我们的建筑/MCV 是通过桥强制完成部署的，没走引擎自己的
+        // SidebarNeedsRepaint 路径，所以 StripClass::AddButtons 没被调用过。
+        if (opcode == 13) {
+            SidebarClass* const pSb = &SidebarClass::Instance;
+            LogFmt("repaint: before counts=[%d,%d,%d,%d] active=%d",
+                   pSb->Tabs[0].CameoCount, pSb->Tabs[1].CameoCount,
+                   pSb->Tabs[2].CameoCount, pSb->Tabs[3].CameoCount, pSb->ActiveTabIndex);
+            int const tab = (p1 >= 0 && p1 < 4) ? (int)p1 : pSb->ActiveTabIndex;
+            pSb->RepaintSidebar(tab);
+            LogFmt("repaint: RepaintSidebar(%d) done", tab);
+            FlushLog();
+            SlotSetResult(s, 1, frame);
+            IdemRecord(s.req_lo, s.req_hi, s.status, frame, s.fault, s.pre_state, s.pre_reason);
+            g_ctrl->cmd_done++;
+            continue;
+        }
+
+        // clickcameo（opcode 12）：**复现「点侧栏 cameo」**——真正的原版入口。
+        // SidebarClass::Activate(int control) @vfn[33]=0x6D1800 -> 0x6AC210。
+        // 实测证明生产是这样启动的（用户手动操作 + TracePlay 记录）：
+        //   点 cameo -> 该 cameo 的 BuildType::CurrentFactory 得到 FactoryClass
+        //   -> prog 0..54 每 9 帧 +1 -> 到 54 时 susp=1 -> 释放产物 -> 工厂销毁
+        // 而 HouseClass::Producing*TypeIndex 全程 -1（之前设 index 的做法是错的）。
+        // control 编码（yrpp/SidebarClass.h:60 ButtonID=202，2 列网格）：
+        //   control = 202 + row*2 + col，row = cameo/2, col = cameo%2
+        // 参数：p1 = cameo 线性序号（0..74）；若 p1 >= 202 则当作完整 control 直接传。
+        if (opcode == 12) {
+            SidebarClass* const pSb = &SidebarClass::Instance;
+            // 实测：Activate 内 0x6AC2BC 处 `cmp esi,0xCB` / `cmp esi,0xCF` 划定
+            // cameo 区间为 [203, 207)，即 control = 203 + row*2 + col（202 是特殊按钮）。
+            long control = p1;
+            if (control < 203) {
+                int const row = (int)p1 / 2;
+                int const col = (int)p1 % 2;
+                control = 203 + row * 2 + col;
+            }
+            LogFmt("clickcameo: cameo=%ld control=%ld activeTab=%d counts=[%d,%d,%d,%d]",
+                   p1, control, pSb->ActiveTabIndex,
+                   pSb->Tabs[0].CameoCount, pSb->Tabs[1].CameoCount,
+                   pSb->Tabs[2].CameoCount, pSb->Tabs[3].CameoCount);
+            int const cIdx = (int)p1;
+            StripClass& st = pSb->Tabs[(pSb->ActiveTabIndex >= 0 && pSb->ActiveTabIndex < 4)
+                                       ? pSb->ActiveTabIndex : 0];
+            if (cIdx >= 0 && cIdx < 75 && cIdx < st.CameoCount) {
+                BuildType& bt = st.Cameos[cIdx];
+                LogFmt("clickcameo: BEFORE abs=%d idx=%d factory=%08X prog=%d",
+                       (int)bt.ItemType, bt.ItemIndex,
+                       (unsigned)(uintptr_t)bt.CurrentFactory, bt.Progress.Value);
+            } else {
+                LogFmt("clickcameo: BEFORE cameo %d out of range (count=%d)", cIdx, st.CameoCount);
+            }
+            FlushLog();
+            bool const rv = pSb->Activate((int)control);
+            LogFmt("clickcameo: Activate(%ld) -> %d", control, (int)rv);
+            if (cIdx >= 0 && cIdx < 75 && cIdx < st.CameoCount) {
+                BuildType& bt = st.Cameos[cIdx];
+                LogFmt("clickcameo: AFTER  abs=%d idx=%d factory=%08X prog=%d",
+                       (int)bt.ItemType, bt.ItemIndex,
+                       (unsigned)(uintptr_t)bt.CurrentFactory, bt.Progress.Value);
+            }
+            // 诊断：直接读 SelectClass 数组（0xB07E80，stride 0x38），找到与 cameo 对应的按钮 ID。
+            {
+                SelectClass* const arr = SelectClass::Array();
+                LogFmt("clickcameo: SelectClass dump (base=%08X stride=0x38)",
+                       (unsigned)(uintptr_t)arr);
+                for (int i = 0; i < 8; ++i) {
+                    SelectClass& sc = arr[i];
+                    LogFmt("  sc[%d] ID=%u X=%d Y=%d W=%d H=%d strip=%08X index=%d flags=%08X",
+                           i, sc.ID, sc.X, sc.Y, sc.Width, sc.Height,
+                           (unsigned)(uintptr_t)sc.Strip, sc.Index, sc.Flags);
+                }
+                // Strip 的屏幕位置 + 每个 cameo 的偏移，算真实点击坐标
+                StripClass& st0 = pSb->Tabs[pSb->ActiveTabIndex < 4 ? pSb->ActiveTabIndex : 0];
+                LogFmt("  strip loc=(%d,%d) bounds=(%d,%d,%d,%d) top=%d count=%d",
+                       st0.Location.X, st0.Location.Y,
+                       st0.Bounds.X, st0.Bounds.Y, st0.Bounds.Width, st0.Bounds.Height,
+                       st0.TopRowIndex, st0.CameoCount);
+                LogFmt("  cameo pitch=(%d,%d) ButtonID=%d",
+                       SelectClass::CameoPitchX(), SelectClass::CameoPitchY(), (int)SelectClass::ButtonID);
+            }
+            LogFmt("clickcameo: factories=%d", FactoryClass::Array.Count);
+            FlushLog();
+            SlotSetResult(s, rv ? 1 : -1, frame);
+            IdemRecord(s.req_lo, s.req_hi, s.status, frame, s.fault, s.pre_state, s.pre_reason);
+            g_ctrl->cmd_done++;
+            continue;
+        }
         // beginprod（opcode 11，v11 / R1 正解）：**走引擎原生侧栏生产路径**。
         // 原版点侧栏 cameo 的本质，就是给 HouseClass 设 Producing*TypeIndex，之后引擎自己的
         // HouseClass::AI 与 BuildingClass::AI_Factory（0x450319）会：
@@ -4431,7 +4620,10 @@ void ProcessCommands()
 
 // 日志缓冲：MO 的类型目录一次就 ~1858 行（≈100 KB），32 KB 缓冲会把"关键结论行"（如 match: begin）
 // 在几秒内滚掉——实测吃过这个亏，所以放大到 256 KB，滚动时保留最近一半。
-char g_log[262144];
+// 观测用：日志缓冲从 256 KB 提到 4 MB。
+// 教训：256 KB 在 TracePlay 这种逐帧输出下几分钟就溢满，滚动会丢掉最旧的一半，
+// 长跑时早期事件整段消失（已经因此丢过一次关键证据）。
+char g_log[4 * 1024 * 1024];
 unsigned int g_logLen = 0;
 CRITICAL_SECTION g_logLock;
 volatile long g_logLockInit = 0;
@@ -4692,6 +4884,8 @@ void LoadSpawnConfig()
         if (g_orePerFrame > 65536) g_orePerFrame = 65536;
         g_orePeriod         = ini->ReadInteger(S, "OrePeriod", 300);     // v10：扫完一遍后隔多少帧重扫（0 = 不重扫）
         g_sidebarProbe      = ini->ReadInteger(S, "SidebarProbe", 0);    // v11：原生侧栏枚举诊断
+        g_tracePlay         = ini->ReadInteger(S, "TracePlay", 0);       // v11：手动操作追踪
+        LogFmt("config(SPAWN.INI): TracePlay=%d (1 = 逐帧记录操作触发的变化)", g_tracePlay);
         LogFmt("config(SPAWN.INI): SidebarProbe=%d (1 = 每 300 帧枚举原生侧栏)", g_sidebarProbe);
         if (g_orePeriod < 0)     g_orePeriod = 0;
         if (g_orePeriod > 100000) g_orePeriod = 100000;

@@ -583,6 +583,77 @@ class Bridge:
         """
         return self.cmd("beginprod", type_name=self._resolve_type(type_name), house=house, **kw)
 
+    def clickcameo(self, cameo, house=-1, **kw) -> dict:
+        """**复现「点侧栏 cameo」**（opcode 12 / v11）—— 真正的原版生产入口。
+
+        内部调 SidebarClass::Activate(control)（虚表 vfn[33] = 0x6D1800 -> 0x6AC210），
+        control = 202 + row*2 + col（yrpp/SidebarClass.h:60 ButtonID=202，2 列网格）。
+
+        为什么这才是对的（用户手动操作 + TracePlay 实测）：
+          点 cameo -> 该 cameo 的 BuildType::CurrentFactory 得到 FactoryClass
+          -> prog 0..54，每 9 帧 +1 -> 到 54 时 susp 0->1 -> 释放产物 -> 工厂销毁
+        而 HouseClass::Producing*TypeIndex 全程是 -1（设 index 是错的方向）。
+
+        参数 cameo：页内序号 0..74（也可给完整 control，>=202 时不换算）。
+        返回 status：1 = Activate 返回 true；-1 = Activate 返回 false（该位置没 cameo）。
+        """
+        return self.cmd("clickcameo", unit=cameo, house=house, **kw)
+
+    # ---------------- 侧栏点击（v11：实测可用的原生生产入口） ----------------
+    # 为什么用「点击」而不是直接调引擎函数（实测结论，2026-10-18）：
+    #   * SidebarClass::Activate(control)（vfn[33]=0x6D1800）**不会**创建工厂——
+    #     它处理的是标签页按钮（0xB07C48 的 ShapeButton，stride 0x60），
+    #     对 cameo 只做状态查询后就早退（0x6AC2BC 的 cmp 0xCB..0xCF + 0x6AC33A 的索引计算）。
+    #   * HouseClass::Producing*TypeIndex 实测全程 -1，手动设它**不产任何东西**。
+    #   * 真正能启动生产的、我们验证过的方式：在 cameo 上发一次真实鼠标点击 ——
+    #     引擎自己创建 FactoryClass（挂在 BuildType::CurrentFactory）、推进 prog 0..54、
+    #     到 54 时 susp=1、释放产物后销毁工厂。
+    #   * 点击必须满足两个条件：(1) 游戏窗口在前台；
+    #     (2) 坐标是**客户区坐标**换算到屏幕（ClientToScreen），不是屏幕坐标直接给。
+    # 坐标来源：StripClass::Location/Cameos 布局（yrpp ButtonID=202, pitch=(63,50)），
+    #   但更稳的是直接用视觉格位（见 cameo_cell）。
+
+    CAMEO_ORIGIN = (655, 268)   # 客户端坐标：侧栏第一个 cameo 格子左上角（实测）
+    CAMEO_PITCH = (63, 50)
+    CAMEO_SIZE = (60, 48)
+
+    def cameo_cell(self, idx):
+        """页内 cameo 序号 -> 客户端坐标（格子中心）。实测网格 2 列 × N 行。"""
+        row, col = divmod(int(idx), 2)
+        ox, oy = self.CAMEO_ORIGIN
+        px, py = self.CAMEO_PITCH
+        w, h = self.CAMEO_SIZE
+        return (ox + col * px + w // 2, oy + row * py + h // 2)
+
+    def _click_client(self, cx, cy, front=True):
+        """在游戏窗口客户区坐标 (cx,cy) 发一次真实鼠标点击。"""
+        import ctypes
+        from ctypes import wintypes
+        u32 = ctypes.WinDLL('user32', use_last_error=True)
+        hwnd = u32.FindWindowA(None, b"Yuri's Revenge")
+        if not hwnd:
+            return {'error': '找不到游戏窗口' }
+        if front:
+            u32.SetForegroundWindow(hwnd)
+            import time as _t; _t.sleep(0.35)
+        pt = wintypes.POINT(0, 0)
+        u32.ClientToScreen(hwnd, ctypes.byref(pt))
+        u32.SetCursorPos(pt.x + cx, pt.y + cy)
+        import time as _t2; _t2.sleep(0.12)
+        u32.mouse_event(0x0002, 0, 0, 0, None)   # LEFTDOWN
+        _t2.sleep(0.06)
+        u32.mouse_event(0x0004, 0, 0, 0, None)   # LEFTUP
+        return {'ok': True, 'client': (cx, cy), 'screen': (pt.x + cx, pt.y + cy)}
+
+    def click_cameo(self, idx, wait=1.2):
+        """点侧栏第 idx 个 cameo（页内序号 0..74），走引擎原生生产路径。
+
+        实测：点下去后引擎立刻创建 FactoryClass，prog 0→54（约 9 帧/步）。
+        返回点击结果；用 production() / sidebar() 观察效果。
+        """
+        cx, cy = self.cameo_cell(idx)
+        return self._click_client(cx, cy)
+
     def raw(self, opcode, unit=0, p1=None, p2=None, **kw) -> dict:
         """直接投递 opcode（排查/演练用；p1/p2 可显式给）。"""
         if not self._ctrl:

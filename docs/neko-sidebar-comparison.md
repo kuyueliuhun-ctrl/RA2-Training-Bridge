@@ -331,6 +331,80 @@ AI 路径能生产，是因为它的建筑是**正常完工**的 —— 那时�
 **先造建筑 → 让引擎认可它（走完工通知）→ 再设 index**，而不是硬塞一个工厂对象。
 
 > 这一节的结论都有日志/代码为证；未完成的部分明确标注为未完成，不充数。
+
+## 9. 突破：点击侧栏 cameo 是可行的原生入口（2026-10-18 实测）
+
+> **结论**：`click_cameo()` 已可用 —— 在 cameo 上发**真实鼠标点击**，引擎自己完成整条生产链。
+> 这是本项目第一次把「生产」跑通在引擎原生路径上（不是我们旁路建工厂）。
+
+### 9.1 NEKO 的答案：不靠点击，靠「类型 + 目标格」一条命令
+
+翻遍 NEKO（`real_bridge/shared_memory.py`）后的确定结论：
+
+- NEKO 的 `produce`（action 17）用 **selector = 4（by-type）**，只给类型名，不给 cameo 索引。
+- NEKO 的 `place_building`（action 20）用 **selector = 5**，一条命令同时给类型和目标格，
+  字段错位打包：`quantity` 位置放 **x**、`x` 位置放 **y**、`y` 位置放 `target_object_id`。
+- ⇒ **NEKO 的原生侧接受「类型名」作为输入，自己完成建厂/排产/释放，完全不模拟点击。**
+
+但 NEKO 的原生 DLL（`Local\NekoMOBridge-v10`）**本机不存在**：
+`E:\Mental Omega` 全盘搜不到 `NekoMOBridge` 字样，目录里只有我们自己的 `yr_hook.dll`。
+所以 NEKO 那边**没有可直接借用的实现**，只能照它的协议语义自己实现。
+
+### 9.2 我们试过但无效的三条路（都有实测证据）
+
+| 做法 | 结果 | 证据 |
+|---|---|---|
+| 设 `HouseClass::Producing*TypeIndex` | **完全不产** | 干净对比：单位 27/灰熊 9 → 30 秒后仍 27/9，`prod_count=0` |
+| 调 `SidebarClass::Activate(202/203)` | 返回 1 但**不建工厂** | 日志 `Activate(203) -> 1` 紧接 `AFTER factory=00000000` |
+| 跨帧重启 index | 仍不产 | `armed restart` → `restart applied` 都执行 |
+
+`Activate` 为什么不行：它处理的是**标签页按钮**（`0xB07C48` 的 `ShapeButton`，stride 0x60），
+cameo 分支在 `0x6AC2BC`（`cmp esi,0xCB`..`0xCF`）之后只做 `0x4E1470`（读 `[ecx+0x1E]==0`）状态查询就早退。
+
+### 9.3 有效路径：真实鼠标点击（已跑通）
+
+**两个必要条件**（都踩过坑）：
+
+1. **游戏窗口必须在前台**。之前一直失败的真因是 **DSH 界面挡住了游戏窗口**——
+   `BitBlt` 截图抓到的其实是 DSH 自己。`SetForegroundWindow` 之前返回的 hwnd 是游戏，
+   但视觉上 DSH 在上面，所以点击全落在 DSH 上。
+2. **坐标必须是客户区坐标换算到屏幕**，不能直接拿屏幕坐标：
+   `ClientToScreen` 给出 client origin（实测 `(880,420)`），cameo 坐标是客户区口径。
+
+**实测结果**：
+
+```
+click(676, 275)  -> prod_count=1                    # 生产启动
+TP   f0 type=GAPOWR prog=0..54 每 9 帧 +1           # 引擎推进
+prog=54/54 susp=1                                    # 完工待放置
+队列: Allied Power Plant progress=1000/1000 flags=3
+```
+
+### 9.4 API
+
+```python
+b.cameo_cell(0)        # (685, 292)  页内序号 -> 客户区坐标（格子中心）
+b.click_cameo(0)       # 点它，引擎自己开工
+```
+
+**侧栏网格常量**（实测）：
+
+```python
+CAMEO_ORIGIN = (655, 268)   # 第一个 comeo 格子左上角（客户区）
+CAMEO_PITCH  = (63, 50)     # 2 列 × N 行
+CAMEO_SIZE   = (60, 48)
+```
+
+### 9.5 尚未解决
+
+- **第二座同类建筑放置后没有落地**：`place: Allied Power Plant -> cell (77,119)` 回执成功，
+  但 `owned_buildings` 仍是 2。可能是格子重叠/引擎拒绝后销毁，需下一轮查。
+  （首座电厂的建造+放置是成功的，`owned_buildings` 0→1→2 有实测记录。）
+- 单位（载具/步兵）的 cameo 点击尚未用 `click_cameo` 验证（用户手动点击已证明可行）。
+- **必须解决「窗口不能被遮挡」**：生产环境（无头/后台）下点击路径不可用，
+  最终仍需回到「原生侧直接按类型发起生产」——也就是 NEKO 的做法。
+
+> 本轮所有结论都有日志/截图/实测对比作证；未完成的明确标注为未完成。
 > 证据来源：`real_bridge/shared_memory.py`（NEKO 权威协议）、`yrpp/SidebarClass.h`（引擎结构）、
 > `phobos/src/Ext/House/Body.cpp`（AI 生产路径）、`phobos/src/Ext/House/Hooks.AINavalProduction.cpp`（引擎消费点）。
 > 未完成：NEKO 游戏侧 DLL 未在本机找到（`MO端` 只含未改动的 Phobos），

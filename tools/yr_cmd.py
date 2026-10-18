@@ -66,6 +66,10 @@ OPCODES = {
     # 之后引擎自己的 AI 会建工厂、推进进度、释放产物（不碰 FactoryClass/Unsuspend，避开崩溃）。
     # p1 = 类型 hash，p2 = 房号（-1 = 本机玩家）。
     "beginprod": 11,
+    # clickcameo（v11）：复现「点侧栏 cameo」—— 真正的原版生产入口。
+    # 内部调 SidebarClass::Activate(control)，control = 202 + row*2 + col。
+    # p1 = cameo 页内序号（0..74），p2 = 房号（-1 = 本机玩家）。
+    "clickcameo": 12,
 }
 STATUS_TEXT = {
     0: "pending", 1: "accepted", -1: "control is disabled", -2: "unsupported game mode",
@@ -294,6 +298,11 @@ def send(p, cmd, unit=0, target=0, cell=(0, 0), type_name="", house=-1, req="", 
         p1 = signed32(fnv1a(type_name))
         p2 = house
         type_id = type_name
+    elif cmd == "clickcameo":
+        # p1 = cameo 页内序号（或完整 control），p2 = 房号
+        p1 = unit
+        p2 = house
+        type_id = "cameo%d" % unit
     elif cmd == "place":
         p1, p2 = cell
         type_id = type_name
