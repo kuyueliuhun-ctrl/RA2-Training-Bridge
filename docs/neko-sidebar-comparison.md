@@ -553,6 +553,67 @@ place(77,119) -> -26 no building awaiting placement
 
 
 > 本节结论均有日志与反汇编支撑。「造出来」已达成，「放下去」未达成。
+### 11.6 反汇编定位到的引擎真实工厂创建序列（本轮关键收获）
+
+**扫描 `.text` 找所有 `push 0x74` + `call 0x7C8E17`（`sizeof(FactoryClass)=0x74`）**，共 15 处，
+其中与生产相关的两处：
+
+```
+0x0045036C   push 0x74 / call 0x7C8E17     <- AI 路径（已知）
+0x004691B3   push 0x74 / call 0x7C8E17     <- 侧栏路径（新发现）
+```
+
+**侧栏路径的完整序列（`0x4690B0` 函数体内）**：
+
+```asm
+00469198  mov ecx, 0x87F7E8        ; SidebarClass::Instance
+004691A1  call 0x5657A0
+004691B3  push 0x74
+004691B5  call 0x7C8E17            ; 引擎分配器
+004691BA  add esp, 4
+004691BD  test eax, eax
+004691C1  mov ecx, eax
+004691C3  call 0x65B1E0            ; **正确的 FactoryClass 构造函数**
+004691C8  mov edi, eax
+004691CE  lea eax, [esp+0x18]
+004691D2  mov ecx, edi
+004691D5  call 0x65B4C0            ; 后续初始化（不只构造）
+```
+
+**`0x65B1E0` 的内部**（确认是 `FactoryClass` 构造）：
+
+```asm
+0065B1E3  call 0x410170            ; 基类构造
+0065B1EA  mov [esi+0x24], eax      ; Production.Value = 0  <- 与 YRpp StageClass +0x24 吻合
+0065B1ED  mov ecx, [0xA8ED84]
+0065B1F3  mov [esi+0x28], ecx
+```
+
+⇒ **之前一直用的 `0x4C98B0` 是错的**，正确的是 `0x65B1E0`。
+
+**同时定位到引擎的“设置建筑工厂”函数**（扫描写 `[reg+0x520]` 的 13 处指令得到）：
+
+```asm
+0043B740  mov eax, [esp+8]        ; 参数2
+0043B748  mov esi, ecx            ; this = BuildingClass
+0043B74B  call 0x6F2B40
+0043B750  mov ecx, [esp+0x14]     ; 参数1
+0043B756  mov [esi+0x520], ecx    ; BuildingClass::Factory = 参数1
+0043B75C  mov [esi+0x524], ebx    ; C4Timer 清零
+0043B76B  mov [esi+0x528], edx    ; FactoryRetryTimer
+```
+
+=> `BuildingClass::SetFactory(FactoryClass*, int)` @ **`0x43B740`**。
+
+### 11.7 本轮结果：改用正确构造函数后崩溃
+
+把 `0x4C98B0` 换成 `0x65B1E0` 后，`beginprod2` **一条日志都没输出就崩了**（进程消失）。
+原因：`0x65B1E0` 之后还需要 `0x65B4C0` 等后续初始化，**只调构造函数不完整**。
+
+> 下一轮方向：直接调用 `0x4690B0`（侧栏的“开始生产”完整函数，`__thiscall`，`ecx=SidebarClass::Instance`），
+> 或复现 `0x469198..0x4691DA` 整段序列，而不是自己拼装。
+> 这两个地址都是本轮从二进制里挖出来的，不是猜测。
+
 > 证据来源：`real_bridge/shared_memory.py`（NEKO 权威协议）、`yrpp/SidebarClass.h`（引擎结构）、
 > `phobos/src/Ext/House/Body.cpp`（AI 生产路径）、`phobos/src/Ext/House/Hooks.AINavalProduction.cpp`（引擎消费点）。
 > 未完成：NEKO 游戏侧 DLL 未在本机找到（`MO端` 只含未改动的 Phobos），

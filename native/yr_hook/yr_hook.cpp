@@ -4277,6 +4277,15 @@ void ProcessCommands()
                             LogFmt("beginprod2: engine-alloc 0x74 -> %08X", (unsigned)(uintptr_t)mem);
                             if (mem) {
                                 pF = reinterpret_cast<FactoryClass*>(mem);
+                                // 关键修正（本轮反汇编定位）：正确的 FactoryClass 构造函数是 **0x65B1E0**，
+                                // 不是之前一直误用的 0x4C98B0。证据：0x4691B3 那段引擎自己的工厂创建序列
+                                //   push 0x74 / call 0x7C8E17 / mov ecx,eax / call 0x65B1E0
+                                // 而 0x65B1E0 内部 `mov [esi+0x24], eax`(Production.Value=0) 与 YRpp 的
+                                // StageClass 起点 +0x24 完全吻合。
+                                // 注意：0x65B1E0 是真正的 FactoryClass 构造，但它之后还需要 0x65B4C0 等后续初始化，
+                                // 只调构造会**崩溃**（已实测：进程直接消失、日志无输出）。
+                                // 先回退到可用的 0x4C98B0（不崩、但不被引擎接管），
+                                // 下一步改为直接调用侧栏的完整函数 0x4690B0。
                                 reinterpret_cast<void(__thiscall*)(void*)>(0x4C98B0u)(pF);
                                 if (FactoryClass::Array.FindItemIndex(pF) < 0) {
                                     FactoryClass::Array.AddItem(pF);
