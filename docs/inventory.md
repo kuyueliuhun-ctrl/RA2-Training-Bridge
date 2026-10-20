@@ -148,7 +148,7 @@
 
 ## 8. 已知缺口 / 下一步候选
 
-- **格外与非矩形有效区**（2026-10-17 发现，未解决）：`MapClass::GetCellIndex = (Y<<9)+X`（512 宽线性索引），`TryGetCellAt` 只校验常数上界 `0x40000`，因此**声明地图区之外**的格也可能读到非空 `CellClass*`（我们在 `move` 里用它做合法性检查：格 (70,73) 与 (90,90) 被判"存在"，而 (100,120) 判空）。目前 terrain 区与 place 掩码都只覆盖 `MapRect`（声明地图区）——**不**把图外格纳入，`can_place` 对图外格一律 `None`。若后续要让模型在"大地图 + 触发式揭示"场景里用，需要先弄清引擎真实的 cell 数组边界（`MaxWidth/MaxHeight/MaxNumCells/MapCoordBounds`）。
+- **格外与非矩形有效区**（2026-10-17 发现，未解决）：`MapClass::GetCellIndex = (Y<<9)+X`（512 宽线性索引），`TryGetCellAt` 只校验常数上界 `0x40000`，因此**声明地图区之外**的格也可能读到非空 `CellClass*`（我们在 `move` 里用它做合法性检查：格 (70,73) 与 (90,90) 被判"存在"，而 (100,120) 判空）。目前 terrain 区与 place 掩码都只覆盖 `MapRect`（声明地图区）——**不**把图外格纳入，`can_place` 对图外格一律 `None`。2026-10-19 的 obs v11 已把 `MapCoordBounds` 暴露为 `map_min_x..map_bounds_valid`（R9），并配 `canmove`(25) 逐格确认；`place` 掩码也已改按 `MapCoordBounds` 扫描（125×125 图 = 15,625 格，实测 ok=5934），terrain/ore 仍按 `MapRect`。
 - **spawn 生成的位置可能落在地图声明区之外**（同上）：`Barrel.mmx` 声明的 `Size=0,0,70,73`，但其 `[Waypoints] 0` 解码是 (74,118)，本机单位被生成在 (74..106,118..122) ⇒ 实体表里出现"格坐标在地图外"的单位（`obs` 的 x/y 是世界坐标，除以 256 得格坐标，口径已由受控实验核对）。这会让"按实体位置查地形/放置掩码"回 `None`。待查：是我们 spawn 流程取起始点的路径问题，还是该测试地图自身 waypoint 越界。
 
 1. 叙事型目标的"宣布方 ↔ 目标"对应（把 `EVA_ObjectiveComplete`/`mission:obj*` 的触发器挂到对应目标上）→ 阶段奖励闭环；

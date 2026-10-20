@@ -15,11 +15,11 @@ import yr_observe as y   # noqa: E402
 
 EXPECT = {
     "MAGIC": 0x4F724152,
-    "VERSION": 10,
-    "SIZE": 3580360,          # == 游戏侧 sizeof(ObsBlock)（v10 = v9 + 模式 + 矿格段）
-    "PLACE_OFF": 2784752,     # 放置查询段起始（v10 头部 +4，整体后移）
-    "BUILD_OFF": 3046960,     # v9：建造可用性段起始（紧跟放置掩码）
-    "LIVE_MIRROR_OFF": 3051120,   # v9：停更镜像（主 seqlock 之外写）
+    "VERSION": 11,
+    "SIZE": 3711464,          # == 游戏侧 sizeof(ObsBlock)（v11 = v10 + 侧栏 + R9/R10/R12/R13）
+    "PLACE_OFF": 2915856,     # 放置查询段起始（v11 头部 +32、实体 +8，整体后移）
+    "BUILD_OFF": 3178064,     # 建造可用性段起始（紧跟放置掩码）
+    "LIVE_MIRROR_OFF": 3182224,   # 停更镜像（主 seqlock 之外写）
     "len(PLACE_HDR)": 16,
     "PLACE_MASK_CAP": 262144,
     "len(BUILD_HDR)": 16,
@@ -30,17 +30,17 @@ EXPECT = {
     "MAX_TYPE": 2048,
     "MAX_ENT": 16384,
     "len(TYPE)": 8,
-    "len(ENT)": 22,       # v10（R8）：+ cargo / cargo_cap / cargo_units_cap
+    "len(ENT)": 24,       # v11（R10/R12）：+ unique_id / max_health
     "TERR_DICT_SIZE": 36,
     "len(TERR_HDR)": 14,
-    "SIZE_BASE": 1687976,
-    "len(HEADER)": 25,   # v10（R7）：+ mode
+    "SIZE_BASE": 1819080,
+    "len(HEADER)": 33,   # v11（R9/R13）：+ 断电累计 3 + 格边界 5
     "len(HOUSE)": 10,
     "MAX_HOUSE": 8,
     "LIVE_SIZE": 72,          # v9（R5）：独立存活段
     "LIVE_MAGIC": 0x4C724152,
-    "ORE_OFF": 3051144,           # v10（R8）：矿格段（独立 seqlock）
-    "ORE_CELL_OFF": 3051208,
+    "ORE_OFF": 3182248,           # v10（R8）：矿格段（独立 seqlock）
+    "ORE_CELL_OFF": 3182312,
     "ORE_CAP": 262144,
     "len(ORE_HDR)": 16,
 }
@@ -79,11 +79,11 @@ def check_static() -> list:
 
 
 CTRL_EXPECT = {
-    "SIZE": 3716,          # == 游戏侧 sizeof(CtrlBlock)（ctrl v4 = v3 + fault/pre_state/pre_reason/类型身份）
-    "SLOT_SIZE": 208,      # 14×long + type_id[64] + type_ini_name[24] + error[64]
-    "legacy_off": 56,      # 兼容视图：与历史 v1 完全一致的偏移（v4 未动 legacy 视图）
+    "SIZE": 3844,          # == 游戏侧 sizeof(CtrlBlock)（ctrl v5 = v4 + post_state/post_entity_id）
+    "SLOT_SIZE": 216,      # 16×long + type_id[64] + type_ini_name[24] + error[64]
+    "legacy_off": 56,      # 兼容视图：与历史 v1 完全一致的偏移（v5 未动 legacy 视图）
     "slots_off": 376,
-    "VERSION": 4,
+    "VERSION": 5,
 }
 
 
@@ -113,6 +113,16 @@ def check_live(instance: str) -> list:
         bad.append("地形区格数不符：%dx%d != %d" % (t["terr_width"], t["terr_height"], t["terr_cells"]))
     if s["entity_count"] > y.MAX_ENT or s["type_count"] > y.MAX_TYPE:
         bad.append("计数越界：entity_count=%d type_count=%d" % (s["entity_count"], s["type_count"]))
+    # v11（R9/R10/R12）：局内应有格边界；实体身份/满血量字段必须可读
+    if s["in_match"] and not s["map_bounds_valid"]:
+        bad.append("局内 map_bounds_valid=0（R9 没写进来）")
+    for e in (s.get("entities") or [])[:8]:
+        if e.get("unique_id", 0) <= 0:
+            bad.append("实体 id=%s 的 unique_id=%s（R10 没写进来）" % (e.get("id"), e.get("unique_id")))
+            break
+        if e.get("max_health", -2) == -2:
+            bad.append("实体 id=%s 缺 max_health（R12 没写进来）" % e.get("id"))
+            break
     # v9（R1）：建造段可读性/自洽
     b = y.build(p, want_mask=False)
     if b is None:

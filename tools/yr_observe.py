@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""读取实例的帧边界观测快照（obs v6：实体表 + 类型目录 + **地形区**）。seqlock 一致性读取。
+"""读取实例的帧边界观测快照（obs v11：实体表 + 类型目录 + 地形区 + 格边界/断电累计）。seqlock 一致性读取。
 
 用法：
   py -3 tools/yr_observe.py --instance .local/instances/inst01 [--entities] [--limit 20]
@@ -14,18 +14,17 @@
   py -3 tools/yr_observe.py --instance DIR --canplace-cell 30 30    # 单格：这格能不能放
   py -3 tools/yr_observe.py --instance DIR --canplace-ppm out.pgm   # 可放掩码图（白=可放）
 
-布局版本：v9（2026-10-18 起）。更早布局不同，本工具会显式报错而不是误读（并顺手报存活段）。
-  v9 相比 v8：①类型目录条目 48 -> 120 B（名字 24->64 + ini_name[24] + ini_id/name_len，需求 R6）；
-  ②新增建造可用性段（R1，结构与 place 段同形）；③新增停更镜像 live_*（R2）；
-  ④另有独立极小存活段 Local\\RA_r_live_<hash>（R5，--live 读它，主段不可用时也有效）。
-  header（96 B）: magic(I) version(I) + 22×long(seq frame match_id seed in_match player_index money
+布局版本：v11（2026-10-19 起）。更早布局不同，本工具会显式报错而不是误读（并顺手报存活段）。
+  v11 相比 v10：①实体加 unique_id / max_health（R10/R12）；②header 加断电累计（R13）与格边界（R9）；
+  ③侧栏段（R1）正式计入版本号（此前注释写 v11 但 VERSION 仍是 10）。
+  header（33×long）: magic(I) version(I) + seq frame match_id seed in_match player_index money
           power_output power_drain owned_* ×5 defeated houses entity_count type_count rng1 rng2
-          obs_filter max_entities)
-  types[2048]（48 B/项）: hash kind sight ammo passengers flags name[24]（flags: 1 工程师 2 可展开 4 可载员）
-  1×long obs_house_count, houses[8]（40 B/项）
-  entities[16384]（76 B/项 = 19×long）: id whatami type_hash house x y z health mission is_building
+          obs_filter max_entities mode power_low_frames power_low_streak power_low_last_frame
+          map_min_x map_min_y map_max_x map_max_y map_bounds_valid
+  types[2048]（120 B/项）: hash kind sight ammo passengers flags ini_id name_len name[64] ini_name[24]
+  entities[16384]（96 B/项 = 24×long）: id whatami type_hash house x y z health mission is_building
           target_id relation alive controllable visible veterancy_x100 passengers max_passengers cap_flags
-          （relation: 1 self 2 ally 3 enemy 4 neutral）
+          cargo cargo_cap cargo_units_cap unique_id max_health
   ---- v6 地形区（独立 seqlock：terr_seq 奇=写入中）----
   14×long: terr_seq terr_frame terr_match_id terr_width terr_height terr_origin_x terr_origin_y
           terr_cells terr_truncated terr_scan_frame terr_change_write terr_hp_count
@@ -78,7 +77,7 @@ k32.MapViewOfFile.restype = ctypes.c_void_p
 k32.MapViewOfFile.argtypes = [wt.HANDLE, wt.DWORD, wt.DWORD, wt.DWORD, ctypes.c_size_t]
 
 MAGIC = 0x4F724152
-VERSION = 10
+VERSION = 11
 # v10（R7）：引擎模式枚举（yrpp/GeneralDefinitions.h:872 的 GameMode）
 #   -1 = 读不到（引擎未就绪）；0 战役 / 3 LAN / 4 Internet / 5 遭遇战
 MODE_NAMES = {-1: "unavailable", 0: "campaign", 3: "lan", 4: "internet", 5: "skirmish"}
@@ -87,7 +86,13 @@ HEADER = ["magic", "version", "seq", "frame", "match_id", "seed", "in_match", "p
           "owned_infantry", "owned_aircraft", "owned_navy", "defeated", "houses", "entity_count",
           "type_count", "rng1", "rng2", "obs_filter", "max_entities",
           # v10（R7）：本局引擎模式。-1 = 读不到（不要与 0 = 战役 混淆）
-          "mode"]
+          "mode",
+          # v11（R13）：断电累计。frames 是本局单调计数；两次决策各取一次相减 = 期间真实断电帧数。
+          #   streak = 当前连续断电帧；last_frame = 最近一次断电的帧号（-1 = 本局还没断过）。
+          "power_low_frames", "power_low_streak", "power_low_last_frame",
+          # v11（R9）：格坐标边界（MapClass::MapCoordBounds，单位=格，闭区间）。
+          #   valid=1 才可用；0 = 引擎未给出，不要把四个 0 当成 (0,0,0,0) 边界。
+          "map_min_x", "map_min_y", "map_max_x", "map_max_y", "map_bounds_valid"]
 # 类型目录条目（v9 = 8×long + name[64] + ini_name[24] = 120 B）
 #   hash    Fnv1a(显示名)；kind 1 建筑 2 载具 3 步兵 4 飞行器 5 超武
 #   ini_id  类别内下标（= rules(md).ini 列表次序，地图/存档数字 id 同源）—— R6
@@ -108,7 +113,11 @@ ENT = ["id", "whatami", "type_hash", "house", "x", "y", "z", "health", "mission"
        "target_id", "relation", "alive", "controllable", "visible", "veterancy_x100",
        "passengers", "max_passengers", "cap_flags",
        # v10（R8）：载货量（价值口径）与上限（价值 / 数量两种口径）
-       "cargo", "cargo_cap", "cargo_units_cap"]
+       "cargo", "cargo_cap", "cargo_units_cap",
+       # v11（R10/R12）：身份代次 + 类型满血量
+       #   unique_id = 引擎 AbstractClass::UniqueID；身份键 = (id, unique_id)，同地址新对象必然换 uid。
+       #   max_health = ObjectTypeClass::Strength；-1 = 没有类型对象（未知），正数才是满血值。
+       "unique_id", "max_health"]
 MAX_ENT = 16384
 
 # ---- 地形区（v6）----
@@ -310,7 +319,7 @@ def sidebar(p, types=None, tries=200):
     # 类型字典的 kind 与侧栏的 abs_type 是不同枚举，需要换算：
     #   obs kind: 1 建筑 2 载具 3 步兵 4 飞行器 5 超武
     #   侧栏 abs_type: 6 Building 7 BuildingType 15 Infantry 16 InfantryType
-    #                 39 Unit 40 UnitType 1 Unit/2 Aircraft（不同版本略有差异，见 GeneralDefinitions.h）
+    #                 GeneralDefinitions.h：Unit=1 Aircraft=2 Building=6 Infantry=15 UnitType=40
     ABS_TO_KIND = {6: 1, 7: 1, 15: 3, 16: 3, 1: 2, 39: 2, 40: 2, 2: 4, 3: 4}
     name_of = {}
     if types:
@@ -914,7 +923,7 @@ def main():
     ap.add_argument("--limit", type=int, default=20)
     ap.add_argument("--house", type=int, default=None, help="只看某房号")
     ap.add_argument("--relation", type=int, default=None, help="只看 relation（1 self 2 ally 3 enemy 4 neutral）")
-    ap.add_argument("--kind", type=int, default=None, help="只看 whatami（0 Unit 1 Infantry 2 Building 6 Aircraft …）")
+    ap.add_argument("--kind", type=int, default=None, help="只看 whatami（1 Unit 2 Aircraft 6 Building 15 Infantry）")
     ap.add_argument("--fps", type=float, default=0.0, help="先采样 N 秒算帧率")
     ap.add_argument("--loop", type=int, default=0)
     ap.add_argument("--interval", type=float, default=0.5)

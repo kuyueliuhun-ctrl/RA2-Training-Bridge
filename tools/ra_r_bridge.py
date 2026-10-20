@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 r"""ra_r_bridge：RA_r 读写桥的 Python 库（P4；不含 NEKO 壳）。
 
-一个实例 = 一个 Bridge 对象。读走 obs v7（实体/类型目录/地形区/生产/支援技能），
-写走 ctrl v3（命令槽 + status/error/幂等），时间控制走同一 ctrl 块（paused/steps）。
+一个实例 = 一个 Bridge 对象。读走 obs v11（实体/类型目录/地形区/生产/支援技能/格边界），
+写走 ctrl v5（命令槽 + status/error/post_state/幂等），时间控制走同一 ctrl 块（paused/steps）。
 
 5 行上手：
     from ra_r_bridge import Bridge
@@ -174,6 +174,20 @@ class Bridge:
             out["entities"] = ents[:limit] if limit else ents
         return out
 
+    def map_bounds(self) -> dict:
+        """R9：引擎格坐标边界（闭区间，单位=格）。valid=False 时四个值不可用。"""
+        s = self._snap()
+        return {"valid": bool(s["map_bounds_valid"]),
+                "min_x": s["map_min_x"], "min_y": s["map_min_y"],
+                "max_x": s["map_max_x"], "max_y": s["map_max_y"]}
+
+    def power_low(self) -> dict:
+        """R13：断电累计。frames 单调递增；两次决策各取一次相减 = 期间真实断电帧数。"""
+        s = self._snap()
+        return {"frames": s["power_low_frames"], "streak": s["power_low_streak"],
+                "last_frame": s["power_low_last_frame"],
+                "now": s["power_drain"] > s["power_output"]}
+
     def entities(self, **filters) -> list:
         s = self._snap()
         self._cache_types(s["types"])
@@ -323,6 +337,10 @@ class Bridge:
                 r["timeout"] = True
                 return r
             time.sleep(0.05)
+
+    def canmove(self, x: int, y: int, req: str = "") -> dict:
+        """原生 MapClass::CoordinatesLegal(CellStruct)：1 = legal，-4 = invalid。"""
+        return self.cmd("canmove", cell=(int(x), int(y)), req=req)
 
     def canplace(self, type_name: str, house=-1, timeout=15.0, req="") -> dict:
         """一步到位：启动"能不能放这个建筑"的原生扫描 → 等完成 → 返回结果。
@@ -498,6 +516,20 @@ class Bridge:
         """
         return self.cmd("swfire", unit=house, cell=(x, y), type_name=sw_name, **kw)
 
+    def swfire2(self, sw_name: str, src, dst, **kw) -> dict:
+        """PreClick 超武两段式（opcode 22）：src=起点格，dst=终点格。
+
+        用于 Chrono Sphere：引擎把起点写进 SuperClass::ChronoMapCoords，ClickFire 的终点格才触发
+        Launch；当前只支持本机玩家。
+        """
+        packed = ((int(dst[1]) & 0xFFFF) << 16) | (int(dst[0]) & 0xFFFF)
+        return self.cmd("swfire2", unit=packed, cell=(int(src[0]), int(src[1])),
+                        type_name=sw_name, **kw)
+
+    def swcharge(self, sw_name: str, house=-1, **kw) -> dict:
+        """测试/训练辅助：把指定超武直接设为 ready（opcode 23）。"""
+        return self.cmd("swcharge", type_name=sw_name, house=house, **kw)
+
     def super_of(self, sw_name: str, house=-1):
         """从 obs 的 supers[] 里取指定超武的当前状态（ready/charge_left/flags）。
 
@@ -560,28 +592,37 @@ class Bridge:
     def move(self, unit, x, y, **kw) -> dict:      return self.cmd("move", unit=unit, cell=(x, y), **kw)
     def attack(self, unit, target, **kw) -> dict:  return self.cmd("attack", unit=unit, target=target, **kw)
     def stop(self, unit, **kw) -> dict:            return self.cmd("stop", unit=unit, **kw)
-    def deploy(self, unit, **kw) -> dict:          return self.cmd("deploy", unit=unit, **kw)
-    def produce(self, type_name, house=-1, **kw) -> dict:
-        return self.cmd("produce", type_name=self._resolve_type(type_name), house=house, **kw)
+    def deploy(self, unit, **kw) -> dict:
+        """展开单位（R11：回执带 post_state / post_text / post_entity_id）。
+
+        post_state: -1 不适用 / 0 没有产生部署产物 / 1 已确认产生新建筑 / 2 已受理但当前帧还看不到。
+        训练侧不要把 status=accepted 当成“已展开”；以 post_state 为准，2 时继续观测。
+        """
+        return self.cmd("deploy", unit=unit, **kw)
+    def produce(self, type_name, house=-1, legacy=False, **kw) -> dict:
+        """生产入口。
+
+        默认走 beginprod3：直接调用引擎 HouseClass::BeginProduction(0x4FA350)，
+        由引擎自己扣钱、计时、排队、选工厂。旧 beginprod2 只保留作对照（legacy=True）。
+        """
+        if legacy:
+            return self.beginprod2(type_name, house=house, **kw)
+        return self.beginprod3(type_name, house=house, **kw)
     def place(self, x, y, type_name="", house=-1, **kw) -> dict:
         return self.cmd("place", cell=(x, y), type_name=self._resolve_type(type_name), house=house, **kw)
-    def beginprod(self, type_name, house=-1, **kw) -> dict:
-        """**走引擎原生侧栏生产路径**（opcode 11 / v11 / R1 正解）。
+    def beginprod(self, type_name, house=-1, legacy=False, **kw) -> dict:
+        """生产入口别名：默认走 beginprod3（引擎 BeginProduction）。
 
-        原版点侧栏 cameo 的本质就是给 `HouseClass` 设 `Producing*TypeIndex`：
-        `ProducingBuildingTypeIndex` / `ProducingUnitTypeIndex` /
-        `ProducingInfantryTypeIndex` / `ProducingAircraftTypeIndex`（yrpp/HouseClass.h:1033-1036）。
-
-        设完之后**引擎自己**会：找到生产建筑 → 建 `FactoryClass` → 推进 `Production`(0..54) → 释放产物。
-        我们完全不碰 `FactoryClass` / `Unsuspend` / `Progress` —— 那些正是之前踩崩溃的地方。
-
-        与 `produce()` 的区别：
-          - `produce()`：自己建工厂（旁路，能出建筑但载具会卡在队列里）
-          - `beginprod()`：只设 index，引擎接管（**推荐**）
+        legacy=True 时走旧 opcode 11：只设 HouseClass::Producing*TypeIndex，
+        实测不产任何东西，仅保留作对照。
 
         返回 status：1 接受；-5 该类型不在这四类里；-7 类型不存在；-8 找不到房。
+
+        默认转发到 beginprod3（引擎 BeginProduction）；旧路径用 legacy=True。
         """
-        return self.cmd("beginprod", type_name=self._resolve_type(type_name), house=house, **kw)
+        if legacy:
+            return self.cmd("beginprod", type_name=self._resolve_type(type_name), house=house, **kw)
+        return self.beginprod3(type_name, house=house, **kw)
 
     def clickcameo(self, cameo, house=-1, **kw) -> dict:
         """**复现「点侧栏 cameo」**（opcode 12 / v11）—— 真正的原版生产入口。
@@ -617,12 +658,52 @@ class Bridge:
     CAMEO_PITCH = (63, 50)
     CAMEO_SIZE = (60, 48)
 
-    def beginprod2(self, type_name, house=-1, **kw) -> dict:
-        """**无鼠标操作的原生生产**（opcode 14，照 NEKO 的 by-type 语义）。
+    def cameoact(self, type_name, **kw) -> dict:
+        """**无鼠标点击生产**（opcode 16，NEKO 的 by-type 语义）。
 
-        路径：HouseClass::Primary_ForBuildings/Vehicles/Infantry/Aircraft -> FactoryClass
-              -> DemandProduction -> StartProduction。
-        不点侧栏、不模拟鼠标，纯原生接口。
+        直接调用侧栏 cameo 的 Action() 虚函数（0x6AAD00）——
+        等价于玩家点击该 cameo，但完全不碰鼠标。
+        按**类型名**定位 cameo（引擎侧用 Fnv1a 哈希匹配），不依赖索引。
+        """
+        return self.cmd("cameoact", unit=-1, type_name=type_name, **kw)
+
+    def resolve_type(self, type_name: str) -> dict:
+        """按 INI 段名或显示名解析类型身份；**不读侧栏 BuildType**。
+
+        返回类型目录里的 name/hash/ini_name/ini_id/kind；找不到返回 {error:...}。
+        训练侧应以 ini_name（或 hash+ini_id）作为主键；显示名只作别名。
+        """
+        e = self.type_of(type_name) if self.obs_ok() else {}
+        if not e:
+            return {"error": "type_not_found", "query": type_name}
+        return dict(e)
+
+    def build(self, type_name, house=-1, **kw) -> dict:
+        """模型唯一生产入口：按类型名/INI 名生产，由 native 自动选工厂。
+
+        不读 BuildType、不关心 tab/cameo、也不要求模型判断哪些能并行：
+        native beginprod3 用 WhatAmI + BuildingTypeClass::BuildCat 选生产入口；
+        building 与 defense 是两条 lane，可以同时生产。
+        """
+        e = self.resolve_type(type_name)
+        r = self.beginprod3(type_name, house=house, **kw)
+        r["resolved_type"] = e
+        return r
+
+    def beginprod3(self, type_name, house=-1, **kw) -> dict:
+        """**引擎原生生产入口**（opcode 24）：HouseClass::BeginProduction(0x4FA350)。
+
+        这是原版侧栏点击最终进入的函数。native 只传 AbstractType + 类型索引 +
+        防御线标志；引擎自己创建 FactoryClass、扣钱、计时、排队、完工。
+        不读 BuildType、不碰 cameo、不模拟鼠标。
+        """
+        return self.cmd("beginprod3", type_name=self._resolve_type(type_name), house=house, **kw)
+
+    def beginprod2(self, type_name, house=-1, **kw) -> dict:
+        """**旧的无鼠标旁路**（opcode 14，保留对照）。
+
+        路径：HouseClass::Primary_For* -> FactoryClass -> DemandProduction -> StartProduction。
+        它不扣钱、不计时（自行推进度），仅用于排查；默认生产请用 beginprod3。
         """
         return self.cmd("beginprod2", type_name=self._resolve_type(type_name), house=house, **kw)
 

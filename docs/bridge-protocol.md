@@ -8,24 +8,24 @@
 
 | 通道 | 映射名 | 方向 | 状态 |
 |---|---|---|---|
-| 观测 obs | `Local\RA_r_obs_<tag>` | 游戏 → 外部 | **v8（现役）** |
-| 控制 ctrl | `Local\RA_r_ctrl_<tag>` | 外部 → 游戏 | **v3（现役，见 §6）** |
+| 观测 obs | `Local\RA_r_obs_<tag>` | 游戏 → 外部 | **v11（现役）** |
+| 控制 ctrl | `Local\RA_r_ctrl_<tag>` | 外部 → 游戏 | **v5（现役，见 §6）** |
 
 - `<tag>` = `Fnv1a(实例目录绝对路径，大写转小写、/ 转 \)` 的 8 位十六进制（同一实例的 obs/ctrl 用同一个 tag）。
 - 段内**只由游戏进程写**；外部只读（obs）或写"命令槽 + 序号"（ctrl）。seqlock 约定：`seq` 为奇数 = 正在写，偶数 = 稳定可读。
 - 公平口径：`ObsFilter=1` 时只上报"本机玩家可见"的实体（未探明的敌方单位/建筑不出现），并在头部 `obs_filter=1` 自证。
 
-## 2. obs v10 段布局（**权威**）
+## 2. obs v11 段布局（**权威**）
 
-- `magic = 0x4F724152`（"RArO" 小端）；`version = 10`；`sizeof(ObsBlock) = 3575496` 字节（v6 地形区、v7 生产/支援技能、v8 建筑放置查询、v9 建造可用性段 + 停更镜像、**v10 模式 + 矿格储量 + 载货量**）。
+- `magic = 0x4F724152`（"RArO" 小端）；`version = 11`；`sizeof(ObsBlock) = 3711464` 字节（v11 = v10 + 侧栏段 + R9/R10/R12/R13）。
 - 全部字段 4 字节；字符串为定长 ASCII（含 NUL 填充）。段 = 结构体**原样**平铺，无对齐空洞（x86/4 字节对齐）。
 
-### 2.1 头部（`HEADER`，100 B）
+### 2.1 头部（`HEADER`，132 B）
 
 | 偏移 | 字段 | 含义 |
 |---|---|---|
 | 0 | magic (u32) | `0x4F724152` |
-| 4 | version (u32) | `10` |
+| 4 | version (u32) | `11` |
 | 8 | seq | seqlock 序号（奇=写入中） |
 | 12 | frame | 引擎帧号（`Unsorted::CurrentFrame` 0xA8ED84） |
 | 16 | match_id | 局身份（本 DLL 分配；变化 = 换局，实体 id / 地形缓存 / 命令环全部重置）。来源见 §2.8 |
@@ -49,8 +49,21 @@
 | 88 | obs_filter | 1 = 公平可见口径（ObsFilter=1） |
 | 92 | max_entities | 实体表**编译期**容量（= 16384，读侧完整性校验用） |
 | 96 | mode | **v10（R7）** 本局引擎模式：`-1` 读不到（引擎未就绪）/ `0` 战役 / `3` LAN / `4` Internet / `5` 遭遇战。来源 `SessionClass::Instance.GameMode`（0xA8B238，`yrpp/SessionClass.h:137`；枚举 `GeneralDefinitions.h:872`）。**`-1` 不是战役**，读侧必须区分 |
+| 100 | power_low_frames | **v11（R13）** 本局累计断电帧数（单调 +1；`PowerDrain > PowerOutput` 才算断电，相等不算）。两次决策各取一次相减 = 期间真实断电帧数 |
+| 104 | power_low_streak | **v11（R13）** 当前连续断电帧数（恢复供电归 0） |
+| 108 | power_low_last_frame | **v11（R13）** 最近一次断电的引擎帧号（-1 = 本局还没断过） |
+| 112 | map_min_x | **v11（R9）** 格坐标边界左端（含） |
+| 116 | map_min_y | **v11（R9）** 格坐标边界上端（含） |
+| 120 | map_max_x | **v11（R9）** 格坐标边界右端（含） |
+| 124 | map_max_y | **v11（R9）** 格坐标边界下端（含） |
+| 128 | map_bounds_valid | **v11（R9）** 1 = 四个边界有效；0 = 引擎未给出（不要把四个 0 当成 `(0,0,0,0)`） |
 
-### 2.2 类型目录 `types[2048]`（245,760 B，起始偏移 96；每项 **120 B**）
+> **R9 语义**：这组值来自 `MapClass::MapCoordBounds`（YRpp `MapClass.h`，LTRB，单位=格，闭区间），
+> **不是** `MapRect`（`MapRect` 是等距场景矩形，单位=像素/瓦片）。它是**包围盒**，不是"每一格都合法"：
+> 实测 125×125 地图的边界是 `1..125`，但角落格仍可能被 `MapClass::CoordinatesLegal` 判非法
+> （例如 `(1,1)` / `(125,125)` 返回 0，`(40,40)` / `(60,100)` 返回 1）。训练侧应先用它裁剪候选，再逐格问 `canmove`。
+
+### 2.2 类型目录 `types[2048]`（245,760 B，起始偏移 132；每项 **120 B**）
 
 | 项内偏移 | 字段 | 含义 |
 |---|---|---|
@@ -72,17 +85,17 @@
 
 目录在**每局开头写一次**（`match_id` 变化时），不再每帧写；同时把 `g_catType/g_catHash/g_catIniId` 三张表按同序填好，供建造查询（§2.10）按下标取类型对象。
 
-### 2.3 逐房 `obs_houses[8]`（起始偏移 96 + 2048×48 + 4 = 98,404；每项 40 B，前面 1 个 `obs_house_count`）
+### 2.3 逐房 `obs_houses[8]`（起始偏移 132 + 2048×120 + 4 = 245,896；每项 40 B，前面 1 个 `obs_house_count`）
 
 字段顺序：`index, is_human, money, power_output, power_drain, units, buildings, infantry, aircraft, defeated`。
 `ObsFilter=1` 时，非本机玩家的 `money/power_*/units/…` 一律写 `-1`（未知），`defeated` 照写（公开信息）。
 
-### 2.4 实体表 `entities[16384]`（起始偏移 98,404 + 8×40 = 98,724；每项 **76 B**）
+### 2.4 实体表 `entities[16384]`（起始偏移 245,896 + 8×40 = 246,216；每项 **96 B**）
 
 | 项内偏移 | 字段 | 含义 |
 |---|---|---|
 | 0 | id | 局内稳定 id（本 DLL 分配，1 起递增；重开局重置） |
-| 4 | whatami | AbstractType（0 Unit / 1 Infantry / 2 Building / 6 Aircraft …） |
+| 4 | whatami | 原始 AbstractType：**1 Unit / 2 Aircraft / 6 Building / 15 Infantry**（0=None；别用 0/1/2 的旧表）。侧栏 `kind` 是归一化后的 1 建筑/2 单位/3 步兵/4 空军，两套值不要混用 |
 | 8 | type_hash | 类型目录里的 `hash`（−1 = 取不到类型） |
 | 12 | house | 所属房号（−1 = 无主） |
 | 16/20/24 | x,y,z | 世界坐标（lepton；256 lepton = 1 格） |
@@ -101,13 +114,15 @@
 | 76 | cargo | **v10（R8）** 载货**价值** = `StorageClass::GetTotalValue()` @0x6C9600（`TechnoClass::Tiberium`）；0 = 空 / 非采矿单位 |
 | 80 | cargo_cap | **v10（R8）** 载货上限，**价值口径** = `Storage × TiberiumClass::Value`（与 `cargo` 同量纲，实测 `20×25=500`） |
 | 84 | cargo_units_cap | **v10（R8）** 载货上限，**数量口径** = `TechnoTypeClass::Storage`（实测采矿车 20）|
+| 88 | **unique_id** | **v11（R10）** 引擎 `AbstractClass::UniqueID`（`ScenarioClass::Instance->UniqueID` 单调分配）。**身份键 = (id, unique_id)**：同地址新对象一定换 uid；DLL 也会给新对象分配新 id、旧 id 立即失效 |
+| 92 | **max_health** | **v11（R12）** 类型满血量 = `ObjectTypeClass::Strength`；`-1` = 没有类型对象（未知），正数才是满血值。训练侧 `hp_ratio = health / max_health`，不要再用 1000 归一 |
 
 
 **暂缺字段**：`group`（编组号 0-9）。本版 YRpp 未声明对应成员，需要先从引擎反推偏移（P2 未做，改列 **P3**）；
 在此之前「编组」只能通过 ctrl 下发 `assign_group`，读侧拿不到当前编组。
 
-**写入策略**：只写前 `entity_count` 条（不写整表）。每帧写量 ≈ `96 + 4 + 320 + entity_count×76` 字节
-（200 实体 ≈ 16 KB/帧；4096 实体 ≈ 311 KB/帧）。实体上限由配置 `ObsMaxEntities` 决定（clamp 200..16384，默认 4096）。
+**写入策略**：只写前 `entity_count` 条（不写整表）。每帧写量 ≈ `132 + 4 + 320 + entity_count×96` 字节
+（200 实体 ≈ 19 KB/帧；4096 实体 ≈ 393 KB/帧）。实体上限由配置 `ObsMaxEntities` 决定（clamp 200..16384，默认 4096）。
 
 ### 2.5 读算法（参考实现 `tools/yr_observe.py`）
 
@@ -242,7 +257,7 @@ use b                        # seq 稳定且为偶 → 一致快照
 | +20 | place_state | **0 = 无结果/已作废，1 = 扫描中，2 = 完成，负 = 错误码**（-22 房/类型没了、-28 非建筑、-29 配置关、-30 地图尺寸无效、-31 扫描途中换图） |
 | +24 / +28 | place_total / place_scanned | 需评估格数 / 已评估格数 |
 | +32 | place_ok | 已评估里「可放」的格数 |
-| +36 / +40 | place_width / place_height | 格阵尺寸（= `MapClass::Instance.MapRect`） |
+| +36 / +40 | place_width / place_height | 格阵尺寸（v11 起 = `MapClass::Instance.MapCoordBounds` 的宽高；旧版是 `MapRect`） |
 | +44 / +48 | place_origin_x / place_origin_y | 格阵原点（同上） |
 | +52 / +56 | place_req_lo / place_req_hi | 请求标识（回填 ctrl 幂等键） |
 | +60 | place_flags | b0 = 地图超容量被截断 |
@@ -259,7 +274,7 @@ use b                        # seq 稳定且为偶 → 一致快照
 
 **诚实限制**：
 1. 这是**引擎自己的**判定，不带我们的额外过滤。**判定不看视野/迷雾**：实测（a）390 个可放格**全部**落在此刻未点亮（`shrouded=1`）的格子上、（b）把单位开到某个可放格附近后重扫，该格仍判 1（`ok` 由 390 → 383 只因新位置自身/周边被占）；
-2. 掩码只覆盖声明地图区 `MapRect`。实测存在**超出该区的非空格**（引擎 `GetCellIndex = (Y<<9)+X`，512 宽索引；`TryGetCellAt` 只查常数上界 0x40000），我们**不**把图外格纳入掩码，读 `can_place` 一律返回 `None`（待办记在 `inventory.md`）；
+2. v11 起掩码按 `MapCoordBounds` 扫描（格，闭区间），不再用 `MapRect` 的 61×65；实测 125×125 图扫 15,625 格。`MapCoordBounds` 仍是**包围盒**，盒外格一律 `None`；盒内格也以 `CanPlaceHere` 的原生结果为准（不是全 true）；
 3. 扫描途中换图 → `place_state = -31`；扫描中再次发起查询 → 旧结果作废、按新类型重扫；
 4. 判定是「当前这一帧的世界状态」：建筑/单位移动后要重扫（同 `req` 的重复投递只会回放旧回执，不会重扫——需要重扫请换 `req`）。
 ### 2.10 建造可用性 canbuild（v9，偏移 2,850,348；独立 seqlock build_seq）
@@ -447,7 +462,12 @@ use b                        # seq 稳定且为偶 → 一致快照
 
 - id 由本 DLL 分配（`EntityIdFor(ptr)`：指针 → id 的开放寻址哈希，65536 桶；`EntityPtrFor(id)` 用 id 直接索引，O(1)）。
 - **仅在本局内稳定**：`match_id` 变化即全部作废；跨进程/跨局不要持久化 id。
-- 反查（控制指令用 id）：`EntityPtrFor` 只保证"本进程当前存活对象"；对象已销毁 → nullptr。
+- **v11（R10）起 id 不复用**：同一指针地址被新对象复用时，`EntityIdFor` 比对 `AbstractClass::UniqueID`；
+  不同则**作废旧 id**（`EntityPtrFor(旧id) = nullptr`）并分配新 id。训练侧应同时记录 `unique_id` 作为第二重身份；
+  看到「旧 id 消失 + 新 id 出现」是正常换对象，不是漂移。
+- **对象销毁**：`WriteObs` 连续两帧没再看到该 id 就把 `EntityPtrFor(id)` 置空（留一帧缓冲给命令路径），
+  避免控制指令打到已释放的内存；`EntityPtrFor` 也用最近两帧的 seen 记录兜底。
+- 反查（控制指令用 id）：`EntityPtrFor` 只保证"本进程当前存活对象"；对象已销毁/被新对象取代 → nullptr。
 
 ## 4. 配置键（`RA_r.ini` / `SPAWN.INI` 的 `[Settings]`）
 
@@ -473,33 +493,35 @@ use b                        # seq 稳定且为偶 → 一致快照
 - 布局版本写在头部 `version`。**读侧遇到非本版本直接报错**（`tools/yr_observe.py` 会打印期望/实际版本），不猜布局。
 - 旧版历史：v3 = 全知版（实体 200、类型 512、无新字段）；v4 = 同布局 + 可见性过滤；v5 = 类型 2048 + 名称/属性、实体 16384 容量、8 个新实体字段；v6 = v5 + 地形区（§2.6）；v7 = v6 + 生产队列/支援技能（§2.7）；v8 = v7 + 建筑放置查询段（§2.9）。
 - v9（2026-10-18）：v8 + 建造可用性段（§2.10）+ 停更镜像（§2.11）+ 类型目录每项 48 → **120 B**（加 `ini_id`/`name_len`/`ini_name`，需求 R6）。`sizeof = 2854532`。
-- **本文件即 v10**（2026-10-18）：v9 + 头部 `mode`（§2.1，需求 R7）+ 矿格储量段（§2.12，偏移 2,985,608，需求 R8）+ 实体 `cargo`/`cargo_cap`/`cargo_units_cap`（§2.4）。`sizeof(ObsBlock) = 3575496`（实体 +1 字段使后面整体后移 65536：`PLACE_OFF 2784752` / `BUILD_OFF 3046960` / `LIVE_MIRROR_OFF 3051120` / `ORE_OFF 3051144`）。
-  - 偏移连带变化：`PLACE_OFF` 2,588,140 → **2,719,216**；`BUILD_OFF` 2,850,348 → **2,981,424**；`LIVE_MIRROR_OFF` 2,854,508 → **2,985,584**（头部 +4 字节把后面整体推后）。
+- **本文件即 v11**（2026-10-19）：v10 + 原生侧栏段（`SB_OFF`）+ R9 格边界（头部）+ R10 `unique_id` / R12 `max_health`（实体）+ R13 断电累计（头部）。
+  `sizeof(ObsBlock) = 3711464`；`SIZE_BASE = 1819080`；`PLACE_OFF = 2915856` / `BUILD_OFF = 3178064` / `LIVE_MIRROR_OFF = 3182224` / `ORE_OFF = 3182248` / `SB_OFF = 3706600`。
+  - v11 头部 25 → **33** 个 long（R9/R13 共 +8）；实体项 88 → **96 B**（R10/R12 共 +2 个 long）。
+  - v10（2026-10-18）：v9 + 头部 `mode` + 矿格段 + 实体 `cargo/cargo_cap/cargo_units_cap`；`sizeof = 3580360`。
 - 另有**独立存活段**（§2.11，`Local\RA_r_live_<hash>`，72 B，v1）：与主段解耦，`Obs=0` 时也存在。
 - **v7 之后的行为变更（不改布局）**：局身份检测改为「引擎 `StartScenario` 入口运行时钩子 + 帧边界场景键」双源（§2.8）——MO/Ares 开局路径下 `in_match`/`match_id` 不再是 0。**布局未变**，读侧无需改动。
 - **seqlock 极性**（v6 修正）：``seq` / `terr_seq` 为**奇 = 写入中、偶 = 稳定**，每次写入单调 +2。旧版实现里主 seq 实际恒为偶（写入期间不置奇），读侧只能靠「两次读值相等」兜底；v6 起双端都按标准极性走。
 - 段大小 = `sizeof(ObsBlock)`；读侧映射同样大小，若不匹配（旧 DLL）`MapViewOfFile` 会失败并明确报错。
 
-## 6. 控制通道 ctrl（**v4**，2026-10-18；旧 v1/v2/v3 布局作废）
+## 6. 控制通道 ctrl（**v5**，2026-10-19；旧 v1/v2/v3/v4 布局作废）
 
-映射 @@Local\RA_r_ctrl_<tag>@@，magic `0x43724152`（"RArC"），**version 4**，**sizeof(CtrlBlock) = 3716 B**。
+映射 @@Local\RA_r_ctrl_<tag>@@，magic `0x43724152`（"RArC"），**version 5**，**sizeof(CtrlBlock) = 3844 B**。
 
-> v4 相对 v3 的变化：槽从 128 B 涨到 **208 B**（加 `fault`/`pre_state`/`pre_reason`/`type_ini_id`，需求 R4/R6），
-> 槽表基址 376 → **376 不变**但 `slots_off=376` + 16×208 = 3328 ⇒ trailer 在 3704（`last_status`、`idempotent_hits`、**`last_fault`**）。
+> v5 相对 v4 的变化：槽从 208 B 涨到 **216 B**（加 `post_state`/`post_entity_id`，需求 R11 deploy 后置状态），
+> `slots_off=376` 不变，16×216 = 3456 ⇒ trailer 在 3832（`last_status`、`idempotent_hits`、**`last_fault`**）。
 
 ### 6.1 布局
 
 | 偏移 | 内容 |
 |---|---|
 | 0 | magic(u32) |
-| 4 | version(u32) = 4 |
+| 4 | version(u32) = 5 |
 | 8 | paused / steps / framesRan / currentFrame / unused / matchId / seed / startFrame / inMatch（9×long） |
 | 44 | cmd_write / cmd_done / cmd_err（3×long） |
 | 56 | **兼容视图** `long legacy[16][5]` = `{seq, opcode, entity_id, p1, p2}` —— 偏移与历史 v1 完全一致，旧脚本（20 B 步长）继续可用 |
-| 376 | **扩展视图** `CtrlSlot slots[16]`，每槽 **208 B**：14×long `(seq, opcode, entity_id, p1, p2, req_lo, req_hi, type_hash, status, done_frame, fault, pre_state, pre_reason, type_ini_id)` + `type_id[64]` + `type_ini_name[24]` + `error[64]` |
-| 3704 | last_status（最近一次 status） |
-| 3708 | idempotent_hits（因幂等键重复而跳过执行的命令数） |
-| 3712 | **last_fault**（最近一次 `fault`，见 §6.4） |
+| 376 | **扩展视图** `CtrlSlot slots[16]`，每槽 **216 B**：16×long `(seq, opcode, entity_id, p1, p2, req_lo, req_hi, type_hash, status, done_frame, fault, pre_state, pre_reason, type_ini_id, post_state, post_entity_id)` + `type_id[64]` + `type_ini_name[24]` + `error[64]` |
+| 3832 | last_status（最近一次 status） |
+| 3836 | idempotent_hits（因幂等键重复而跳过执行的命令数） |
+| 3840 | **last_fault**（最近一次 `fault`，见 §6.4） |
 
 两个视图按同一下标 `cmd_write % 16` 寻址：客户端两个视图都写（基本字段一致），**DLL 永远把执行结果写进扩展视图**。
 
@@ -519,6 +541,19 @@ use b                        # seq 稳定且为偶 → 一致快照
 
 类型 hash = `Fnv1a(TypeClass::Name)`（**显示名**）。注意显示名可能重复（§2.2），所以 `SlotSetType` 会把 `type_ini_id`/`type_ini_name`
 一起回填，调用方据此自证「找对了类型」；库侧 `Bridge.type_of()` 支持用 INI 段名（如 `GAPOWR`）反查显示名后再下发。
+
+**deploy 的后置状态（v5 / R11）**：opcode 4 的回执额外带 post_state / post_entity_id。
+
+| post_state | 含义 | 训练侧动作 |
+|---|---|---|
+| -1 | 不适用（非 deploy） | 忽略 |
+| 0 | 没有产生部署产物 | 记 no_effect，不要当成功 |
+| 1 | 已确认产生新建筑 | post_entity_id 就是新建筑 id；可立即接管 |
+| 2 | 已受理但当前帧还看不到产物（部署动画/延迟） | 继续观测，不要记 no_effect；下一帧/几帧后用实体表确认 |
+
+实测（2026-10-19，MO E:\Mental Omega，MCV id=1）：回执 status=1、post_state=2、post_entity_id=0；
+约 2 s 后实体表出现建造厂（新 id=3、unique_id=1174843、max_health=2500），旧 id=1 的 stop 返回 -3。
+即「accepted」与「真的展开了」已经分开；post_state=2 不是失败，是 pending。
 
 ### 6.3 状态码（DLL 回填 `status` + `error` + `done_frame`）
 
@@ -612,7 +647,8 @@ use b                        # seq 稳定且为偶 → 一致快照
 
 ### 6.6 幂等
 
-扩展视图 `req_lo/req_hi` 非 0 时构成请求键：DLL 保留最近 **64** 条 `(req → status, frame)` 记录，重复投递同键**不重复执行**，只回放上次结果并令 `idempotent_hits` +1。（兼容视图客户端不设 req，行为与旧版一致。）
+扩展视图 `req_lo/req_hi` 非 0 时构成请求键：DLL 保留最近 **64** 条 `(req → status, frame, fault, pre_state, post_state, post_entity_id)` 记录，重复投递同键**不重复执行**，只回放上次结果并令 `idempotent_hits` +1。
+回放的 `post_entity_id` 是**当时**的实体 id；若该对象已被销毁，训练侧应以当前实体表为准，不要把回放 id 当仍然有效。
 
 ### 6.7 客户端
 
@@ -634,7 +670,7 @@ use b                        # seq 稳定且为偶 → 一致快照
 
 ### 6.9 其它
 
-- 日志：`ctrl: shared memory ... ready (v4, sizeof=3716 ...)`、`obs: shared memory ... (layout v9, sizeof=2854532 ...)`、`live: shared memory ... (v1, sizeof=72)`。
+- 日志：`ctrl: shared memory ... ready (v5, sizeof=3844 ...)`、`obs: shared memory ... (layout v11, sizeof=3711464 ...)`、`live: shared memory ... (v1, sizeof=72)`。
 - 兼容视图的存在是为了不打断已有脚本（`.local/tools/day3_*.py` 等按 20 B 步长读写）；新代码请用扩展视图。
 
 ## 7. 契约测试（改布局必须过）
@@ -646,16 +682,17 @@ py -3 tools/protocol_contract.py                          # 静态：布局常�
 py -3 tools/protocol_contract.py --instance .local/instances/inst12   # 活实例：主段/存活段/canbuild 段 + 读侧自证
 ```
 
-当前断言（v9 / ctrl v4）：
+当前断言（v11 / ctrl v5）：
 
 | 量 | 值 |
 |---|---|
-| obs `version` / `SIZE` | 9 / **2,854,532** |
-| `BUILD_OFF` / `LIVE_MIRROR_OFF` | 2,850,348 / 2,854,508 |
+| obs `version` / `SIZE` | 11 / **3,711,464** |
+| `SIZE_BASE` / `PLACE_OFF` / `BUILD_OFF` / `LIVE_MIRROR_OFF` / `ORE_OFF` | 1,819,080 / 2,915,856 / 3,178,064 / 3,182,224 / 3,182,248 |
 | 类型项 `TYPE_ENTRY_SIZE` | **120** |
+| 实体项 `len(ENT)` / 字节 | **24 字段 / 96 B** |
 | 存活段 `LIVE_SIZE` / `LIVE_MAGIC` | 72 / `0x4C724152` |
-| ctrl `version` / `SIZE` / 槽大小 / 槽数 | 4 / **3,716** / **208** / 16 |
-| 实测（2026-10-18，inst12） | `契约检查通过：obs SIZE=2854532 VERSION=9 类型 2048 / 实体 16384（19 字段）；ctrl SIZE=3716 VERSION=4 槽 208 B`，退出码 0 |
+| ctrl `version` / `SIZE` / 槽大小 / 槽数 | 5 / **3,844** / **216** / 16 |
+| 实测（2026-10-19，MO） | `obs SIZE=3711464 VERSION=11 类型 2048 / 实体 16384（24 字段）；ctrl SIZE=3844 VERSION=5 槽 216 B`，退出码 0 |
 
 ## 8. 与 mo_companion v10 的对照（为什么要这么设计）
 

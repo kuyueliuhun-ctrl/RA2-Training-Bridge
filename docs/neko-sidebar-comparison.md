@@ -242,15 +242,15 @@ y.sidebar(p, types=...)  # 底层（带 seqlock 重试）
 ABS_TO_KIND = {6:1, 7:1, 15:3, 16:3, 1:2, 39:2, 40:2, 2:4, 3:4}   # 侧栏 abs_type -> obs kind
 ```
 
-### 7.4 布局变化（obs 仍是 v10 版本号，但多了一段）
+### 7.4 布局变化（sidebar 段已并入 obs v11）
 
-| 项 | 上一轮 | 本轮 |
+| 项 | 上一轮（v10） | 本轮（v11） |
 |---|---|---|
-| `SIZE` | 3575496 | **3580360**（+4864 = 64 头 + 4800 cameo） |
-| `SB_OFF` | — | 3575496 |
-| `SB_CAMEO_OFF` | — | 3575560 |
+| `SIZE` | 3580360 | **3711464**（+4864 sidebar + R9/R10/R12/R13） |
+| `SB_OFF` | — | 3706600 |
+| `SB_CAMEO_OFF` | — | 3706664 |
 
-前面各段偏移**不变**（sidebar 段加在最后）。
+sidebar 段仍在最后；v11 的头部/实体扩展使前面各段整体后移，偏移以 `yr_observe.py`/`protocol_contract.py` 为准。
 
 ### 7.5 踩过的坑（值得记住）
 
@@ -465,6 +465,7 @@ beginprod2: StartProduction done prog=0 susp=0 rate=1
 - `beginprod2` 返回 1、链接成功、Rate 已设，但 `prog` 仍停在 0，观测队列里也看不到该生产。
 - 需要确认 `StageClass::Timer` 是否正确启动，以及 `FactoryClass::AI` 是否真的被调用。
 - 放置流程（`place`）仍缺「完工通知」，这是「第二座建筑等待」的直接原因，尚未修。
+  - **2026-10-20 更新**：已修并图形化确认。根因不止工厂挂起：MO/Ares 的 cameo 绘制源是 Ares 的 `RulesExt::TabCameos`，stock `StripClass::Cameos` 在 MO 上为 0；现按 Ares 向量 + stock cameo 在绘制前清理。详见 `handover.md` §6.7。
 
 > 本轮所有结论均来自实测日志与反汇编，未完成的部分明确标注。
 

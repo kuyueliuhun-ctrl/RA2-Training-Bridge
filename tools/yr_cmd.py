@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""向实例下命令（ctrl v3：兼容视图 + 扩展视图，带 status/done_frame/error 回填与幂等键）。
+"""向实例下命令（ctrl v5：兼容视图 + 扩展视图，带 status/done_frame/error 回填与幂等键）。
 
 用法：
   py -3 tools/yr_cmd.py --instance .local/instances/inst01 status
@@ -13,12 +13,11 @@
   py -3 tools/yr_cmd.py ... deploy --unit 3 --req demo-2 --wait 1
 
 布局（与 docs/bridge-protocol.md §6 对应；c 端只读本文件的契约测试在 tools/protocol_contract.py）：
-  prefix: 2×u32 + 12×long      legacy[16][5]      slots[16]（14×long + 64s type_id + 24s ini_name + 64s error）
+  prefix: 2×u32 + 12×long      legacy[16][5]      slots[16]（16×long + 64s type_id + 24s ini_name + 64s error）
   末尾: last_status, idempotent_hits, last_fault
 
-ctrl v4（2026-10-18）：槽里新增 fault（谁的问题：1 模型/2 引擎/3 框架配置/4 前置误判）、
-pre_state/pre_reason（DLL 自己问引擎的前置谓词答案）、type_ini_id/type_ini_name（R6 类型身份）；
-opcode 加 8 canbuild、9 mission。旧脚本只按 legacy 视图读写仍然有效。
+ctrl v5（2026-10-19）：v4 + post_state/post_entity_id（R11 deploy 后置状态）。
+旧脚本只按 legacy 视图读写仍然有效；扩展视图槽从 208 B 变成 216 B。
 """
 import argparse
 import ctypes
@@ -37,16 +36,18 @@ k32.MapViewOfFile.restype = ctypes.c_void_p
 k32.MapViewOfFile.argtypes = [wt.HANDLE, wt.DWORD, wt.DWORD, wt.DWORD, ctypes.c_size_t]
 
 MAGIC = 0x43724152
-VERSION = 4
+VERSION = 5
 SLOTS = 16
 FLDS = ["magic", "version", "paused", "steps", "frames_ran", "current_frame", "unused", "match_id",
         "seed", "start_frame", "in_match", "cmd_write", "cmd_done", "cmd_err"]
-# 每槽 14×long + type_id[64] + type_ini_name[24] + error[64] = 208 B（ctrl v4；R4 归属 + R6 类型身份）
-SLOT_BODY = "llllllllllllll64s24s64s"
+# 每槽 16×long + type_id[64] + type_ini_name[24] + error[64] = 216 B（ctrl v5；
+# R4 归属 + R6 类型身份 + R11 deploy 后置状态）
+SLOT_BODY = "llllllllllllllll64s24s64s"
 SLOT_FMT = "<" + SLOT_BODY
 SLOT_SIZE = struct.calcsize(SLOT_FMT)
 SLOT_FIELDS = ["seq", "opcode", "entity_id", "p1", "p2", "req_lo", "req_hi", "type_hash",
                "status", "done_frame", "fault", "pre_state", "pre_reason", "type_ini_id",
+               "post_state", "post_entity_id",
                "type_id", "type_ini_name", "error"]
 FMT = ("<II" + "l" * (len(FLDS) - 2) + "l" * (SLOTS * 5) + SLOT_BODY * SLOTS + "lll")
 SIZE = struct.calcsize(FMT)
@@ -55,6 +56,9 @@ OPCODES = {
     "move": 1, "attack": 2, "stop": 3, "deploy": 4, "produce": 5, "place": 6,
     # canplace：启动"这格能不能放这个建筑"的原生判定扫描（结果在 obs 的 place 段）
     "canplace": 7,
+    # canmove（v13）：MapClass::CoordinatesLegal(CellStruct)；p1/p2 = 格 x,y。
+    # 1 = legal，-4 = target cell invalid；纯查询、无副作用。
+    "canmove": 25,
     # canbuild：给定类型的建造可用性（v9；p1 = 类型 hash（0 = 全表），p2 = 房号）。
     #   定向查询当场给出三态：pre_state 1 可造 / 0 不可造 / -1 暂不可造 / 9 未知，pre_reason 给原因
     "canbuild": 8,
@@ -70,12 +74,19 @@ OPCODES = {
     # 内部调 SidebarClass::Activate(control)，control = 202 + row*2 + col。
     # p1 = cameo 页内序号（0..74），p2 = 房号（-1 = 本机玩家）。
     "clickcameo": 12,
-    # beginprod2（v11）：**无鼠标操作**的原生生产。Primary_For* + DemandProduction + StartProduction。
+    # beginprod2（v11，旧旁路）：手工 FactoryClass + DemandProduction；不扣钱/不计时，仅对照。
     "beginprod2": 14,
+    # beginprod3（v12）：直接调用 HouseClass::BeginProduction(0x4FA350) = 原版侧栏点击最终入口。
+    # 不创建 FactoryClass、不手工推进度；由引擎扣钱/计时/排队。p1 = 类型 hash，p2 = 房号。
+    "beginprod3": 24,
     # cameodump（v11）：dump 侧栏 cameo 的 SelectClass 对象与虚表，用于找「被点击」那个虚函数。
     "cameodump": 15,
     # cameoact（v11）：直接调用 cameo 的 Action() 虚函数 = 等价点击，但完全不碰鼠标。
     "cameoact": 16,
+    # swfire2：PreClick 超武两段式；p1/p2 = 起点格，unit = 终点格打包 (y<<16)|x，type_name = 超武名。
+    "swfire2": 22,
+    # swcharge：测试/训练辅助，把指定超武直接设为 ready（不耗时间等充能）。
+    "swcharge": 23,
 }
 STATUS_TEXT = {
     0: "pending", 1: "accepted", -1: "control is disabled", -2: "unsupported game mode",
@@ -107,7 +118,7 @@ STATUS_FAULT = {
     -4: (1, True),    # target cell invalid        —— 模型给了越界格
     -5: (1, True),    # action invalid             —— opcode 不存在
     -6: (1, True),    # target not found/visible   —— 模型指了不存在/不可见的目标
-    -7: (1, True),    # unit cannot perform        —— 模型让不该做的单位做该动作
+    -7: (2, False),   # unit cannot perform        —— 引擎任务状态机拒绝；与 DLL FaultFromStatus 对齐
     -21: (1, True),   # type not found             —— 模型给了不存在的类型名
     -22: (1, True),   # house not found            —— 模型给了不存在的房号
     -23: (2, False),  # no factory for this type   —— 引擎侧状态（还没造出对应工厂）
@@ -121,7 +132,7 @@ STATUS_FAULT = {
     -31: (2, False),  # map changed during scan    —— 引擎换图，时序
     -32: (1, True),   # invalid mission index      —— 模型给了越界 mission
     -33: (3, False),  # build query disabled       —— 桥配置
-    -34: (3, False),  # catalog changed during scan—— 换局时序
+    -34: (2, False),  # catalog changed during scan—— 换局时序；与 DLL FaultFromStatus 对齐
     -35: (3, False),  # build scan could not start —— 桥配置/资源
     -36: (1, True),   # no such superweapon        —— 模型给了该房没有的超武
     -37: (2, False),  # superweapon not ready      —— 引擎侧状态（没充能/被挂起/迷雾闸）
@@ -139,6 +150,8 @@ FAULT_TEXT = {0: "none", 1: "request/model", 2: "engine", 3: "harness/config",
               4: "precheck-mismatch (trainer-side legality model off)"}
 # 前置谓词/查询答案（pre_state）
 PRE_TEXT = {-9: "not_checked", 1: "yes", 0: "no", -1: "temporarily_no", 9: "unknown"}
+# deploy 后置状态（post_state；v5 / R11）
+POST_TEXT = {-1: "not_applicable", 0: "no_effect", 1: "deployed", 2: "pending"}
 # 建造查询原因（pre_reason，与 obs 建造段的 build_reason 同码）
 BUILD_REASON_TEXT = {0: "none", 1: "no_producer_building", 2: "insufficient_funds",
                      3: "at_build_limit_or_temporarily_unbuildable",
@@ -212,13 +225,14 @@ SLOT_ELEMS = len(SLOT_FIELDS)      # 每槽在 unpack 元组里占的元素数�
 
 
 def _slot_from_tuple(f) -> dict:
-    d = {k: int(f[i]) for i, k in enumerate(SLOT_FIELDS[:14])}
-    d["type_id"] = f[14].split(b"\0", 1)[0].decode("latin1", "replace")
-    d["type_ini_name"] = f[15].split(b"\0", 1)[0].decode("latin1", "replace")
-    d["error"] = f[16].split(b"\0", 1)[0].decode("latin1", "replace")
+    d = {k: int(f[i]) for i, k in enumerate(SLOT_FIELDS[:16])}
+    d["type_id"] = f[16].split(b"\0", 1)[0].decode("latin1", "replace")
+    d["type_ini_name"] = f[17].split(b"\0", 1)[0].decode("latin1", "replace")
+    d["error"] = f[18].split(b"\0", 1)[0].decode("latin1", "replace")
     d["status_text"] = STATUS_TEXT.get(d["status"], "?")
     d["fault_text"] = FAULT_TEXT.get(d["fault"], "?")
     d["pre_text"] = PRE_TEXT.get(d["pre_state"], "?")
+    d["post_text"] = POST_TEXT.get(d["post_state"], "?")
     if d["pre_reason"]:
         d["pre_reason_text"] = BUILD_REASON_TEXT.get(d["pre_reason"], "?")
     return d
@@ -246,7 +260,7 @@ def write_slot(p, idx: int, legacy5: list, slot: dict) -> None:
     ctypes.memmove(p + p_leg, struct.pack("<5l", *legacy5), 20)
     blob = struct.pack(SLOT_FMT,
                        slot["seq"], slot["opcode"], slot["entity_id"], slot["p1"], slot["p2"],
-                       slot["req_lo"], slot["req_hi"], slot["type_hash"], 0, 0, 0, 0, 0, 0,
+                       slot["req_lo"], slot["req_hi"], slot["type_hash"], 0, 0, 0, 0, 0, 0, 0, 0,
                        slot.get("type_id", "").encode("latin1")[:63].ljust(64, b"\0"),
                        slot.get("type_ini_name", "").encode("latin1")[:23].ljust(24, b"\0"),
                        b"\0" * 64)
@@ -263,7 +277,9 @@ def _result_fields(s: dict) -> dict:
     out = {"status": s["status"], "status_text": s["status_text"],
            "fault": s["fault"], "fault_text": s["fault_text"],
            "pre_state": s["pre_state"], "pre_text": s["pre_text"],
-           "pre_reason": s["pre_reason"], "error": s["error"], "done_frame": s["done_frame"]}
+           "pre_reason": s["pre_reason"], "error": s["error"], "done_frame": s["done_frame"],
+           "post_state": s["post_state"], "post_text": s["post_text"],
+           "post_entity_id": s["post_entity_id"]}
     if s["pre_reason"]:
         out["pre_reason_text"] = s.get("pre_reason_text", "?")
     if s["type_ini_id"] >= 0:
@@ -294,15 +310,26 @@ def send(p, cmd, unit=0, target=0, cell=(0, 0), type_name="", house=-1, req="", 
         return {"error": "未知命令: %s" % cmd}
     p1 = p2 = 0
     type_id = ""
-    if cmd in ("cameoact", "cameodump"):
-        # cameo 命令：p1 = tab 序号，p2 = tab 内 cameo 序号；不需要执行者实体。
+    if cmd == "cameoact":
+        # **按类型名**定位 cameo（NEKO 的 by-type 语义）：p1 = 类型名 Fnv1a 哈希。
+        # 不带类型名时才退回 p1/p2 当索引用（诊断用）。
+        if type_name:
+            p1 = signed32(fnv1a(type_name))
+            p2 = 0
+        else:
+            p1 = int(raw_p1) if raw_p1 is not None else 0
+            p2 = int(raw_p2) if raw_p2 is not None else 0
+    elif cmd == "cameodump":
         p1 = int(raw_p1) if raw_p1 is not None else 0
         p2 = int(raw_p2) if raw_p2 is not None else 0
     elif cmd == "move":
         p1, p2 = cell
+    elif cmd == "canmove":
+        # 纯坐标查询：p1/p2 = x,y；native 调 MapClass::CoordinatesLegal。
+        p1, p2 = int(cell[0]), int(cell[1])
     elif cmd == "attack":
         p1 = target
-    elif cmd in ("produce", "beginprod", "beginprod2"):
+    elif cmd in ("produce", "beginprod", "beginprod2", "beginprod3"):
         if not type_name:
             return {"error": "%s 需要 type_name" % cmd}
         p1 = signed32(fnv1a(type_name))
@@ -333,11 +360,17 @@ def send(p, cmd, unit=0, target=0, cell=(0, 0), type_name="", house=-1, req="", 
         if not type_name:
             return {"error": "swfire 需要 --type（超武名，例如 \"Iron Curtain\"）"}
         type_id = type_name
-    elif cmd == "swfire":
-        # 超武开火（opcode 10）：entity_id = 房号、type_hash = 超武名 hash、p1/p2 = 目标格
+    elif cmd == "swfire2":
+        # PreClick 两段式（opcode 22）：p1/p2 = 起点格；unit = 终点格打包 (y<<16)|x；
+        # type_hash = 超武名 hash（本机玩家专用）。
         if not type_name:
-            return {"error": "swfire 需要 type_name（超武名，例如 Iron Curtain）"}
+            return {"error": "swfire2 需要 type_name（超武名，例如 Chrono Sphere）"}
         p1, p2 = int(cell[0]), int(cell[1])
+        type_id = type_name
+    elif cmd == "swcharge":
+        if not type_name:
+            return {"error": "swcharge 需要 type_name（超武名）"}
+        p2 = house
         type_id = type_name
     elif cmd == "raw":
         # raw：允许直接给 p1/p2（排查/演练全部 opcode 与错误码用，例如 mission 下标越界 → -32）

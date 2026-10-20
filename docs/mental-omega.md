@@ -7,6 +7,10 @@
 - **单实例：已完全达成** —— 走你们既有的 `VOLKNET-MO-Launch` 计划任务，游戏进对局、**窗口全隐藏、全程静音、战场绘制已跳过**，我们的观测通道在非提升会话里也能读到。
 - **多实例：机制已就绪，差一次提权注册** —— 计划任务默认 `MultipleInstances=IgnoreNew`（第二次启动会被丢弃），且 MO 的 `gamemd.exe`/`Syringe.exe` 带 `RUNASADMIN`（非提升启动会停在"无法启始，请重新安装。"，实测 `frame` 恒为 0）。所以多实例 = **每实例一个克隆目录 + 每实例一个任务**。
 
+> **2026-10-20 更新**：`E:\Mental Omega\yr_hook.dll` 已从旧版（196,096 B / hash `C1893026…`，obs v8/ctrl v3）更新为当前构建（233,472 B / hash `2B58FD44…`，obs v11/ctrl v5）。
+> 本次运行日志已确认 `ctrl v5`、`obs layout v11`、`match: begin`，`Bridge` 读和 `stop` 写均可工作；无科技 `beginprod3("GACSPH")` 返回 `-24`。旧 DLL/配置/日志备份在 `_yr_hook_backup_20261019_080537`。
+> MO 的 CopyProtect 两处签名失配与 spawn 调用点 FAIL 仍存在（前者是 MO 构建差异，后者是 cncnet5 抢开局，均为已知预期）；不影响本次加载和观测。
+
 ## 1. 接入你们通道时改动的三处（只新增，不动任何原有文件）
 
 放在 `E:\Mental Omega\`：
@@ -127,6 +131,7 @@ Start-ScheduledTask -TaskName 'VOLKNET-MO-Launch-02'     # 克隆 02
 
 ## 5. 已知限制与下一步
 
+- **侧栏 `BuildType` 字段在 MO 上不可用（2026-10-19）**：当前 hook 的 `cameodump` 在 MO 上 `CameoCount` 为 4/5/4，但所有 cameo 的 `ItemType/ItemIndex` 都是 0；`cameoact("GAPILE")` 返回 `-24`，日志 `type hash ... not found in sidebar`。这是 **MO/Ares 的 SidebarClass/CameoDataStruct 布局与 stock YR 的 `BuildType` 不一致**，不是调用方算错。生产请用 `Bridge.resolve_type()` + `build()`/`beginprod3()`：类型身份来自 obs 类型目录 + 引擎 `WhatAmI`/`BuildCat`，不依赖侧栏字段。`beginprod3` 先 `CanBuild` 预检，再调引擎 `HouseClass::BeginProduction`，由引擎扣钱/计时/排队；`place` 在 MO 上已验证正常。`beginprod2` 仅是旧的手工工厂旁路，不扣钱/不计时。
 - **提升是硬要求**（两种失败形态都实测过）：在克隆目录里非提升启动，游戏能起但停在"无法启始，请重新安装。"（`frame` 恒 0）；在活目录 `E:\Mental Omega` 里非提升启动，连 `Syringe.exe` 都起不来（进程根本不出现，活目录里由提升进程创建的文件非提升写不进）。这正是你们用计划任务的原因。我们的钩子对此无影响——它只是把对话框也隐藏并记进日志。
 - **命令通道的权限方向**：训练侧若要往提升实例**写**（暂停/按步/下令），写侧要以相同完整性运行（同步提升的计划任务或提权会话）；只读观测不需要。
 - **打开局子的两种方式**：目前 MO 的开局继承 `spawn.ini` 的内容（你们客户端写的那份）。要脚本化设对局参数，改 `spawn.ini` 的 `[Settings]` 即可——但**必须保留客户端那套遭遇战模式键**，否则 Phobos 会崩（见 §6.1）。

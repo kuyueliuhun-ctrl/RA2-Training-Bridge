@@ -51,6 +51,8 @@
 
 // ---- 窗口控制：启动阶段隐藏、进局显示（只按本进程 PID 找窗口，不依赖窗口标题）------------
 namespace { void LogFmt(char const* fmt, ...); void FlushLog(); }
+static int AresCameoReport(unsigned* addr, int counts[4], int* i1, int* t1, int* v1, unsigned* cf1);
+static void RequestSidebarRepaint();
 namespace {
 struct FindWndCtx { DWORD pid; HWND titled; HWND any; };
 BOOL CALLBACK FindWndProc(HWND h, LPARAM lp)
@@ -481,6 +483,10 @@ static bool WritableByteAt(unsigned va)
         return false;
     if (mbi.State != MEM_COMMIT)
         return false;
+    // 关键：guard page 也是 MEM_COMMIT + 可写保护位，但访问会抛 STATUS_GUARD_PAGE_VIOLATION。
+    // 2026-10-19 实测：MuteAll 在 0xA8EC74 命中 guard page，进程直接死（0x80000001 @ yr_hook+0x973D）。
+    if (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS))
+        return false;
     DWORD const w = PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
     return (mbi.Protect & w) != 0;
 }
@@ -563,6 +569,11 @@ struct CtrlSlot
     // ---- v4（需求 R6：类型名完整性）----
     // 一个类型在命令回执里有四份可对账的标识：显示名（完整或长度自证）、hash、INI 段名、类别内下标。
     long type_ini_id;      // 类别内下标（INI 列表次序；-1 = 不知道）
+    // ---- v5（需求 R11）：deploy 的后置状态（其他 opcode 恒 -1）----
+    // post_state：-1 = 不适用（非 deploy） / 0 = 没有产生部署产物 / 1 = 已确认产生部署产物 /
+    //             2 = 已受理但当前帧还看不到产物（部署动画/延迟，训练侧应继续观测）
+    long post_state;
+    long post_entity_id;   // post_state=1 时：新建筑实体 id（0 = 没找到 / 不适用）
     char type_id[64];      // 显示名（Type->Name，与 obs 类型目录同口径）
     char type_ini_name[24]; // INI 段名（Type->ID，如 "GAPOWR"）
     char error[64];        // DLL 回填：错误文本（空 = 接受）
@@ -571,7 +582,7 @@ struct CtrlSlot
 struct CtrlBlock
 {
     unsigned int magic;         // 'RArC'
-    unsigned int version;       // 3
+    unsigned int version;       // 5
     volatile long paused;       // 1 = 暂停（跳过帧体）
     volatile long steps;        // 还需执行的帧数
     volatile long framesRan;    // 已执行帧数（帧尾自增）
@@ -610,6 +621,11 @@ static const long kPre_No      = 0;    // 前置判定：不可以（引擎 0 = 
 static const long kPre_Yes     = 1;    // 前置判定：可以（引擎 1 = Buildable）
 static const long kPre_Temp    = -1;   // 前置判定：暂不可以（引擎 -1 = TemporarilyUnbuildable）
 static const long kPre_Unknown = 9;    // 未知（如全表查询尚未扫到该类型）
+// v5（R11）：deploy 后置状态
+static const long kPost_None    = -1;   // 不适用（非 deploy）
+static const long kPost_No      = 0;    // 没有产生部署产物
+static const long kPost_Yes     = 1;    // 已确认产生部署产物（post_entity_id 给出新建筑 id）
+static const long kPost_Pending = 2;    // 已受理，但当前帧还看不到产物（部署动画/延迟）
 char g_ctrlName[128] = {0};
 
 unsigned int Fnv1a(char const* s)
@@ -650,12 +666,12 @@ void EnsureCtrl()
         return;
     }
     g_ctrl = reinterpret_cast<CtrlBlock*>(p);
-    if (g_ctrl->magic != kCtrlMagic || g_ctrl->version != 4) {
+    if (g_ctrl->magic != kCtrlMagic || g_ctrl->version != 5) {
         memset(g_ctrl, 0, sizeof(CtrlBlock));
         g_ctrl->magic = kCtrlMagic;
-        g_ctrl->version = 4;   // v4：槽内加 fault/pre_state/pre_reason/type_ini_id + type_id 加宽到 48（R4/R6）
+        g_ctrl->version = 5;   // v5：v4 + post_state/post_entity_id（R11 deploy 后置状态）
     }
-    LogFmt("ctrl: shared memory '%s' ready (v4, sizeof=%u, slot=%u, legacy_off=%u, slots_off=%u, paused=%ld steps=%ld)",
+    LogFmt("ctrl: shared memory '%s' ready (v5, sizeof=%u, slot=%u, legacy_off=%u, slots_off=%u, paused=%ld steps=%ld)",
            g_ctrlName, (unsigned)sizeof(CtrlBlock), (unsigned)sizeof(CtrlSlot),
            (unsigned)((char*)g_ctrl->legacy - (char*)g_ctrl), (unsigned)((char*)g_ctrl->slots - (char*)g_ctrl),
            g_ctrl->paused, g_ctrl->steps);
@@ -715,7 +731,7 @@ struct ObsHouse
 struct ObsEntity
 {
     long id;          // 局内稳定 ID（本 DLL 分配；重开后作废）
-    long whatami;     // AbstractType（0=Unit 1=Infantry 2=Building 6=Aircraft …）
+    long whatami;     // AbstractType（1=Unit 2=Aircraft 6=Building 15=Infantry …；不是 0/1/2 旧表）
     long type_index;  // 类型注册表索引
     long house;       // 所属房号（本机玩家 = player_index）
     long x, y, z;     // 世界坐标（lepton；256 lepton = 1 格）
@@ -736,6 +752,12 @@ struct ObsEntity
     long cargo;             // 当前载货量 = StorageClass::GetTotalValue()，**价值口径**（0 = 空/不适用）
     long cargo_cap;         // 载货上限，**价值口径** = Storage x TiberiumClass::Value（与 cargo 同量纲）
     long cargo_units_cap;   // 载货上限的**数量口径**（TechnoTypeClass::Storage 原值，如采矿车 20）
+    // ---- v11（R10/R12）：身份代次与满血量 ----
+    // unique_id：引擎 AbstractClass::UniqueID（ScenarioClass 单调分配；同一地址被新对象复用时必然变化）。
+    // 训练侧身份键 = (id, unique_id)；id 本身也做了“不复用”处理（见 EntityIdFor）。
+    long unique_id;
+    // max_health：类型满血量 = ObjectTypeClass::Strength（-1 = 该实体没有类型对象，未知）。
+    long max_health;
 };
 
 // ---- 生产队列 / 支援技能（v7）----------------------------------------------------------
@@ -928,6 +950,20 @@ struct ObsBlock
     // 取值：0 Campaign / 3 LAN / 4 Internet / 5 Skirmish；**-1 = 读不到**（引擎未就绪）。
     // 训练侧不该猜：-1 表示现在没有权威来源，与 0 = 战役 是两件事。
     volatile long mode;
+    // ---- v11（R13）：断电累计计数 ----
+    // 训练侧按决策采样时，两次采样之间的断电会漏掉；这里给“本局累计断电帧数”的单调计数，
+    // 读侧两次决策各取一次、相减就是这段时间内真实的断电帧数（不受采样频率影响）。
+    // 口径：HouseClass::PowerDrain > PowerOutput 即为断电；相等不算断。
+    volatile long power_low_frames;     // 本局累计断电帧数（单调 +1）
+    volatile long power_low_streak;     // 当前连续断电帧数（恢复供电即归 0）
+    volatile long power_low_last_frame; // 最近一次断电的帧号（-1 = 本局还没断过）
+    // ---- v11（R9）：格坐标边界（引擎 MapClass::MapCoordBounds，单位=格，闭区间）----
+    // 与 MapRect（等距场景矩形，单位=像素）不是同一坐标系；训练侧做 move/hunt 候选边界时用这组。
+    volatile long map_min_x;
+    volatile long map_min_y;
+    volatile long map_max_x;
+    volatile long map_max_y;
+    volatile long map_bounds_valid;    // 1 = 上面四个值有效；0 = 引擎还没给出（不要当 0,0,0,0）
     ObsTypeEntry types[kObsTypeCap];      // 类型目录（kind 1=建筑 2=载具 3=步兵 4=空军）
     volatile long obs_house_count;
     ObsHouse obs_houses[8];      // 逐房经济（受控玩家可多于一房）
@@ -1059,6 +1095,10 @@ static int g_obsFilter = 0;   // 1 = 只给"本机玩家可见"信息；0 = 全�
 // Obs（v9 / 需求 R5）：1 = 建并写主观测段（默认）；0 = **不建主段**，只写极小存活段。
 // 用途：省内存（主段 2.7 MB）与每帧写量；也是"主段失效时仍能判断游戏是否在推进"的实际用法。
 static int g_obsEnabled = 1;
+// v11（R13）：断电累计计数（本局内单调）。BeginMatch 清零；只统计 in_match 的帧。
+static long g_powerLowFrames = 0;
+static long g_powerLowStreak = 0;
+static long g_powerLowLastFrame = -1;
 
 void EnsureObs()
 {
@@ -1086,15 +1126,15 @@ void EnsureObs()
         return;
     }
     g_obs = reinterpret_cast<ObsBlock*>(p);
-    if (g_obs->magic != kObsMagic || g_obs->version != 10) {
-        // version 也要查：同名的旧块（v8 及更早）布局不同，必须整块重置——否则读侧会按新偏移误读旧数据
+    if (g_obs->magic != kObsMagic || g_obs->version != 11) {
+        // version 也要查：同名的旧块（v10 及更早）布局不同，必须整块重置——否则读侧会按新偏移误读旧数据
         memset(g_obs, 0, sizeof(ObsBlock));
         g_obs->magic = kObsMagic;
-        g_obs->version = 10;         // v10：v9 + 模式(R7) + 矿格储量/货量(R8)
+        g_obs->version = 11;         // v11：v10 + 侧栏(R1) + 格边界(R9) + 代次/满血(R10/R12) + 断电累计(R13)
     }
     g_obs->obs_filter = g_obsFilter ? 1 : 0;
     g_obs->max_entities = kObsEntityCap;
-    LogFmt("obs: shared memory '%s' ready (layout v10, sizeof=%u, typeEntry=%u, typeCap=%ld, entityCap=%ld, maxEntities=%d, terrCap=%ld, prodCap=%ld, superCap=%ld, placeCap=%ld, buildCap=%ld, oreCap=%ld)",
+    LogFmt("obs: shared memory '%s' ready (layout v11, sizeof=%u, typeEntry=%u, typeCap=%ld, entityCap=%ld, maxEntities=%d, terrCap=%ld, prodCap=%ld, superCap=%ld, placeCap=%ld, buildCap=%ld, oreCap=%ld)",
            name, (unsigned)sizeof(ObsBlock), (unsigned)sizeof(ObsTypeEntry), kObsTypeCap, kObsEntityCap,
            g_obsMaxEntities, kObsTerrMax, kObsProdCap, kObsSuperCap, kObsPlaceMax, kObsBuildMax, kObsOreMax);
 }
@@ -1107,6 +1147,9 @@ static const int kEntIdCap    = 65536;   // 每局最多分配这么多 id（超
 void* g_entHashPtr[kEntHashSize] = {nullptr};
 long  g_entHashId[kEntHashSize] = {0};
 void* g_entPtrById[kEntIdCap] = {nullptr};
+unsigned long g_entUidById[kEntIdCap] = {0};   // v11（R10）：每个 id 对应的引擎 UniqueID
+long  g_entSeenFrame[kEntIdCap] = {0};         // v11（R10）：最近一次在实体表里看到的帧
+long  g_obsSeenFrame = -1;                     // 当前/最近一次 WriteObs 的帧（-1 = 还没写过）
 int   g_entUsed = 0;
 long  g_nextEntityId = 1;
 long  g_entMatchId = -1;
@@ -1124,6 +1167,9 @@ void ResetEntityTable()
     memset(g_entHashPtr, 0, sizeof(g_entHashPtr));
     memset(g_entHashId, 0, sizeof(g_entHashId));
     memset(g_entPtrById, 0, sizeof(g_entPtrById));
+    memset(g_entUidById, 0, sizeof(g_entUidById));
+    memset(g_entSeenFrame, 0, sizeof(g_entSeenFrame));
+    g_obsSeenFrame = -1;
     g_entUsed = 0;
     g_nextEntityId = 1;
 }
@@ -1132,11 +1178,32 @@ long EntityIdFor(void* ptr)
 {
     if (!ptr)
         return 0;
+    // v11（R10）：引擎的 AbstractClass::UniqueID 是 ScenarioClass 单调分配的。
+    // 指针地址会被复用，但 UniqueID 不会；同地址不同 UniqueID ⇒ 这是新对象，必须换新 id。
+    unsigned long const uid = reinterpret_cast<AbstractClass*>(ptr)->UniqueID;
     unsigned int const b = EntBucket(ptr);
     for (unsigned int i = 0; i < (unsigned int)kEntHashSize; ++i) {
         unsigned int const idx = (b + i) & (unsigned int)(kEntHashSize - 1);
-        if (g_entHashPtr[idx] == ptr)
-            return g_entHashId[idx];
+        if (g_entHashPtr[idx] == ptr) {
+            long const id = g_entHashId[idx];
+            if (g_entUidById[id] == uid) {
+                // 指针表可能被“两帧没看到”的清理置空；只要对象还活着就恢复。
+                g_entPtrById[id] = ptr;
+                g_entSeenFrame[id] = g_obsSeenFrame;
+                return id;
+            }
+            // 同一地址已换成新对象：旧 id 立即作废（EntityPtrFor 返回空），分配新 id。
+            // 旧 id 不复用；训练侧看到的是“旧 id 消失 + 新 id 出现”，不是“同一 id 变了类型”。
+            g_entPtrById[id] = nullptr;
+            if (g_nextEntityId >= kEntIdCap)
+                return 0;
+            long const newId = g_nextEntityId++;
+            g_entHashId[idx] = newId;
+            g_entPtrById[newId] = ptr;
+            g_entUidById[newId] = uid;
+            g_entSeenFrame[newId] = g_obsSeenFrame;
+            return newId;
+        }
         if (!g_entHashPtr[idx])
             break;                       // 空桶：未登记
     }
@@ -1148,6 +1215,8 @@ long EntityIdFor(void* ptr)
             g_entHashPtr[idx] = ptr;
             g_entHashId[idx] = g_nextEntityId;
             g_entPtrById[g_nextEntityId] = ptr;
+            g_entUidById[g_nextEntityId] = uid;
+            g_entSeenFrame[g_nextEntityId] = g_obsSeenFrame;
             ++g_nextEntityId;
             ++g_entUsed;
             return g_entHashId[idx];
@@ -1159,6 +1228,10 @@ long EntityIdFor(void* ptr)
 void* EntityPtrFor(long id)
 {
     if (id <= 0 || id >= kEntIdCap)
+        return nullptr;
+    // v11（R10）：id 只在“最近两帧仍出现在实体表里”时有效。对象销毁后不再被 WriteObs
+    // 标记 seen，2 帧后这里返回空，避免命令打到已释放的内存；同一地址换对象另有 UniqueID 检查。
+    if (g_obsSeenFrame >= 0 && g_entSeenFrame[id] + 2 < g_obsSeenFrame)
         return nullptr;
     return g_entPtrById[id];
 }
@@ -1693,7 +1766,17 @@ static void SwFireTestTick()
 // 目的：拿到引擎真实调用时的参数形态，之后我们照同样的形态调用，而不是自己拼装工厂。
 // 做法：入口 5 字节改成 jmp 到 thunk；thunk 先记录 ecx/[esp+4]/[esp+8]，
 //       再原样执行被覆盖的两条指令（8B 44 24 08 / 53）并跳回 0x43B745。
+static volatile long g_autoUnlimbo = 0;
 static volatile long g_setFactoryHits = 0;
+static volatile long g_suspendCalls = 0;
+static volatile long g_setObjectCalls = 0;
+static volatile long g_completedCalls = 0;
+static volatile long g_drawCalls = 0;
+static volatile long g_suspendManual = 0;
+static volatile long g_unsuspendCalls = 0;
+static volatile long g_startProdCalls = 0;
+static volatile long g_suspendCaller = 0;
+static volatile long g_suspendLastFrame = -1;
 static void __cdecl SetFactoryProbe_Log(void* thisPtr, void* a1, void* a2)
 {
     if (g_setFactoryHits < 40) {
@@ -2544,6 +2627,7 @@ struct PlaceQuery
     long reqLo = 0, reqHi = 0;
     long w = 0, h = 0, ox = 0, oy = 0;
     bool truncated = false;
+    bool fromBounds = false;      // true = 用 MapCoordBounds；false = 旧 MapRect
     bool active = false;
     DWORD startTick = 0;
 };
@@ -2582,10 +2666,23 @@ static bool PlaceStart(BuildingTypeClass* pType, HouseClass* pHouse, long reqLo,
 {
     if (!g_obs || !g_placeScan)
         return false;
-    RectangleStruct const& r = MapClass::Instance.MapRect;
-    int const w = r.Width, h = r.Height;
+    // v11（R9）：放置查询原来拿 MapRect（等距场景矩形，单位=像素）当格阵，只有 61×65；
+    // 大地图上 x>60 / y>64 的格根本扫不到。改用 MapCoordBounds（格，闭区间）；
+    // 它无效时再退回 MapRect，保持旧行为。
+    LTRBStruct const& cb = MapClass::Instance.MapCoordBounds;
+    long ox = 0, oy = 0, w = 0, h = 0;
+    bool const boundsOk = cb.Left >= 0 && cb.Top >= 0 && cb.Left <= cb.Right && cb.Top <= cb.Bottom
+                          && cb.Right < 512 && cb.Bottom < 512;
+    if (boundsOk) {
+        ox = cb.Left; oy = cb.Top;
+        w = (long)cb.Right - cb.Left + 1;
+        h = (long)cb.Bottom - cb.Top + 1;
+    } else {
+        RectangleStruct const& r = MapClass::Instance.MapRect;
+        ox = r.X; oy = r.Y; w = r.Width; h = r.Height;
+    }
     if (w <= 0 || h <= 0) {
-        PlaceAbort(-30, "map rect invalid");
+        PlaceAbort(-30, "map bounds invalid");
         return false;
     }
     long const cells = (long)w * (long)h;
@@ -2593,7 +2690,8 @@ static bool PlaceStart(BuildingTypeClass* pType, HouseClass* pHouse, long reqLo,
     g_place.house = pHouse;
     g_place.houseIdx = (long)pHouse->ArrayIndex;
     g_place.typeHash = (long)Fnv1a(pType->Name);
-    g_place.w = w; g_place.h = h; g_place.ox = r.X; g_place.oy = r.Y;
+    g_place.w = w; g_place.h = h; g_place.ox = ox; g_place.oy = oy;
+    g_place.fromBounds = boundsOk;
     g_place.total = (cells <= kObsPlaceMax) ? cells : kObsPlaceMax;
     g_place.truncated = (cells > kObsPlaceMax);
     g_place.scanned = 0;
@@ -2614,8 +2712,8 @@ static bool PlaceStart(BuildingTypeClass* pType, HouseClass* pHouse, long reqLo,
     g_obs->place_ok = 0;
     g_obs->place_width = w;
     g_obs->place_height = h;
-    g_obs->place_origin_x = r.X;
-    g_obs->place_origin_y = r.Y;
+    g_obs->place_origin_x = ox;
+    g_obs->place_origin_y = oy;
     g_obs->place_req_lo = reqLo;
     g_obs->place_req_hi = reqHi;
     g_obs->place_flags = g_place.truncated ? 1 : 0;
@@ -2636,8 +2734,18 @@ static void PlaceTick()
         PlaceAbort(-22, "type/house gone");
         return;
     }
-    RectangleStruct const& r = MapClass::Instance.MapRect;
-    if (r.Width != g_place.w || r.Height != g_place.h || r.X != g_place.ox || r.Y != g_place.oy) {
+    bool mapChanged = false;
+    if (g_place.fromBounds) {
+        LTRBStruct const& cb = MapClass::Instance.MapCoordBounds;
+        mapChanged = cb.Left != g_place.ox || cb.Top != g_place.oy
+                     || (long)cb.Right - cb.Left + 1 != g_place.w
+                     || (long)cb.Bottom - cb.Top + 1 != g_place.h;
+    } else {
+        RectangleStruct const& r = MapClass::Instance.MapRect;
+        mapChanged = r.Width != g_place.w || r.Height != g_place.h
+                     || r.X != g_place.ox || r.Y != g_place.oy;
+    }
+    if (mapChanged) {
         PlaceAbort(-31, "map changed during scan");
         return;
     }
@@ -3037,6 +3145,9 @@ static void BeginMatch(char const* why)
     PlaceReset("new match");   // v8：换局作废上一次放置查询结果
     BuildReset("new match");   // v9：换局作废上一次建造可用性查询结果
     OreReset("new match");     // v10：换局作废矿格扫描（R8）
+    g_powerLowFrames = 0;      // v11：换局清零断电累计（R13）
+    g_powerLowStreak = 0;
+    g_powerLowLastFrame = -1;
     g_liveEverMatch = 1;
     if (g_liveForce < 0 && g_live)
         LiveTick(false, "match begin");   // R2：进局这个状态变化立刻反映到存活段
@@ -3147,6 +3258,7 @@ void WriteObs()
     g_obs->seq += 1;                         // 变奇：开始写（seqlock：奇 = 写入中，偶 = 稳定）
 
     g_obs->frame = *reinterpret_cast<volatile long*>(0xA8ED84u);
+    g_obsSeenFrame = g_obs->frame;
     g_obs->match_id = g_ctrl ? g_ctrl->matchId : 0;
     g_obs->seed = Game::Seed;
     g_obs->in_match = g_ctrl ? g_ctrl->inMatch : 0;
@@ -3164,6 +3276,34 @@ void WriteObs()
         g_obs->defeated = me->Defeated ? 1 : 0;
     }
     g_obs->houses = HouseClass::Array.Count;
+
+    // v11（R13）：断电累计。按“引擎帧”累计，训练侧两次决策各取一次再相减即可，
+    // 不再依赖“采样恰好落在断电帧”这种碰运气口径。相等不算断电（和 Phobos 的 !HasPower 同口径）。
+    if (me && g_obs->in_match) {
+        if (me->PowerDrain > me->PowerOutput) {
+            ++g_powerLowFrames;
+            ++g_powerLowStreak;
+            g_powerLowLastFrame = g_obs->frame;
+        } else {
+            g_powerLowStreak = 0;
+        }
+    }
+    g_obs->power_low_frames = g_powerLowFrames;
+    g_obs->power_low_streak = g_powerLowStreak;
+    g_obs->power_low_last_frame = g_powerLowLastFrame;
+
+    // v11（R9）：格坐标边界 = MapClass::MapCoordBounds（LTRB，单位=格，闭区间）。
+    // 它和 MapRect（场景矩形，单位=像素）不是同一坐标系；只有 valid=1 时训练侧才可用来做候选边界。
+    {
+        LTRBStruct const& b = MapClass::Instance.MapCoordBounds;
+        g_obs->map_min_x = b.Left;
+        g_obs->map_min_y = b.Top;
+        g_obs->map_max_x = b.Right;
+        g_obs->map_max_y = b.Bottom;
+        g_obs->map_bounds_valid = (b.Left <= b.Right && b.Top <= b.Bottom
+                                   && b.Left >= 0 && b.Top >= 0
+                                   && b.Right < 512 && b.Bottom < 512) ? 1 : 0;
+    }
 
     {   // 诊断：工厂对象数量变化（用于判断原版在什么时机创建 FactoryClass）
         static long lastFC = -1;
@@ -3316,6 +3456,8 @@ void WriteObs()
         e.mission = (long)pT->GetCurrentMission();   // v5：Mission 枚举（原来是 0 占位）
         e.is_building = (pT->WhatAmI() == AbstractType::Building) ? 1 : 0;
         e.target_id = pT->Target ? EntityIdFor(pT->Target) : 0;
+        if (e.target_id)
+            g_entSeenFrame[e.target_id] = g_obs->frame;
         // ---- v5 追加字段 ----
         long rel = 4;                                 // 4 = neutral
         if (own && me) {
@@ -3370,9 +3512,19 @@ void WriteObs()
             e.cargo_units_cap = unitsCap;
             (void)amt;
         }
+        // v11（R10/R12）：引擎身份代次 + 类型满血量。身份键 = (id, unique_id)。
+        e.unique_id = (long)reinterpret_cast<AbstractClass*>(pT)->UniqueID;
+        e.max_health = (pType && pType->Strength > 0) ? (long)pType->Strength : -1;
         ++n;
     }
     g_obs->entity_count = n;
+
+    // v11（R10）：把两帧内没再出现的 id 作废。只在实体表写入后扫（O(g_nextEntityId)），
+    // 不会在命令路径上做线性扫描；EntityPtrFor 另有 seen 检查兜底。
+    for (long id = 1; id < g_nextEntityId; ++id) {
+        if (g_entPtrById[id] && g_entSeenFrame[id] + 2 < g_obs->frame)
+            g_entPtrById[id] = nullptr;
+    }
 
     // v11（R1 正解，NEKO 同款口径）：原生侧栏枚举诊断。
     // SidebarClass::Instance @0x87F7E8，Tabs[4]，每页 StripClass 有 CameoCount + Cameos[75]，
@@ -3787,16 +3939,124 @@ static void OreTick()
     }
 }
 // ---- 类型查找（按名称 hash，覆盖建筑/载具/步兵/空军）----------------------------------
+// 由侧栏 cameo 的 (ItemType, ItemIndex) 反查类型对象。
+// 侧栏 BuildType 只存这两个字段，不直接存类型指针；各 Array 的 ItemIndex 就是它的下标。
+ObjectTypeClass* TechnoTypeFromCameo(AbstractType abs, int index)
+{
+    if (index < 0)
+        return nullptr;
+    // 注意：侧栏 BuildType::ItemType 里存的**不是** AbstractType 枚举值，而是另一套编号。
+    // 观测侧已实证的映射（tools/yr_observe.py ABS_NAME）：
+    //   7 = building, 16 = infantry, 40 = unit, 2 = aircraft（1/39 也是 unit 类）。
+    // 直接按这些数值分派，不要用 AbstractType::BuildingType 之类的枚举比较（会全部落到 default）。
+    switch ((int)abs) {
+    case 7:
+        return (index < BuildingTypeClass::Array.Count) ? BuildingTypeClass::Array.GetItem(index) : nullptr;
+    case 16:
+        return (index < InfantryTypeClass::Array.Count) ? InfantryTypeClass::Array.GetItem(index) : nullptr;
+    case 40: case 1: case 39:
+        return (index < UnitTypeClass::Array.Count) ? UnitTypeClass::Array.GetItem(index) : nullptr;
+    case 2:
+        return (index < AircraftTypeClass::Array.Count) ? AircraftTypeClass::Array.GetItem(index) : nullptr;
+    default:
+        return nullptr;
+    }
+}
+
+// ---- Sidebar shadow map（MO/Ares 的 BuildType 布局不可读时的权威替代）----------------
+// AddCameo 的实测布局（0x6A6423 处）：
+//   StripClass*  = EDI
+//   CameoCount   = [strip + 0x54]
+//   Cameos[]     = strip + 0x58，stride 0x34，ItemIndex @+0，ItemType @+4
+// 这里只记录 AddCameo 的**入参**和它实际落到的槽位，不读 BuildType。
+// 换局时 g_ctrl->matchId 变化，整表重置。
+struct ShadowCameo
+{
+    int tab;
+    int cameo;
+    int absType;
+    int itemIndex;
+};
+static constexpr int kSidebarTabsOffset = 0x1544;
+static constexpr int kSidebarTabStride = 0xF94;
+static constexpr int kShadowCameoMax = 4 * 75;
+static ShadowCameo g_shadowCameos[kShadowCameoMax];
+static int g_shadowCameoCount = 0;
+static long g_shadowCameoMatch = -1;
+
+static StripClass* SidebarStripForTab(int tab)
+{
+    if (tab < 0 || tab >= 4)
+        return nullptr;
+    return reinterpret_cast<StripClass*>(
+        reinterpret_cast<char*>(&SidebarClass::Instance) + kSidebarTabsOffset + tab * kSidebarTabStride);
+}
+
+static int SidebarCameoCountForTab(int tab)
+{
+    StripClass* const p = SidebarStripForTab(tab);
+    if (!p)
+        return 0;
+    int const n = *reinterpret_cast<int*>(reinterpret_cast<char*>(p) + 0x54);
+    return (n > 0 && n <= 75) ? n : 0;
+}
+
+static void ShadowCameoResetIfNewMatch()
+{
+    long const mid = g_ctrl ? g_ctrl->matchId : 0;
+    if (mid != g_shadowCameoMatch) {
+        g_shadowCameoMatch = mid;
+        g_shadowCameoCount = 0;
+    }
+}
+
+// 从**实际 MO/Ares TabDataStruct 布局**快照侧栏 cameo 表，生成 shadow map。
+// 不读 stock YR 的旧 BuildType 偏移；也不 hook AddCameo（避免在侧栏构建上下文中重入）。
+// 实际布局（0x6A63E5 / 0x6A8716 反汇编）：
+//   CameoCount @ strip+0x54，Cameos @ strip+0x58，stride 0x34，ItemIndex @+0，ItemType @+4。
+static void RefreshShadowCameosFromSidebar()
+{
+    ShadowCameoResetIfNewMatch();
+    int n = 0;
+    for (int tab = 0; tab < 4; ++tab) {
+        StripClass* const pStrip = SidebarStripForTab(tab);
+        if (!pStrip)
+            continue;
+        int const cc = SidebarCameoCountForTab(tab);
+        for (int ci = 0; ci < cc && n < kShadowCameoMax; ++ci) {
+            char* const pCameo = reinterpret_cast<char*>(pStrip) + 0x58 + ci * 0x34;
+            int const itemIndex = *reinterpret_cast<int*>(pCameo);
+            int const absType = *reinterpret_cast<int*>(pCameo + 4);
+            if (itemIndex < 0)
+                continue;
+            g_shadowCameos[n].tab = tab;
+            g_shadowCameos[n].cameo = ci;
+            g_shadowCameos[n].absType = absType;
+            g_shadowCameos[n].itemIndex = itemIndex;
+            ++n;
+        }
+    }
+    g_shadowCameoCount = n;
+}
+
+static bool TypeHashMatches(TechnoTypeClass const* pT, long hash)
+{
+    if (!pT) return false;
+    if ((long)Fnv1a(pT->Name) == hash) return true;
+    // INI 段名（ID）也作为别名：Bridge 直接传 GAPILE/GAPOWR 时无需先解析显示名。
+    return pT->ID && (long)Fnv1a(pT->ID) == hash;
+}
+
 TechnoTypeClass* FindTypeByHash(long hash)
 {
     for (auto const& pT : BuildingTypeClass::Array)
-        if (pT && (long)Fnv1a(pT->Name) == hash) return pT;
+        if (TypeHashMatches(pT, hash)) return pT;
     for (auto const& pT : UnitTypeClass::Array)
-        if (pT && (long)Fnv1a(pT->Name) == hash) return pT;
+        if (TypeHashMatches(pT, hash)) return pT;
     for (auto const& pT : InfantryTypeClass::Array)
-        if (pT && (long)Fnv1a(pT->Name) == hash) return pT;
+        if (TypeHashMatches(pT, hash)) return pT;
     for (auto const& pT : AircraftTypeClass::Array)
-        if (pT && (long)Fnv1a(pT->Name) == hash) return pT;
+        if (TypeHashMatches(pT, hash)) return pT;
     return nullptr;
 }
 
@@ -3936,12 +4196,15 @@ static char const* ErrorText(long status)
 
 // 回填结果（fault 由 FaultOf 一处算；pre_state/pre_reason 是 DLL 自己问引擎得到的答案）
 static void SlotSetResult(CtrlSlot& s, long status, long frame,
-                          long preState = kPre_None, long preReason = 0)
+                          long preState = kPre_None, long preReason = 0,
+                          long postState = kPost_None, long postEntityId = 0)
 {
     s.status = status;
     s.done_frame = frame;
     s.pre_state = preState;
     s.pre_reason = preReason;
+    s.post_state = postState;          // v5（R11）：非 deploy 恒 -1
+    s.post_entity_id = postEntityId;
     s.fault = FaultOf(status, preState);
     lstrcpynA(s.error, ErrorText(status), (int)sizeof(s.error));
 }
@@ -3955,6 +4218,8 @@ static long g_idemFrame[kIdemSize] = {0};
 static long g_idemFault[kIdemSize] = {0};      // v4：重复投递时连归属/前置答案一起回放
 static long g_idemPre[kIdemSize] = {0};
 static long g_idemPreReason[kIdemSize] = {0};
+static long g_idemPost[kIdemSize] = {0};      // v5：deploy 后置状态一起回放
+static long g_idemPostEnt[kIdemSize] = {0};
 static int  g_idemCount = 0;
 static int  g_idemNext = 0;
 
@@ -3968,17 +4233,56 @@ static int IdemFind(long lo, long hi)
 }
 
 static void IdemRecord(long lo, long hi, long status, long frame,
-                       long fault = kFault_None, long preState = kPre_None, long preReason = 0)
+                       long fault = kFault_None, long preState = kPre_None, long preReason = 0,
+                       long postState = kPost_None, long postEntityId = 0)
 {
     if (!lo && !hi) return;
     int const i = g_idemNext;
     g_idemLo[i] = lo; g_idemHi[i] = hi; g_idemStatus[i] = status; g_idemFrame[i] = frame;
     g_idemFault[i] = fault; g_idemPre[i] = preState; g_idemPreReason[i] = preReason;
+    g_idemPost[i] = postState; g_idemPostEnt[i] = postEntityId;
     g_idemNext = (g_idemNext + 1) % kIdemSize;
     if (g_idemCount < kIdemSize) ++g_idemCount;
 }
 
 static void IdemReset() { g_idemCount = 0; g_idemNext = 0; }
+
+// v5（R11）：deploy 后置状态辅助。
+// 只认“同房 + 同 DeploysInto 类型”的建筑；位置限定在展开前单位格附近 2 格内，
+// 避免把同一张图上早已存在的同名建筑误判成这次 deploy 的产物。
+static int CountDeployedBuildings(HouseClass* pOwner, BuildingTypeClass* pInto)
+{
+    if (!pOwner || !pInto)
+        return 0;
+    int n = 0;
+    for (int i = 0; i < TechnoClass::Array.Count; ++i) {
+        TechnoClass* p = TechnoClass::Array.GetItem(i);
+        if (!p || p->WhatAmI() != AbstractType::Building || p->Owner != pOwner)
+            continue;
+        if (p->GetTechnoType() == pInto)
+            ++n;
+    }
+    return n;
+}
+
+static TechnoClass* FindDeployedBuilding(HouseClass* pOwner, BuildingTypeClass* pInto, CellStruct const& nearCell)
+{
+    if (!pOwner || !pInto)
+        return nullptr;
+    for (int i = 0; i < TechnoClass::Array.Count; ++i) {
+        TechnoClass* p = TechnoClass::Array.GetItem(i);
+        if (!p || p->WhatAmI() != AbstractType::Building || p->Owner != pOwner)
+            continue;
+        if (p->GetTechnoType() != pInto)
+            continue;
+        CellStruct const c = p->GetMapCoords();
+        int const dx = (int)c.X - (int)nearCell.X;
+        int const dy = (int)c.Y - (int)nearCell.Y;
+        if (dx >= -2 && dx <= 2 && dy >= -2 && dy <= 2)
+            return p;
+    }
+    return nullptr;
+}
 
 void ProcessCommands()
 {
@@ -4012,12 +4316,31 @@ void ProcessCommands()
         // 幂等：同 req 重复投递时回放上次结果，不重复执行
         int const dup = IdemFind(s.req_lo, s.req_hi);
         if (dup >= 0) {
-            SlotSetResult(s, g_idemStatus[dup], g_idemFrame[dup]);
+            SlotSetResult(s, g_idemStatus[dup], g_idemFrame[dup],
+                          g_idemPre[dup], g_idemPreReason[dup],
+                          g_idemPost[dup], g_idemPostEnt[dup]);
             ++g_ctrl->idempotent_hits;
             g_ctrl->cmd_done++;
             continue;
         }
         long err = 0;
+        long postState = kPost_None;    // v5（R11）：仅 deploy 会改写
+        long postEntityId = 0;
+        // canmove（opcode 25）：MapClass::CoordinatesLegal(CellStruct)，与 move 目标格校验同源。
+        // 只查询、无副作用；p1/p2 = 目标格 x,y。返回 1 = legal，-4 = target cell invalid。
+        // 训练侧用它过滤 move/hunt 候选，而不是拿 MapRect 当世界边界。
+        if (opcode == 25) {
+            CellStruct cell;
+            cell.X = (short)p1;
+            cell.Y = (short)p2;
+            bool const legal = MapClass::Instance.CoordinatesLegal(cell);
+            LogFmt("canmove: x=%ld y=%ld legal=%d", (long)cell.X, (long)cell.Y, legal ? 1 : 0);
+            SlotSetResult(s, legal ? 1 : -4, frame);
+            IdemRecord(s.req_lo, s.req_hi, s.status, frame, s.fault, s.pre_state, s.pre_reason);
+            g_ctrl->cmd_done++;
+            continue;
+        }
+
         // 查询类命令（canplace，opcode 7）：不依赖执行者实体，先处理。
         // 语义：对"类型 T + 房 H"启动一次逐格原生判定（BuildingTypeClass::CanPlaceHere）扫描，
         //       结果写 obs 的 place 段（place_state 1=扫描中 / 2=完成）；本身没有任何副作用。
@@ -4275,9 +4598,21 @@ void ProcessCommands()
                 AbstractType const abs = pType->WhatAmI();
                 FactoryClass** ppPrimary = nullptr;
                 char const* what = "?";
+                // 建筑和防御是两条独立的生产线（HouseClass::Primary_ForBuildings /
+                // Primary_ForDefenses）。防御类型由 BuildingTypeClass::BuildCat == Combat 标识，
+                // 对应引擎的 BuildCat::Combat；不能把防御塞进建筑工厂，否则只会 accepted 不产出。
+                bool isDefense = false;
+                BuildCat buildCat = BuildCat::DontCare;
+                if (abs == AbstractType::BuildingType) {
+                    isDefense = (static_cast<BuildingTypeClass*>(pType)->BuildCat == BuildCat::Combat);
+                    if (isDefense)
+                        buildCat = BuildCat::Combat;
+                }
                 switch (abs) {
                 case AbstractType::BuildingType:
-                    ppPrimary = &pOwner->Primary_ForBuildings; what = "building"; break;
+                    ppPrimary = isDefense ? &pOwner->Primary_ForDefenses : &pOwner->Primary_ForBuildings;
+                    what = isDefense ? "defense" : "building";
+                    break;
                 case AbstractType::InfantryType:
                     ppPrimary = &pOwner->Primary_ForInfantry; what = "infantry"; break;
                 case AbstractType::UnitType:
@@ -4292,12 +4627,18 @@ void ProcessCommands()
                     LogFmt("beginprod2: step=canbuild");
                     FlushLog();
                     TechnoTypeClass* const ptc = pType;
-                    bool const canBuild = (pOwner->CanBuild(ptc, false, true) != CanBuildResult::Unbuildable);
-                    LogFmt("beginprod2: type=%s kind=%s canBuild=%d primary=%08X",
-                           ptc->ID, what, (int)canBuild, (unsigned)(uintptr_t)*ppPrimary);
+                    CanBuildResult const cbr = pOwner->CanBuild(ptc, false, true);
+                    // 只有 Buildable 才允许；TemporarilyUnbuildable 也拒绝（无钱/断电/上限等）。
+                    // 这里不是侧栏，引擎不会替我们兜底，必须显式拦截，否则模型可以绕过科技。
+                    bool const canBuild = (cbr == CanBuildResult::Buildable);
+                    LogFmt("beginprod2: type=%s kind=%s canBuild=%d raw=%d primary=%08X",
+                           ptc->ID, what, (int)canBuild, (int)cbr, (unsigned)(uintptr_t)*ppPrimary);
                     // 找该类型对应的生产建筑（引擎自己的谓词）
-                    BuildingClass* pBld = ptc->FindFactory(false, true, false, pOwner);
-                    if (!pBld) {
+                    BuildingClass* pBld = canBuild ? ptc->FindFactory(false, true, false, pOwner) : nullptr;
+                    if (!canBuild) {
+                        LogFmt("beginprod2: rejected by CanBuild result=%d for %s", (int)cbr, ptc->ID);
+                        err = 24;              // production request rejected (prerequisites/tech)
+                    } else if (!pBld) {
                         // 注意：这里必须**先判空再解引用**。之前把 pBld->Type 写在日志里，
                         // pBld 为空时直接崩（实测：日志停在 step=canbuild，进程无输出地挂掉）。
                         LogFmt("beginprod2: FindFactory -> NULL (no factory building for %s)", ptc->ID);
@@ -4308,8 +4649,8 @@ void ProcessCommands()
                                (unsigned)(uintptr_t)pBld->Factory);
                         FactoryClass* pF = *ppPrimary;
                         if (!pF) {
-                            pF = pOwner->GetPrimaryFactory(abs, false, BuildCat::DontCare);
-                            LogFmt("beginprod2: GetPrimaryFactory -> %08X", (unsigned)(uintptr_t)pF);
+                            pF = pOwner->GetPrimaryFactory(abs, false, buildCat);
+                            LogFmt("beginprod2: GetPrimaryFactory(%s) -> %08X", what, (unsigned)(uintptr_t)pF);
                         }
                         // 实测：HouseClass::Primary_For* 与 GetPrimaryFactory 都是空，
                         // 引擎真正保存工厂的地方是**侧栏 cameo 的 BuildType::CurrentFactory**。
@@ -4377,13 +4718,16 @@ void ProcessCommands()
                             //   但**我们主动调用会让主循环卡死**（两次实测：帧计数停住、命令不再被消费，
                             //   a2 传抓到的值或传 NULL 都一样）。它内部还调 0x6F2B40 做链表重算，
                             //   依赖我们没有建立的上下文。撤回，改回直接赋值（安全，不崩）。
-                            pBld->Factory = pF;
+                            // 防御工厂不能覆盖建造厂原有的建筑工厂指针；引擎/place 通过
+                            // Primary_ForDefenses 与 FactoryClass::Array 找到它，手工完工流程也一样。
+                            if (!isDefense || !pBld->Factory)
+                                pBld->Factory = pF;
                             if (pOwner->FactoryPlants.FindItemIndex(pBld) < 0) {
                                 pOwner->FactoryPlants.AddItem(pBld);
                             }
-                            pOwner->SetPrimaryFactory(pF, abs, false, BuildCat::DontCare);
-                            LogFmt("beginprod2: linked bld->Factory=%08X plants=%d",
-                                   (unsigned)(uintptr_t)pBld->Factory, pOwner->FactoryPlants.Count);
+                            pOwner->SetPrimaryFactory(pF, abs, false, buildCat);
+                            LogFmt("beginprod2: linked bld->Factory=%08X primary=%s plants=%d",
+                                   (unsigned)(uintptr_t)pBld->Factory, what, pOwner->FactoryPlants.Count);
                             bool const dp = pF->DemandProduction(ptc, pOwner, false);
                             LogFmt("beginprod2: DemandProduction -> %d obj=%08X prog=%d susp=%d rate=%d step=%d",
                                    (int)dp, (unsigned)(uintptr_t)pF->Object,
@@ -4416,11 +4760,15 @@ void ProcessCommands()
                             // 因为建筑需要「先进入待放置状态」才能竣工。所以这里**不**调 CompletedProduction，
                             // 改成只把进度设到 54 并保持 IsSuspended=1（= 完工待放置），
                             // 让已有的 place（opcode 6）去扫描 FactoryClass::Array 里的 limbo 建筑并落地。
-                            pF->Production.Value = 0x36;
+                            // 建筑不能把 Value 推到 54：引擎的生产管理会把"已完成"的 limbo 对象
+                            // 回收掉，导致紧随其后的 place 找不到对象（-26）。保留在未完成状态，
+                            // 只标记 limbo/suspended，让 place 扫描并落地；单位仍可立即完成。
+                            bool const isBuildingObj = (pF->Object->WhatAmI() == AbstractType::Building);
+                            pF->Production.Value = isBuildingObj ? 0 : 0x36;
                             pF->IsSuspended = true;
                             pF->Object->InLimbo = true;
-                            LogFmt("beginprod2: ready-for-place Value=54 susp=1 obj=%08X",
-                                   (unsigned)(uintptr_t)pF->Object);
+                            LogFmt("beginprod2: ready-for-place Value=%d susp=1 obj=%08X building=%d",
+                                   pF->Production.Value, (unsigned)(uintptr_t)pF->Object, isBuildingObj ? 1 : 0);
                             // 注意：**不调用** CompletedProduction —— 实测它会把对象销毁
                             // （house buildings 仍 1、unplaced=0），因为建筑还没进入待放置状态。
                             // 保持 FactoryClass::Object + susp=1 + InLimbo=1，交给 place（opcode 6）落地。
@@ -4458,27 +4806,202 @@ void ProcessCommands()
             continue;
         }
 
+        // sidebarprobe（opcode 26）：诊断侧栏“等待”用的只读探针。
+        // 返回：p1=本机工厂数，p2=其中 IsSuspended 数，type_hash=有 Object 的工厂数，
+        //       req_lo=Production.Value>0 的工厂数，req_hi=侧栏 Progress>0 的 cameo 数。
+        // 不改变任何游戏状态，仅供定位“等待”绘制来源。
+        if (opcode == 26) {
+            long total = 0, susp = 0, withObj = 0, progressing = 0;
+            HouseClass* const me = HouseClass::CurrentPlayer;
+            if (me) {
+                for (auto const& pF : FactoryClass::Array) {
+                    if (!pF || pF->Owner != me)
+                        continue;
+                    ++total;
+                    if (pF->Object) ++withObj;
+                    if (pF->IsSuspended) ++susp;
+                    if (pF->Production.Value > 0) ++progressing;
+                }
+            }
+            long cameoProgress = 0, cameoFactory = 0, cameoTotal = 0;
+            SidebarClass* const pSb = &SidebarClass::Instance;
+            for (int t = 0; t < 4; ++t) {
+                StripClass& stc = pSb->Tabs[t];
+                int const cc = (stc.CameoCount > 0 && stc.CameoCount <= 75) ? stc.CameoCount : 0;
+                cameoTotal += cc;
+                for (int ci = 0; ci < cc; ++ci) {
+                    BuildType& bt = stc.Cameos[ci];
+                    if (bt.Progress.Value > 0) ++cameoProgress;
+                    if (bt.CurrentFactory) ++cameoFactory;
+                }
+            }
+            s.p1 = total;
+            s.p2 = susp;
+            s.type_hash = withObj;
+            s.req_lo = progressing;
+            s.req_hi = cameoProgress;
+            // 额外诊断：队列/速率/步长（只对第一个本机工厂；通常建筑线只有一个）。
+            long qn = 0, rate = 0, step = 0, fval = 0;
+            unsigned dbgF = 0, dbgObj = 0;
+            if (me) {
+                for (auto const& pF : FactoryClass::Array) {
+                    if (pF && pF->Owner == me) {
+                        qn = pF->QueuedObjects.Count;
+                        rate = pF->Production.Rate;
+                        step = pF->Production.Step;
+                        fval = pF->Production.Value;
+                        dbgF = (unsigned)(uintptr_t)pF;
+                        dbgObj = (unsigned)(uintptr_t)pF->Object;
+                        break;
+                    }
+                }
+            }
+            s.type_ini_id = qn;
+            s.pre_state = rate;
+            s.pre_reason = step;
+            int const qtab = (p2 >= 0 && p2 < 4) ? (int)p2 : 0;
+            int const qci = (p1 >= 0 && p1 < 75) ? (int)p1 : 0;
+            StripClass& qstc = pSb->Tabs[qtab];
+            BuildType* pb = (qci < qstc.CameoCount) ? &qstc.Cameos[qci] : nullptr;
+            unsigned cf = pb ? (unsigned)(uintptr_t)pb->CurrentFactory : 0;
+            long cv = pb ? pb->Progress.Value : -1;
+            long cr = pb ? pb->Progress.Rate : -1;
+            long cty = pb ? (long)pb->ItemType : -1;
+            long cix = pb ? (long)pb->ItemIndex : -1;
+            char dbg[64]{};
+            _snprintf_s(dbg, sizeof(dbg), _TRUNCATE, "t=%d i=%d cf=%08X cv=%ld cr=%ld ty=%ld ix=%ld",
+                        qtab, qci, cf, cv, cr, cty, cix);
+            lstrcpynA(s.type_id, dbg, (int)sizeof(s.type_id));
+            char dbg2[24]{};
+            _snprintf_s(dbg2, sizeof(dbg2), _TRUNCATE, "cc=%d d=%ld", (int)qstc.CameoCount, g_drawCalls);
+            lstrcpynA(s.type_ini_name, dbg2, (int)sizeof(s.type_ini_name));
+            LogFmt("sidebarprobe: factories=%ld susp=%ld obj=%ld prog=%ld cameos=%ld cprog=%ld cfac=%ld",
+                   total, susp, withObj, progressing, cameoTotal, cameoProgress, cameoFactory);
+            SlotSetResult(s, 1, frame);
+            IdemRecord(s.req_lo, s.req_hi, s.status, frame, s.fault, s.pre_state, s.pre_reason);
+            g_ctrl->cmd_done++;
+            continue;
+        }
+
+        // arescameo（opcode 27）：只读诊断，报告是否找到 Ares 的 TabCameos 向量。
+        if (opcode == 27) {
+            unsigned addr = 0;
+            int counts[4] = {0, 0, 0, 0};
+            int i1 = -1, t1 = -1, v1 = -1;
+            unsigned cf1 = 0;
+            int const found = AresCameoReport(&addr, counts, &i1, &t1, &v1, &cf1);
+            s.p1 = found;
+            s.p2 = counts[0];
+            char dbg[64]{};
+            if (found) {
+                _snprintf_s(dbg, sizeof(dbg), _TRUNCATE, "ares=%08X c=%d,%d,%d,%d",
+                            addr, counts[0], counts[1], counts[2], counts[3]);
+            } else {
+                _snprintf_s(dbg, sizeof(dbg), _TRUNCATE, "ares=not found");
+            }
+            lstrcpynA(s.type_id, dbg, (int)sizeof(s.type_id));
+            char dbg2[24]{};
+            _snprintf_s(dbg2, sizeof(dbg2), _TRUNCATE, "i=%d t=%d v=%d cf=%08X", i1, t1, v1, cf1);
+            lstrcpynA(s.type_ini_name, dbg2, (int)sizeof(s.type_ini_name));
+            SlotSetResult(s, 1, frame);
+            IdemRecord(s.req_lo, s.req_hi, s.status, frame, s.fault, s.pre_state, s.pre_reason);
+            g_ctrl->cmd_done++;
+            continue;
+        }
+
+        // beginprod3（opcode 24）：直接调用引擎的 HouseClass::BeginProduction(0x4FA350)。
+        // 这是原版侧栏点击最终会进入的生产入口：由引擎自己选工厂、扣钱、计时、排队。
+        // 参数形态来自函数入口反汇编：
+        //   ecx = HouseClass*, 4 个栈参数 (ret 0x10)
+        //   a1 = AbstractType (6=Building, 7=BuildingType)
+        //   a2 = 类型索引（TechnoTypeClass::GetArrayIndex）
+        //   a3 = 防御线标志（Building 工厂 / Defense 工厂）
+        //   a4 = 队列/附加标志（先传 0）
+        // 与 beginprod2 的区别：不创建 FactoryClass、不手工 DemandProduction、不推进度。
+        if (opcode == 24) {
+            TechnoTypeClass* const pType = FindTypeByHash(p1);
+            HouseClass* const pOwner = (p2 >= 0 && p2 < HouseClass::Array.Count)
+                                           ? HouseClass::Array.GetItem((int)p2)
+                                           : HouseClass::CurrentPlayer;
+            LogFmt("beginprod3: ENTER p1=%08X p2=%ld type=%s house=%08X",
+                   (unsigned)p1, p2, pType ? pType->ID : "?", (unsigned)(uintptr_t)pOwner);
+            if (!pType) {
+                err = 7;
+            } else if (!pOwner) {
+                err = 8;
+            } else if (pOwner->CanBuild(pType, false, true) != CanBuildResult::Buildable) {
+                // 引擎的 BeginProduction 本身不拦科技/前置；必须在入口前用 CanBuild 拦一次。
+                // 否则会直接造出无 Battle Lab 的 Chronosphere/Tech Center（已实测）。
+                LogFmt("beginprod3: rejected by CanBuild for %s (result=%d)",
+                       pType->ID, (int)pOwner->CanBuild(pType, false, true));
+                err = 24;
+            } else {
+                // 通用：BuildingType / UnitType / InfantryType / AircraftType 都走同一个
+                // HouseClass::BeginProduction 入口；absType 直接用 WhatAmI()。
+                AbstractType const abs = pType->WhatAmI();
+                if (abs != AbstractType::BuildingType && abs != AbstractType::UnitType &&
+                    abs != AbstractType::InfantryType && abs != AbstractType::AircraftType) {
+                    err = 5;
+                } else {
+                    bool isDefense = false;
+                    if (abs == AbstractType::BuildingType) {
+                        BuildingTypeClass* const pBldType = static_cast<BuildingTypeClass*>(pType);
+                        isDefense = (pBldType->BuildCat == BuildCat::Combat);
+                    }
+                    int const idx = pType->GetArrayIndex();
+                    typedef int(__thiscall* BeginProductionFn)(HouseClass*, int, int, int, int);
+                    BeginProductionFn const fn = reinterpret_cast<BeginProductionFn>(0x4FA350u);
+                    int const r = fn(pOwner, (int)abs, idx, isDefense ? 1 : 0, 0);
+                    LogFmt("beginprod3: type=%s abs=%d idx=%d defense=%d -> ret=%d",
+                           pType->ID, (int)abs, idx, isDefense ? 1 : 0, r);
+                    err = (r == 0) ? 0 : 25;
+                }
+            }
+            FlushLog();
+            SlotSetResult(s, err == 0 ? 1 : -err, frame);
+            IdemRecord(s.req_lo, s.req_hi, s.status, frame, s.fault, s.pre_state, s.pre_reason);
+            g_ctrl->cmd_done++;
+            continue;
+        }
+
 
         // cameodump（opcode 15）：dump 侧栏 cameo 的 SelectClass 对象与虚表，
         // 目的是找到「被点击」那个虚函数槽位 —— 找到后就能直接调用它，
         // 完全不需要鼠标（这是本轮目标：建筑/单位操作去鼠标化）。
         if (opcode == 15) {
-            SidebarClass* const pSb = &SidebarClass::Instance;
+            ShadowCameoResetIfNewMatch();
             int n = 0;
-            for (int t = 0; t < 4; ++t) {
-                StripClass& stc = pSb->Tabs[t];
-                int const cc = (stc.CameoCount > 0 && stc.CameoCount <= 75) ? stc.CameoCount : 0;
-                for (int ci = 0; ci < cc; ++ci) {
-                    BuildType& bt = stc.Cameos[ci];
-                    LogFmt("cameo[%d] tab=%d idx=%d abs=%d itemIdx=%d factory=%08X self=%08X",
-                           n, t, ci, (int)bt.ItemType, bt.ItemIndex,
-                           (unsigned)(uintptr_t)bt.CurrentFactory, (unsigned)(uintptr_t)&bt);
+            if (g_shadowCameoCount > 0) {
+                // MO/Ares 正解：shadow map 完全不依赖 BuildType 布局。
+                for (int i = 0; i < g_shadowCameoCount; ++i) {
+                    ShadowCameo const& e = g_shadowCameos[i];
+                    TechnoTypeClass* const pT = reinterpret_cast<TechnoTypeClass*>(
+                        TechnoTypeFromCameo((AbstractType)e.absType, e.itemIndex));
+                    LogFmt("cameo[%d] tab=%d idx=%d abs=%d itemIdx=%d type=%s self=%08X",
+                           n, e.tab, e.cameo, e.absType, e.itemIndex,
+                           pT ? pT->ID : "?", (unsigned)(uintptr_t)(
+                               reinterpret_cast<char*>(SidebarStripForTab(e.tab)) + 0x58 + e.cameo * 0x34));
                     ++n;
                 }
+            } else {
+                // 保底：旧 YR 路径（MO 上通常读不到字段，但至少能看出结构）。
+                SidebarClass* const pSb = &SidebarClass::Instance;
+                for (int t = 0; t < 4; ++t) {
+                    StripClass& stc = pSb->Tabs[t];
+                    int const cc = (stc.CameoCount > 0 && stc.CameoCount <= 75) ? stc.CameoCount : 0;
+                    for (int ci = 0; ci < cc; ++ci) {
+                        BuildType& bt = stc.Cameos[ci];
+                        LogFmt("cameo[%d] tab=%d idx=%d abs=%d itemIdx=%d factory=%08X self=%08X",
+                               n, t, ci, (int)bt.ItemType, bt.ItemIndex,
+                               (unsigned)(uintptr_t)bt.CurrentFactory, (unsigned)(uintptr_t)&bt);
+                        ++n;
+                    }
+                }
             }
-            LogFmt("cameo: total=%d (sidebar tabs=%d,%d,%d,%d)", n,
-                   pSb->Tabs[0].CameoCount, pSb->Tabs[1].CameoCount,
-                   pSb->Tabs[2].CameoCount, pSb->Tabs[3].CameoCount);
+            LogFmt("cameo: total=%d (sidebar tabs=%d,%d,%d,%d, shadow=%d)", n,
+                   SidebarCameoCountForTab(0), SidebarCameoCountForTab(1),
+                   SidebarCameoCountForTab(2), SidebarCameoCountForTab(3),
+                   g_shadowCameoCount);
             // 同时 dump SelectClass 数组里的 202 号按钮（每个 cameo 一个），含虚表指针
             SelectClass* const pSel = SelectClass::Array();
             int seen = 0;
@@ -4677,11 +5200,52 @@ void ProcessCommands()
         // 引擎入口（既有 swtest 已实证可调用）：SuperClass::ClickFire(this, isPlayer, packedCell) @0x6CB920，
         //   packedCell = (Y << 16) | (X & 0xFFFF)（见 Launch 0x6CC390 的 CONCAT22）；内部按 Type+0xB4 的 Action 分派。
         // 拒绝码：3 房不存在、6 该房没有这个超武/未授予、7 未充能或被挂起、9 目标格无效。
-        if (opcode == 10) {
-            long preState = kPre_None, preReason = 0;
-            HouseClass* pOwner = (entId >= 0 && entId < HouseClass::Array.Count)
-                                     ? HouseClass::Array.GetItem((int)entId)
+        //
+        // swfire2（opcode 22）：给 PreClick 超武（Chrono Sphere）补上“第一段起点 + 第二段终点”。
+        //   p1/p2 = 起点格；entity_id = 终点格的打包值 (Y<<16)|X（本机玩家专用）。
+        //   引擎把起点放在 SuperClass::ChronoMapCoords（+0x62），ClickFire 的终点格触发 Launch。
+        // swcharge（opcode 23）：测试/训练辅助，直接把超武充能好（p2 = 房号）。
+        if (opcode == 23) {
+            HouseClass* pOwner = (p2 >= 0 && p2 < HouseClass::Array.Count)
+                                     ? HouseClass::Array.GetItem((int)p2)
                                      : HouseClass::CurrentPlayer;
+            SuperClass* pS = nullptr;
+            if (pOwner) {
+                for (int i = 0; i < pOwner->Supers.Count && !pS; ++i) {
+                    SuperClass* const c = pOwner->Supers.GetItem(i);
+                    if (c && c->Type && (long)Fnv1a(c->Type->Name) == s.type_hash)
+                        pS = c;
+                }
+            }
+            if (!pOwner) {
+                err = 3;
+            } else if (!pS) {
+                err = 21;
+            } else {
+                pS->SetReadiness(true);
+                pS->IsSuspended = false;
+                LogFmt("swcharge: %s ready=%d", pS->Type->Name, pS->IsReady ? 1 : 0);
+                FlushLog();
+                err = 0;
+            }
+            long const st = StatusFromErr(err);
+            SlotSetResult(s, st, frame);
+            g_ctrl->last_status = st;
+            g_ctrl->cmd_err = (st < 0) ? st : 0;
+            g_ctrl->cmd_done++;
+            continue;
+        }
+        if (opcode == 10 || opcode == 22) {
+            bool const twoStage = (opcode == 22);
+            long preState = kPre_None, preReason = 0;
+            LogFmt("swfire2: ENTER op=%ld ent=%ld p1=%ld p2=%ld hash=%08X",
+                   opcode, entId, p1, p2, (unsigned)s.type_hash);
+            FlushLog();
+            HouseClass* pOwner = twoStage
+                                     ? HouseClass::CurrentPlayer
+                                     : ((entId >= 0 && entId < HouseClass::Array.Count)
+                                            ? HouseClass::Array.GetItem((int)entId)
+                                            : HouseClass::CurrentPlayer);
             if (!pOwner) {
                 err = 3;
                 LogFmt("swfire: house %ld not found", entId);
@@ -4693,8 +5257,26 @@ void ProcessCommands()
                     if (c && c->Type && (long)Fnv1a(c->Type->Name) == swHash)
                         pS = c;
                 }
-                CellStruct const cs{ (short)p1, (short)p2 };
-                CellClass* const pCell = MapClass::Instance.TryGetCellAt(cs);
+                // Chrono Sphere 是两段式：第一段 ChronoSphere 记起点，第二段 ChronoWarp 落终点。
+                // AI 路径就是 pOwner->Fire_SW(Sphere, src) + Fire_SW(Warp, dst)。
+                SuperClass* pWarp = nullptr;
+                if (twoStage) {
+                    for (int i = 0; i < pOwner->Supers.Count && !pWarp; ++i) {
+                        SuperClass* const c = pOwner->Supers.GetItem(i);
+                        if (c && c->Type && c->Type->Type == SuperWeaponType::ChronoWarp)
+                            pWarp = c;
+                    }
+                }
+                CellStruct const csSrc{ (short)p1, (short)p2 };
+                CellStruct csDst = csSrc;
+                if (twoStage) {
+                    csDst.X = (short)(entId & 0xFFFF);
+                    csDst.Y = (short)((entId >> 16) & 0xFFFF);
+                }
+                CellClass* const pCellSrc = MapClass::Instance.TryGetCellAt(csSrc);
+                CellClass* const pCellDst = MapClass::Instance.TryGetCellAt(csDst);
+                unsigned long const packed =
+                    ((unsigned long)(unsigned short)csDst.Y << 16) | (unsigned long)(unsigned short)csDst.X;
                 if (!pS) {
                     err = 21;               // 该房没有这个超武
                     LogFmt("swfire: house %ld has no super with hash %ld (supers=%d)",
@@ -4702,6 +5284,17 @@ void ProcessCommands()
                 } else if (!pS->IsPresent) {
                     err = 21;               // 未授予/未建成
                     LogFmt("swfire: %s not present (house %ld)", pS->Type->Name, (long)pOwner->ArrayIndex);
+                } else if (twoStage && !pWarp) {
+                    err = 21;               // Chrono Warp 未授予
+                    LogFmt("swfire2: Chrono Warp not present for house %ld", (long)pOwner->ArrayIndex);
+                } else if (pS->Type->IsPowered
+                           && (!pOwner->Is_Powered() || pOwner->PowerOutput <= pOwner->PowerDrain)) {
+                    // 低电量或刚好持平（200/200）时 Fire_SW 仍可能返回 true，但引擎不会真正执行；
+                    // 明确要求输出严格大于消耗。
+                    err = 22;
+                    preState = kPre_No;
+                    LogFmt("swfire: %s not powered (power %d/%d)", pS->Type->Name,
+                           (int)pOwner->PowerOutput, (int)pOwner->PowerDrain);
                 } else if (pOwner != HouseClass::CurrentPlayer) {
                     // 只对**本机玩家**开火：ClickFire 的 isPlayer=1 会走「玩家点击」那条路，
                     // 对 AI 房实测直接让引擎崩（2026-10-18，house 1 + Paratrooper Drop，日志 swfire: … 之后即 internal error）。
@@ -4712,37 +5305,51 @@ void ProcessCommands()
                     preState = kPre_No;
                     LogFmt("swfire: %s not ready (ready=%d susp=%d left=%d)", pS->Type->Name,
                            pS->IsReady ? 1 : 0, pS->IsSuspended ? 1 : 0, pS->RechargeTimer.GetTimeLeft());
-                } else if (!pCell) {
+                } else if (!pCellSrc || !pCellDst) {
                     err = 9;
                 } else {
                     // 前置谓词口径：能开（充能好、已授予、格有效）以后，引擎仍可能因迷雾/Ares 闸拒绝
                     preState = kPre_Yes;
-                    unsigned long const packed =
-                        ((unsigned long)(unsigned short)p2 << 16) | (unsigned long)(unsigned short)p1;
-                    LogFmt("swfire: %s house=%ld cell=(%d,%d) packed=0x%08X ready=%d",
-                           pS->Type->Name, (long)pOwner->ArrayIndex, (int)cs.X, (int)cs.Y,
-                           (unsigned)packed, pS->IsReady ? 1 : 0);
-                    FlushLog();
-                    // 与历史 swtest 同源：CanFire(0x6CC360) 复核一次再开火（它直接读 Type/Action/充能）
-                    char const can = reinterpret_cast<char(__thiscall*)(void*)>(0x6CC360u)(pS);
-                    if (!can) {
-                        err = 22;
-                        LogFmt("swfire: CanFire said no (0x6CC360) -> abort");
+                    if (twoStage) {
+                        // 与 AI 的 ChronoshiftTeamToTarget 完全同路：先 ChronoSphere(起点)，再 ChronoWarp(终点)。
+                        bool const okSphere = pOwner->Fire_SW(pS->Type->ArrayIndex, csSrc);
+                        bool const okWarp = pOwner->Fire_SW(pWarp->Type->ArrayIndex, csDst);
+                        LogFmt("swfire2: Fire_SW sphere(%d)=%d warp(%d)=%d src=(%d,%d) dst=(%d,%d)",
+                               pS->Type->ArrayIndex, okSphere ? 1 : 0, pWarp->Type->ArrayIndex,
+                               okWarp ? 1 : 0, (int)csSrc.X, (int)csSrc.Y, (int)csDst.X, (int)csDst.Y);
                         FlushLog();
+                        s.type_hash = (long)Fnv1a(pS->Type->Name);
+                        s.type_ini_id = -1;
+                        lstrcpynA(s.type_id, pS->Type->Name, (int)sizeof(s.type_id));
+                        lstrcpynA(s.type_ini_name, pS->Type->ID, (int)sizeof(s.type_ini_name));
+                        if (!okSphere || !okWarp)
+                            err = 22;
                     } else {
-                    int const r = reinterpret_cast<int(__thiscall*)(void*, int, int)>(0x6CB920u)
-                                      (pS, 1, (int)packed);
-                    LogFmt("swfire: ClickFire -> %d (charged now %d)", r, pS->IsReady ? 1 : 0);
-                    FlushLog();
-                    // 超武类型身份：SuperWeaponTypeClass 与 TechnoTypeClass 不同源，不能走 SlotSetType
-                    s.type_hash = (long)Fnv1a(pS->Type->Name);
-                    s.type_ini_id = -1;
-                    lstrcpynA(s.type_id, pS->Type->Name, (int)sizeof(s.type_id));
-                    lstrcpynA(s.type_ini_name, pS->Type->ID, (int)sizeof(s.type_ini_name));
-                    if (!r) {
-                        err = 22;       // 引擎拒绝（迷雾闸/Action 不允许等）
-                        preState = kPre_Yes;
-                    }
+                        LogFmt("swfire: %s house=%ld cell=(%d,%d) packed=0x%08X ready=%d",
+                               pS->Type->Name, (long)pOwner->ArrayIndex, (int)csDst.X, (int)csDst.Y,
+                               (unsigned)packed, pS->IsReady ? 1 : 0);
+                        FlushLog();
+                        // 与历史 swtest 同源：CanFire(0x6CC360) 复核一次再开火（它直接读 Type/Action/充能）
+                        char const can = reinterpret_cast<char(__thiscall*)(void*)>(0x6CC360u)(pS);
+                        if (!can) {
+                            err = 22;
+                            LogFmt("swfire: CanFire said no (0x6CC360) -> abort");
+                            FlushLog();
+                        } else {
+                            int const r = reinterpret_cast<int(__thiscall*)(void*, int, int)>(0x6CB920u)
+                                              (pS, 1, (int)packed);
+                            LogFmt("swfire: ClickFire -> %d (charged now %d)",
+                                   r, pS->IsReady ? 1 : 0);
+                            FlushLog();
+                            s.type_hash = (long)Fnv1a(pS->Type->Name);
+                            s.type_ini_id = -1;
+                            lstrcpynA(s.type_id, pS->Type->Name, (int)sizeof(s.type_id));
+                            lstrcpynA(s.type_ini_name, pS->Type->ID, (int)sizeof(s.type_ini_name));
+                            if (!r) {
+                                err = 22;
+                                preState = kPre_Yes;
+                            }
+                        }
                     }
                 }
             }
@@ -4791,6 +5398,11 @@ void ProcessCommands()
                 }
                 FlushLog();
             }
+            // 诊断：标记 place 选中的是工厂产物还是房屋表兜底（回执 type_id/type_ini_id）。
+            if (pReady) {
+                s.type_ini_id = pPlaceFactory ? 111 : 222;
+                lstrcpynA(s.type_id, pPlaceFactory ? "PFactory" : "PHouse", (int)sizeof(s.type_id));
+            }
             long preState = kPre_None, preReason = 0;
             if (!pOwner) {
                 err = 8;
@@ -4819,14 +5431,89 @@ void ProcessCommands()
                             if (pReady->Type && !pReady->Type->CanPlaceHere(&cs, pOwner))
                                 continue;
                             CoordStruct crd = CellClass::Cell2Coord(cs);
-                            if (pReady->Unlimbo(crd, static_cast<DirType>(0))) {
+                            // 直接 Place(false) 在自动路径下不会触发 Unlimbo（trace 显示 limbo 仍为 1），
+                            // 会卡在未落地状态；保留可用的 Unlimbo 路径，动画另想办法。
+                            // trace 显示自动路径的 Unlimbo 会在内部提前走 Place（0x44D690），
+                            // 而手动路径是 BeginMode(0/1) 后才由点击调用 Place（0x449ADA）。
+                            // IsReadyToCommence 的 true/false 都试过，无法改变这个提前分支；
+                            // 下一步改为在 Unlimbo 内部的 0x44D68A 处按调用来源跳过 Place。
+                            g_autoUnlimbo = 1;
+                            bool const unlimboOk = pReady->Unlimbo(crd, static_cast<DirType>(0));
+                            g_autoUnlimbo = 0;
+                            if (unlimboOk) {
                                 placed = 1;
+                                // 实验版：落地后显式重入 Construction，用于观察/验证 buildup；
+                                // 实测仍看不到动画且可能卡在建造中，已撤回。
+                                // pReady->BeginMode(BStateType::Construction);
+                                // 对照 trace 后暂时不手工 BeginMode：正常手动路径里
+                                // BeginMode(0/1) 发生在 Place 之前，而我们的 Unlimbo 内部
+                                // 先调了 Place；下一步应改为“设目标坐标后直接走 Place”，
+                                // 而不是在落地后强行补 Construction，否则会卡在未完工状态。
                                 // 落地后把工厂从"生产中"状态释放：原版会在侧栏流程里做这件事，
                                 // 不做的话完成时会被生产管理逻辑当成未登记产物清掉（钱也会退回来）。
                                 if (pPlaceFactory) {
+                                    // 原版在侧栏放置流程里会把工厂彻底释放；我们直接调 Unlimbo 绕过了那一段。
+                                    // 只把 Object 置空、IsSuspended 留 true（= 完工待放）会让侧栏继续画“等待”。
                                     pPlaceFactory->Object = nullptr;
-                                    pPlaceFactory->IsSuspended = true;
+                                    pPlaceFactory->IsSuspended = false;
+                                    pPlaceFactory->IsManual = false;
+                                    pPlaceFactory->OnHold = false;
+                                    pPlaceFactory->Production.Value = 0;
+                                    pPlaceFactory->Production.Rate = 0;
+                                    pPlaceFactory->Production.Step = 1;
+                                    pPlaceFactory->Production.HasChanged = false;
+                                    pPlaceFactory->Production.Timer.Stop();
+                                    // 侧栏视觉清理：按“工厂指针”或“建筑类型”命中 cameo。
+                                    // MO/Ares 下某些 cameo 的 CurrentFactory 为 0，只靠工厂指针会漏。
+                                    SidebarClass* const pSb = &SidebarClass::Instance;
+                                    int cleared = 0;
+                                    for (int t = 0; t < 4; ++t) {
+                                        StripClass& stc = pSb->Tabs[t];
+                                        int const cc = (stc.CameoCount > 0 && stc.CameoCount <= 75)
+                                                           ? stc.CameoCount : 0;
+                                        for (int ci = 0; ci < cc; ++ci) {
+                                            BuildType& bt = stc.Cameos[ci];
+                                            bool clear = (bt.CurrentFactory == pPlaceFactory);
+                                            if (!clear && bt.CurrentFactory) {
+                                                for (auto const& q : FactoryClass::Array) {
+                                                    if (q == bt.CurrentFactory) {
+                                                        clear = (q->Object == nullptr);
+                                                        break;
+                                                    }
+                                                }
+                                            }
+                                            if (!clear && !bt.CurrentFactory && pReady->Type
+                                                && bt.ItemType == AbstractType::BuildingType
+                                                && bt.ItemIndex == pReady->Type->ArrayIndex) {
+                                                clear = true;
+                                            }
+                                            if (clear) {
+                                                bt.CurrentFactory = nullptr;
+                                                bt.Progress.Value = 0;
+                                                bt.Progress.Rate = 0;
+                                                bt.Progress.HasChanged = false;
+                                                bt.Progress.Timer.Stop();
+                                                ++cleared;
+                                            }
+                                        }
+                                        if (cleared)
+                                            stc.NeedsRedraw = true;
+                                    }
+                                    LogFmt("place: factory idle obj=%08X susp=%d val=%d cameo_cleared=%d",
+                                           (unsigned)(uintptr_t)pPlaceFactory->Object,
+                                           (int)pPlaceFactory->IsSuspended,
+                                           (int)pPlaceFactory->Production.Value, cleared);
+                                    // 诊断回执：p1=清理已执行, p2=清理后的 IsSuspended,
+                                    // req_lo=Production.Value, req_hi=cameo 清理条数。
+                                    s.p1 = 1;
+                                    s.p2 = (long)pPlaceFactory->IsSuspended;
+                                    s.req_lo = (long)pPlaceFactory->Production.Value;
+                                    s.req_hi = (long)cleared;
+                                    s.type_ini_id = (long)pPlaceFactory->QueuedObjects.Count;
+                                    s.pre_state = (long)pPlaceFactory->Production.Rate;
+                                    s.pre_reason = (long)pPlaceFactory->Production.Step;
                                 }
+                                RequestSidebarRepaint();
                                 LogFmt("place: %s -> cell (%d,%d) coords=(%d,%d,%d)",
                                        pReady->Type ? pReady->Type->Name : "?", (int)cs.X, (int)cs.Y, crd.X, crd.Y, crd.Z);
                                 FlushLog();
@@ -4860,40 +5547,70 @@ void ProcessCommands()
         // 硬件点击走的就是这条虚函数，所以直接调用它 = 等价于点击，但完全不碰鼠标。
         // 参数：p1 = cameo 全局序号（0 起），p2 未用。
         if (opcode == 16) {
-            // p1 = tab 序号（0..3），p2 = 该 tab 内 cameo 序号（0..74）。
-            // 原因：SelectClass::Array() 是「4 tab × 75 槽」的连续数组，
-            //       全局线性序号与侧栏显示顺序不一致（实测 E1 在 tab=2/cameo=0），
-            //       必须按 tab 基址 + index 定位。
-            int const wantTab = (int)p1;
-            int const wantIdx = (int)p2;
-            int seen = 0;
+            // **按类型名定位 cameo**（这才是 NEKO 的 by-type 语义，produce selector=4）。
+            // 为什么不按索引：实测 obs 镜像与 SelectClass 实际槽位对不上（idx=1/2 产出同一种建筑），
+            // 索引不可靠；而类型名是稳定标识。
+            // 做法：p1 = 类型名 hash（Fnv1a），扫 4 个 tab 的 StripClass::Cameos，
+            //       用 ItemType + ItemIndex 反查类型名，命中后 SetTab(t) 再点该 cameo。
+            unsigned long const wantHash = (unsigned long)p1;
             SelectClass* target = nullptr;
-            // 实测（cameodump）：SelectClass::Array() 里前面连续的条目 strip 全部相同，
-            // idx 连续 0..N —— 说明这里就是**当前激活 tab 的可见 cameo 槽位**，不是 4×75 全量。
-            // 因此直接用 cameo 序号索引即可（tab 参数仅保留用于日志/校验）。
-            (void)wantTab;
-            if (wantIdx >= 0 && wantIdx < 75) {
-                SelectClass* const pSel = SelectClass::Array();
-                SelectClass& sc = pSel[wantIdx];
-                if (sc.ID == SelectClass::ButtonID) {
-                    target = &sc;
-                    LogFmt("cameoact: wantIdx=%d arrSlot=%d self=%08X strip=%08X idx=%d",
-                           wantIdx, wantIdx, (unsigned)(uintptr_t)target,
-                           (unsigned)(uintptr_t)sc.Strip, sc.Index);
+            ShadowCameoResetIfNewMatch();
+            {
+                SidebarClass* const pSb = &SidebarClass::Instance;
+                // MO/Ares 正解：只用 AddCameo shadow map，不读 BuildType。
+                for (int i = 0; i < g_shadowCameoCount && !target; ++i) {
+                    ShadowCameo const& e = g_shadowCameos[i];
+                    TechnoTypeClass* const pT = reinterpret_cast<TechnoTypeClass*>(
+                        TechnoTypeFromCameo((AbstractType)e.absType, e.itemIndex));
+                    if (!pT)
+                        continue;
+                    if ((unsigned long)Fnv1a(pT->ID) != wantHash &&
+                        (unsigned long)Fnv1a(pT->Name) != wantHash)
+                        continue;
+                    int const t = e.tab;
+                    int const ci = e.cameo;
+                    StripClass* const pStrip = SidebarStripForTab(t);
+                    if (!pStrip)
+                        continue;
+                    LogFmt("cameoact: shadow-matched %s at tab=%d cameo=%d", pT->ID, t, ci);
+                    if (pSb->ActiveTabIndex != t) {
+                        int const prev = pSb->ActiveTabIndex;
+                        pSb->SetTab(t);
+                        LogFmt("cameoact: SetTab %d -> %d (now %d)", prev, t, pSb->ActiveTabIndex);
+                    }
+                    SelectClass* const pSel = SelectClass::Array();
+                    for (int si = 0; si < 4 * 75; ++si) {
+                        SelectClass& sc = pSel[si];
+                        if (sc.ID != SelectClass::ButtonID)
+                            continue;
+                        if (sc.Strip != pStrip || sc.Index != ci)
+                            continue;
+                        target = &sc;
+                        LogFmt("cameoact: slot=%d self=%08X strip=%08X idx=%d",
+                               si, (unsigned)(uintptr_t)target,
+                               (unsigned)(uintptr_t)sc.Strip, sc.Index);
+                        break;
+                    }
                 }
             }
             if (!target) {
-                LogFmt("cameoact: cameo tab=%d idx=%d not found", wantTab, wantIdx);
+                LogFmt("cameoact: type hash %08X not found in sidebar", (unsigned)wantHash);
                 err = 24;
             } else {
                 typedef bool (__thiscall* ActionFn)(void*, int, unsigned*, int);
                 ActionFn const action = reinterpret_cast<ActionFn>(0x6AAD00u);
                 // GadgetFlag: 常见取值 LeftPress/LeftRelease/LeftHeld；先用 1（按下）试。
+                // 真实点击是「按下 + 抬起」两个事件（GadgetFlag LeftPress=1, LeftUp=8）。
+                // 只发 LeftPress 时 Action 返回 1 但 key=0、生产不启动（实测 GAPILE）；
+                // 之前偶然成功是时序巧合。这里按真实点击顺序发两次。
                 unsigned key = 0;
-                LogFmt("cameoact: calling Action(flags=%d) ...", 1);
+                LogFmt("cameoact: Action(LeftPress) ...");
                 FlushLog();
-                bool const r = action(target, 1, &key, 0);
-                LogFmt("cameoact: Action returned %d, key=%08X", (int)r, key);
+                bool const r1 = action(target, 1 /*LeftPress*/, &key, 0);
+                LogFmt("cameoact: Action press -> %d key=%08X", (int)r1, key);
+                FlushLog();
+                bool const r2 = action(target, 8 /*LeftUp*/, &key, 0);
+                LogFmt("cameoact: Action up    -> %d key=%08X", (int)r2, key);
             }
             FlushLog();
             SlotSetResult(s, err == 0 ? 1 : -err, frame);
@@ -4932,15 +5649,35 @@ void ProcessCommands()
             case 3:                         // stop：回守卫
                 pT->QueueMission(Mission::Guard, false);
                 break;
-            case 4:                         // deploy：MCV 展开
-                if (pT->WhatAmI() == AbstractType::Unit) {
-                    UnitClass* pU = reinterpret_cast<UnitClass*>(pT);
-                    if (!pU->TryToDeploy())
-                        pU->Deploy();       // 兜底：直接置部署任务
-                } else {
+            case 4: {                       // deploy：MCV 展开
+                if (pT->WhatAmI() != AbstractType::Unit) {
                     err = 4;
+                    break;
                 }
+                UnitClass* const pU = reinterpret_cast<UnitClass*>(pT);
+                UnitTypeClass* const pUT = pU->Type;
+                BuildingTypeClass* const pInto = pUT ? pUT->DeploysInto : nullptr;
+                CellStruct const nearCell = pU->GetMapCoords();
+                int const before = CountDeployedBuildings(pU->Owner, pInto);
+                bool const tried = pU->TryToDeploy();
+                if (!tried)
+                    pU->Deploy();       // 兜底：直接置部署任务
+                TechnoClass* const pBld = FindDeployedBuilding(pU->Owner, pInto, nearCell);
+                int const after = CountDeployedBuildings(pU->Owner, pInto);
+                if (pBld && after > before) {
+                    postState = kPost_Yes;       // 真的看到了新建筑
+                    postEntityId = EntityIdFor(pBld);
+                } else if (tried || pU->Deploying || pU->Deployed || pU->InLimbo) {
+                    postState = kPost_Pending;   // 已受理，产物要等后续帧
+                } else {
+                    postState = kPost_No;        // 回执 accepted，但没有发生部署
+                }
+                LogFmt("deploy: unit=%d into=%s tried=%d post=%ld bld=%ld before=%d after=%d",
+                       (int)pT->GetArrayIndex(), pInto ? pInto->ID : "-", tried ? 1 : 0,
+                       postState, postEntityId, before, after);
+                FlushLog();
                 break;
+            }
             // mission（opcode 9，v9 / 需求 R3 的通用承载）：直接把单位任务设成 Mission 下标。
             // p1 = Mission 枚举下标 0..31（名字表 0x816CAC，见 docs/actions.md §2），
             // p2 = 目标实体 id（<= 0 = 不带目标）。带目标的任务（Enter/Capture/Unload/Repair…）
@@ -4958,6 +5695,59 @@ void ProcessCommands()
                         break;
                     }
                     pT->SetTarget(pTgt);
+                    // Enter 是特殊目标交互：直接 QueueMission/ClickedMission 都会让引擎把
+                    // 运输载具当成"进入后即消失"的目标（实测 IFV/BlackHawk 消失，乘客没进）。
+                    // 对运输载具走 FootClass 的入舱原语（Phobos DoEnterNow 同序）：
+                    //   Limbo -> 清链路/桥 -> AddPassenger -> Transporter
+                    // 只有相邻时执行；不相邻只设置目的地，避免再次触发引擎的破坏性 Enter。
+                    AbstractType const tw = pTgt->WhatAmI();
+                    TechnoTypeClass* const pTransType = pTgt->GetTechnoType();
+                    bool const isTransport = ((tw == AbstractType::Unit || tw == AbstractType::Aircraft)
+                                              && pTransType && pTransType->Passengers > 0);
+                    if (m == Mission::Enter && isTransport) {
+                        CellStruct const a = pT->GetMapCoords();
+                        CellStruct const b = pTgt->GetMapCoords();
+                        int const dx = (int)a.X - (int)b.X;
+                        int const dy = (int)a.Y - (int)b.Y;
+                        if (dx >= -1 && dx <= 1 && dy >= -1 && dy <= 1
+                            && pTgt->Passengers.NumPassengers < pTransType->Passengers) {
+                            FootClass* const pF = reinterpret_cast<FootClass*>(pT);
+                            bool const okLimbo = pF->Limbo();
+                            pF->OnBridge = false;
+                            pF->NextObject = nullptr;
+                            pF->QueueUpToEnter = nullptr;
+                            pF->FrozenStill = true;
+                            pF->SetSpeedPercentage(0.0);
+                            pTgt->AddPassenger(pF);
+                            pF->Transporter = pTgt;
+                            LogFmt("mission: Enter direct inf=%d transport=%d limbo=%d passengers=%d/%d",
+                                   pF->GetArrayIndex(), pTgt->GetArrayIndex(), okLimbo ? 1 : 0,
+                                   pTgt->Passengers.NumPassengers, pTransType->Passengers);
+                            FlushLog();
+                            err = 0;
+                        } else {
+                            CellClass* const pTargetCell = pTgt->GetCell();
+                            if (pTargetCell)
+                                pT->SetDestination(pTargetCell, true);
+                            LogFmt("mission: Enter deferred inf=%d transport=%d dist=(%d,%d) passengers=%d/%d",
+                                   pT->GetArrayIndex(), pTgt->GetArrayIndex(), dx, dy,
+                                   pTgt->Passengers.NumPassengers, pTransType->Passengers);
+                            FlushLog();
+                            err = 0;
+                        }
+                        break;
+                    }
+                    if (m == Mission::Enter) {
+                        CellClass* const pTargetCell = pTgt->GetCell();
+                        bool const clicked = pT->ClickedMission(m, pTgt, pTargetCell, pTargetCell);
+                        LogFmt("mission: Enter clicked=%d inf=%d target=%d cell=(%d,%d)",
+                               clicked ? 1 : 0, pT->GetArrayIndex(), pTgt->GetArrayIndex(),
+                               pTargetCell ? (int)pTargetCell->MapCoords.X : -1,
+                               pTargetCell ? (int)pTargetCell->MapCoords.Y : -1);
+                        FlushLog();
+                        if (clicked)
+                            break;
+                    }
                 }
                 pT->QueueMission(m, true);  // true = 立即开始该任务
                 break;
@@ -4967,11 +5757,12 @@ void ProcessCommands()
             }
         }
         long const status = StatusFromErr(err);
-        SlotSetResult(s, status, frame);
+        SlotSetResult(s, status, frame, kPre_None, 0, postState, postEntityId);
         g_ctrl->last_status = status;
         g_ctrl->cmd_err = (status < 0) ? status : 0;
         g_ctrl->last_fault = s.fault;
-        IdemRecord(s.req_lo, s.req_hi, status, frame, s.fault, s.pre_state, s.pre_reason);
+        IdemRecord(s.req_lo, s.req_hi, status, frame, s.fault, s.pre_state, s.pre_reason,
+                   postState, postEntityId);
         g_ctrl->cmd_done++;
     }
 }
@@ -5551,6 +6342,457 @@ DEFINE_HOOK(0x4C98B0, YRHook_FactoryCtor_Probe, 0x5)
     return 0;
 }
 
+// ---- Ares 侧栏 cameo（MO）------------------------------------------------
+// Ares 用 RulesExt::TabCameos[4]（DynamicVectorClass<CameoDataStruct>）替代 stock
+// StripClass::Cameos 绘制；stock 字段在 MO 上为 0，所以必须找 Ares 的向量。
+struct AresCameo
+{
+    int itemIndex;          // +0x00
+    int itemType;           // +0x04
+    unsigned char isAlt;    // +0x08
+    unsigned char pad0[3];
+    FactoryClass* currentFactory; // +0x0C
+    unsigned int unknown10; // +0x10
+    int progressValue;      // +0x14
+    unsigned char progressChanged; // +0x18
+    unsigned char pad1[3];
+    unsigned char rest[0x34 - 0x1C];
+};
+struct AresCameoVec
+{
+    void* vtable;           // +0x00
+    AresCameo* items;       // +0x04
+    int capacity;           // +0x08
+    unsigned char initialized; // +0x0C
+    unsigned char allocated;   // +0x0D
+    unsigned short pad0;       // +0x0E
+    int count;              // +0x10
+    int capacityIncrement;  // +0x14
+};
+static AresCameoVec* g_aresCameoVec = nullptr;
+static int g_aresCameoFound = 0;
+
+static bool AresCameoPlausible(AresCameoVec* v, uintptr_t moduleBase, size_t moduleSize)
+{
+    if (!v || !v->vtable || !v->initialized)
+        return false;
+    uintptr_t const vt = (uintptr_t)v->vtable;
+    if (vt < moduleBase || vt >= moduleBase + moduleSize)
+        return false;
+    if (v->count < 0 || v->count > 75 || v->capacity < v->count)
+        return false;
+    if (v->count > 0) {
+        uintptr_t const items = (uintptr_t)v->items;
+        if (!items || (items >= moduleBase && items < moduleBase + moduleSize))
+            return false;
+        for (int i = 0; i < v->count; ++i) {
+            AresCameo const& c = v->items[i];
+            if (c.itemType < 0 || c.itemType > 40)
+                return false;
+            if (c.itemIndex < -1 || c.itemIndex > 3000)
+                return false;
+            if (c.progressValue < 0 || c.progressValue > 1000)
+                return false;
+        }
+    }
+    return true;
+}
+
+static void FindAresCameos()
+{
+    if (g_aresCameoFound)
+        return;
+    HMODULE const h = GetModuleHandleA("Ares.dll");
+    if (!h)
+        return;
+    auto const dos = reinterpret_cast<IMAGE_DOS_HEADER*>(h);
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE)
+        return;
+    auto const nt = reinterpret_cast<IMAGE_NT_HEADERS*>(reinterpret_cast<char*>(h) + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE)
+        return;
+    size_t const imageSize = nt->OptionalHeader.SizeOfImage;
+    auto const sec = IMAGE_FIRST_SECTION(nt);
+    for (int si = 0; si < nt->FileHeader.NumberOfSections; ++si) {
+        if (!(sec[si].Characteristics & IMAGE_SCN_MEM_WRITE))
+            continue;
+        unsigned char* p = reinterpret_cast<unsigned char*>(h) + sec[si].VirtualAddress;
+        unsigned char* const end = p + sec[si].Misc.VirtualSize;
+        for (; p + sizeof(AresCameoVec) * 4 <= end; p += 4) {
+            AresCameoVec* const v = reinterpret_cast<AresCameoVec*>(p);
+            if (!AresCameoPlausible(&v[0], (uintptr_t)h, imageSize)
+                || !AresCameoPlausible(&v[1], (uintptr_t)h, imageSize)
+                || !AresCameoPlausible(&v[2], (uintptr_t)h, imageSize)
+                || !AresCameoPlausible(&v[3], (uintptr_t)h, imageSize))
+                continue;
+            if (v[0].vtable != v[1].vtable || v[0].vtable != v[2].vtable || v[0].vtable != v[3].vtable)
+                continue;
+            if (v[0].count <= 0)
+                continue;
+            // 4 个 tab 的 cameo 数应与 stock SidebarClass::Tabs 的 CameoCount 一致；
+            // stock 字段在 MO 上仍能读到正确的数量（3,0,0,0）。
+            SidebarClass* const pSb = &SidebarClass::Instance;
+            bool countsMatch = true;
+            for (int t = 0; t < 4; ++t) {
+                int cc = (pSb->Tabs[t].CameoCount > 0 && pSb->Tabs[t].CameoCount <= 75)
+                             ? pSb->Tabs[t].CameoCount : 0;
+                if (v[t].count != cc) { countsMatch = false; break; }
+            }
+            if (!countsMatch)
+                continue;
+            g_aresCameoVec = v;
+            g_aresCameoFound = 1;
+            LogFmt("ares-cameo: found vector at %08X counts=%d,%d,%d,%d items=%08X",
+                   (unsigned)(uintptr_t)v, v[0].count, v[1].count, v[2].count, v[3].count,
+                   (unsigned)(uintptr_t)v[0].items);
+            FlushLog();
+            return;
+        }
+    }
+}
+
+static int AresCameoReport(unsigned* addr, int counts[4], int* i1, int* t1, int* v1, unsigned* cf1)
+{
+    FindAresCameos();
+    if (!g_aresCameoFound)
+        return 0;
+    if (addr) *addr = (unsigned)(uintptr_t)g_aresCameoVec;
+    for (int i = 0; i < 4; ++i) counts[i] = g_aresCameoVec[i].count;
+    if (g_aresCameoVec[0].count > 1) {
+        AresCameo const& c = g_aresCameoVec[0].items[1];
+        if (i1) *i1 = c.itemIndex;
+        if (t1) *t1 = c.itemType;
+        if (v1) *v1 = c.progressValue;
+        if (cf1) *cf1 = (unsigned)(uintptr_t)c.currentFactory;
+    }
+    return 1;
+}
+
+static void RequestSidebarRepaint()
+{
+    SidebarClass& sb = SidebarClass::Instance;
+    sb.SidebarNeedsRedraw = true;
+    sb.SidebarBackgroundNeedsRedraw = true;
+    for (int t = 0; t < 4; ++t) {
+        sb.Tabs[t].AllowedToDraw = true;
+        sb.Tabs[t].NeedsRedraw = true;
+    }
+}
+
+static void TraceLogFmt(char const* fmt, ...)
+{
+    char buf[512]{};
+    va_list ap;
+    va_start(ap, fmt);
+    _vsnprintf_s(buf, sizeof(buf), _TRUNCATE, fmt, ap);
+    va_end(ap);
+    lstrcatA(buf, "\r\n");
+    char path[MAX_PATH]{};
+    GetModuleFileNameA(nullptr, path, MAX_PATH);
+    for (int i = (int)lstrlenA(path) - 1; i >= 0; --i) {
+        if (path[i] == 92) { path[i + 1] = 0; break; }
+    }
+    lstrcatA(path, "yr_trace.log");
+    HANDLE h = CreateFileA(path, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                           nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h != INVALID_HANDLE_VALUE) {
+        DWORD written = 0;
+        WriteFile(h, buf, (DWORD)lstrlenA(buf), &written, nullptr);
+        CloseHandle(h);
+    }
+}
+
+#define TRACE_BUILDING(tag, p) \
+    TraceLogFmt("%s this=%08X bstate=%d build=%d actual=%d limbo=%d ret=%08X", \
+                tag, (unsigned)(uintptr_t)(p), (int)(p)->BState, (p)->HasBuildUp ? 1 : 0, \
+                (p)->ActuallyPlacedOnMap ? 1 : 0, (p)->InLimbo ? 1 : 0, \
+                (unsigned)R->Stack<DWORD>(0))
+
+DEFINE_HOOK(0x443860, YRHook_Trace_Unlimbo, 6)
+{
+    BuildingClass* const p = reinterpret_cast<BuildingClass*>(R->ECX());
+    if (p) TRACE_BUILDING("unlimbo", p);
+    return 0;
+}
+
+DEFINE_HOOK(0x445F80, YRHook_Trace_Place, 5)
+{
+    BuildingClass* const p = reinterpret_cast<BuildingClass*>(R->ECX());
+    if (p) TRACE_BUILDING("place", p);
+    return 0;
+}
+
+DEFINE_HOOK(0x442CCF, YRHook_Trace_HasBuildUp, 7)
+{
+    BuildingClass* const p = reinterpret_cast<BuildingClass*>(R->ESI());
+    if (p) TRACE_BUILDING("set-build-up", p);
+    return 0;
+}
+
+DEFINE_HOOK(0x446A6E, YRHook_Trace_ActualPlaced, 7)
+{
+    BuildingClass* const p = reinterpret_cast<BuildingClass*>(R->EBP());
+    if (p) TRACE_BUILDING("set-actual", p);
+    return 0;
+}
+
+DEFINE_HOOK(0x447780, YRHook_Trace_BeginMode, 6)
+{
+    BuildingClass* const p = reinterpret_cast<BuildingClass*>(R->ECX());
+    int const mode = R->Stack<int>(0x4);
+    if (p) TraceLogFmt("begin-mode this=%08X mode=%d bstate=%d build=%d actual=%d limbo=%d",
+                       (unsigned)(uintptr_t)p, mode, (int)p->BState, p->HasBuildUp ? 1 : 0,
+                       p->ActuallyPlacedOnMap ? 1 : 0, p->InLimbo ? 1 : 0);
+    return 0;
+}
+
+typedef bool (__fastcall *TraceBoolFn)(void*);
+
+DEFINE_HOOK(0x44D655, YRHook_Trace_UnlimboBranch1, 5)
+{
+    bool const r = reinterpret_cast<TraceBoolFn>(0x65ae30)(reinterpret_cast<void*>(R->ECX()));
+    TraceLogFmt("unlimbo-branch1 this=%08X r=%d", (unsigned)R->ECX(), r ? 1 : 0);
+    R->EAX(r ? 1 : 0);
+    return 0x44D65A;
+}
+
+DEFINE_HOOK(0x44D664, YRHook_Trace_UnlimboBranch2, 5)
+{
+    bool const r = reinterpret_cast<TraceBoolFn>(0x50b730)(reinterpret_cast<void*>(R->ECX()));
+    TraceLogFmt("unlimbo-branch2 owner=%08X r=%d", (unsigned)R->ECX(), r ? 1 : 0);
+    R->EAX(r ? 1 : 0);
+    return 0x44D669;
+}
+
+DEFINE_HOOK(0x44D66D, YRHook_Trace_UnlimboBranch3, 8)
+{
+    DWORD const lhs = R->EDI();
+    DWORD const rhs = *reinterpret_cast<DWORD*>(R->ESI() + 0x21c);
+    TraceLogFmt("unlimbo-branch3 edi=%08X owner=%08X eq=%d", lhs, rhs, lhs == rhs ? 1 : 0);
+    return (lhs != rhs) ? 0x44D690 : 0x44D675;
+}
+
+typedef void (__thiscall *TracePlaceFn)(void*, unsigned char);
+
+// 0x44D686 是 Unlimbo 内部的 push 0 / mov ecx,esi / call [eax+0x4dc]（10 字节）。
+// 自动 place 时跳过这次提前 Place，让引擎走后面的正常 mission/buildup 路径。
+DEFINE_HOOK(0x44D686, YRHook_AutoUnlimbo_SkipEarlyPlace, 0xA)
+{
+    if (g_autoUnlimbo) {
+        g_autoUnlimbo = 0;
+        TraceLogFmt("auto-unlimbo: skip early place this=%08X", (unsigned)R->ECX());
+        return 0x44D690;
+    }
+    TracePlaceFn const fn = *reinterpret_cast<TracePlaceFn*>(R->EAX() + 0x4dc);
+    fn(reinterpret_cast<void*>(R->ECX()), 0);
+    return 0x44D690;
+}
+
+static bool FactoryStillShowsCameo(FactoryClass* pF)
+{
+    if (!pF)
+        return false;
+    if (pF->Object) {
+        // 建筑仍在 limbo = 正在生产/已完工待放，cameo 要保留进度与“就绪”；
+        // 已落地（InLimbo=0）的残留 Object 才算过期。
+        if (pF->Object->WhatAmI() == AbstractType::Building && !pF->Object->InLimbo)
+            return false;
+        return true;
+    }
+    // 生产开始后的一段时间内 FactoryClass::Object 可能仍为空（对象要到完工才挂上），
+    // 但 Production.Value 已在 1..53 之间推进；这段必须保留 cameo，否则建造进度动画会消失。
+    if (pF->Production.Value > 0 && pF->Production.Value < 54)
+        return true;
+    return pF->QueuedObjects.Count > 0;
+}
+
+// 在 stock cameo 绘制读取 CurrentFactory 之前，把“工厂已空”的 stock BuildType 清掉。
+// Ares 的 RulesExt::TabCameos 只是绘制源；stock TabDataStruct 仍会被绘制代码读取。
+DEFINE_HOOK(0x6A9812, YRHook_CameoDraw_ClearStockFactory, 0x5)
+{
+    if (!g_obs || !g_obs->in_match)
+        return 0;
+    char* const e = reinterpret_cast<char*>(R->EAX());
+    if (!e)
+        return 0;
+    FactoryClass* const f = *reinterpret_cast<FactoryClass**>(e + 0x64);
+    if (f && !FactoryStillShowsCameo(f)) {
+        *reinterpret_cast<FactoryClass**>(e + 0x64) = nullptr;
+        *reinterpret_cast<long*>(e + 0x68) = 0;   // unknown_10 / ready flag
+        *reinterpret_cast<long*>(e + 0x6C) = 0;   // Progress.Value
+    }
+    return 0;
+}
+
+static bool AresCameoClearIdle()
+{
+    FindAresCameos();
+    if (!g_aresCameoFound)
+        return false;
+    bool changed = false;
+    for (int t = 0; t < 4; ++t) {
+        AresCameoVec& v = g_aresCameoVec[t];
+        for (int i = 0; i < v.count; ++i) {
+            AresCameo& c = v.items[i];
+            FactoryClass* const cf = c.currentFactory;
+            bool live = false, active = false;
+            if (cf) {
+                for (auto const& pF : FactoryClass::Array) {
+                    if (pF == cf) {
+                        live = true;
+                        active = FactoryStillShowsCameo(pF);
+                        break;
+                    }
+                }
+            }
+            if (!live || !active) {
+                if (c.currentFactory || c.progressValue != 0 || c.unknown10 != 0) {
+                    c.currentFactory = nullptr;
+                    c.unknown10 = 0;
+                    c.progressValue = 0;
+                    c.progressChanged = 0;
+                    changed = true;
+                }
+            }
+        }
+    }
+    return changed;
+}
+
+// TabCameoListClass::Draw 入口（0x6A956E，7 字节 = push ebx/ebp/edi + mov byte [esi+0x3c],0）。
+// 必须在这里清，而不是 SidebarClass::Draw 之后：cameo 的实际绘制发生在 SidebarClass::Draw 之前/内部。
+DEFINE_HOOK(0x6A956E, YRHook_CameoDrawEntry_ClearAres, 0x7)
+{
+    if (g_obs && g_obs->in_match)
+        AresCameoClearIdle();
+    return 0;
+}
+
+// 侧栏“等待”最终兜底：在 SidebarClass::Draw（0x6A6C30）前，把本机玩家
+// “无产物、无队列却仍处于 IsSuspended/已完工”的工厂强制归零，并清掉指向它的 cameo。
+// 根因是引擎/扩展在 place 落地后会把同一工厂重新写成 susp=1、Value=54；SetObject/Suspend
+// 都没有被调用（实测计数为 0），因此只能在绘制前覆盖状态。
+DEFINE_HOOK(0x6A6C30, YRHook_SidebarDraw_ClearWaiting, 0x9)
+{
+    // 只在局内跑：主菜单/载入阶段 SidebarClass 与 FactoryClass::Array 尚未建立，
+    // 提前访问会触发 Fatal Error（实测 2026-10-20）。
+    ++g_drawCalls;
+    if (!g_obs || !g_obs->in_match)
+        return 0;
+    HouseClass* const me = HouseClass::CurrentPlayer;
+    if (!me)
+        return 0;
+    bool changed = false;
+    for (auto const& pF : FactoryClass::Array) {
+        if (!pF || pF->Owner != me)
+            continue;
+        if (pF->Object || pF->QueuedObjects.Count > 0)
+            continue;                       // 正在生产/排队：保留
+        if (pF->IsSuspended || pF->Production.Value != 0) {
+            pF->IsSuspended = false;
+            pF->IsManual = false;
+            pF->OnHold = false;
+            pF->Production.Value = 0;
+            pF->Production.Rate = 0;
+            pF->Production.Step = 1;
+            pF->Production.HasChanged = false;
+            pF->Production.Timer.Stop();
+            changed = true;
+        }
+    }
+    SidebarClass* const pSb = &SidebarClass::Instance;
+    for (int t = 0; t < 4; ++t) {
+        StripClass& stc = pSb->Tabs[t];
+        int const cc = (stc.CameoCount > 0 && stc.CameoCount <= 75) ? stc.CameoCount : 0;
+        for (int ci = 0; ci < cc; ++ci) {
+            BuildType& bt = stc.Cameos[ci];
+            FactoryClass* const cf = bt.CurrentFactory;
+            bool const idleFactory = cf && cf->Owner == me && !cf->Object
+                                     && cf->QueuedObjects.Count == 0;
+            if (idleFactory || (!cf && bt.Progress.Value >= 54)) {
+                if (bt.CurrentFactory || bt.Progress.Value != 0) {
+                    bt.CurrentFactory = nullptr;
+                    bt.Progress.Value = 0;
+                    bt.Progress.Rate = 0;
+                    bt.Progress.HasChanged = false;
+                    bt.Progress.Timer.Stop();
+                    stc.NeedsRedraw = true;
+                    RequestSidebarRepaint();
+                    changed = true;
+                }
+            }
+        }
+    }
+    // Ares 的侧栏绘制用的是 RulesExt::TabCameos，而不是 stock StripClass::Cameos。
+    // 找到该向量后，把“已无产物/无队列的工厂”或“已失效工厂指针”从 cameo 上摘掉，
+    // 否则 Ares 会继续按 CurrentFactory 画“等待/0%”。
+    FindAresCameos();
+    if (g_aresCameoFound) {
+        for (int t = 0; t < 4; ++t) {
+            AresCameoVec& v = g_aresCameoVec[t];
+            for (int i = 0; i < v.count; ++i) {
+                AresCameo& c = v.items[i];
+                FactoryClass* const cf = c.currentFactory;
+                bool live = false, active = false;
+                if (cf) {
+                    for (auto const& pF : FactoryClass::Array) {
+                        if (pF == cf) {
+                            live = true;
+                            active = FactoryStillShowsCameo(pF);
+                            break;
+                        }
+                    }
+                }
+                if (!live || !active) {
+                    if (c.currentFactory || c.progressValue != 0 || c.unknown10 != 0) {
+                        c.currentFactory = nullptr;
+                        c.unknown10 = 0;
+                        c.progressValue = 0;
+                        c.progressChanged = 0;
+                        changed = true;
+                    }
+                }
+            }
+        }
+    }
+    if (changed && g_ctrl && (g_ctrl->currentFrame % 30) == 0)
+        LogFmt("sidebar-draw: cleared waiting factory/cameo at frame %ld", (long)g_ctrl->currentFrame);
+    return 0;
+}
+
+// 诊断：记录 FactoryClass::Suspend/Unsuspend/StartProduction 的调用。
+// Suspend 入口 5 字节 = mov al,[ecx+0x70] + xor edx,edx，刚好两条完整指令。
+DEFINE_HOOK(0x4C9E60, YRHook_Suspend_Probe, 0x5)
+{
+    ++g_suspendCalls;
+    if (R->Stack<DWORD>(0x4))
+        ++g_suspendManual;
+    g_suspendCaller = (long)R->Stack<DWORD>(0x0);
+    if (g_ctrl) g_suspendLastFrame = g_ctrl->currentFrame;
+    return 0;
+}
+
+// SetObject 入口 4 字节 = sub esp,0xc + push esi。
+DEFINE_HOOK(0x4C9E10, YRHook_SetObject_Probe, 0x6)
+{
+    ++g_setObjectCalls;
+    return 0;
+}
+
+// Unsuspend 入口 6 字节 = sub esp,0xc + push esi + mov esi,ecx。
+DEFINE_HOOK(0x4C9EA0, YRHook_Unsuspend_Probe, 0x6)
+{
+    ++g_unsuspendCalls;
+    return 0;
+}
+
+// StartProduction 入口 4 字节 = push esi + mov esi,ecx + push edi。
+DEFINE_HOOK(0x4CA5A0, YRHook_StartProduction_Probe, 0x7)
+{
+    ++g_startProdCalls;
+    return 0;
+}
+
 DEFINE_HOOK(0x4C9C70, YRHook_DemandProduction_Probe, 0x5)
 {
     if (!g_probeBeginProd)
@@ -5574,6 +6816,7 @@ DEFINE_HOOK(0x4C9FF0, YRHook_AbandonProduction_Probe, 0x6)
 
 DEFINE_HOOK(0x4CA1A0, YRHook_CompletedProduction_Probe, 0x5)
 {
+    ++g_completedCalls;
     if (!g_probeBeginProd)
         return 0;
     LogFmt("completed-prod: this=%08X caller=%08X", (unsigned)R->ECX(), (unsigned)R->Stack<DWORD>(0x0));
