@@ -416,7 +416,7 @@ Start-ScheduledTask -TaskName 'VOLKNET-MO-Launch'
 
 - 配置文件是 `E:\Mental Omega\RA_r.ini`（**不是** `SPAWN.INI`；MO 的 cncnet5 会重写后者）。
 - 钩子清单是 `E:\Mental Omega\yr_hook.dll.inj`，Ares 占用的站点已剔除。
-- 2026-10-20 已把当前构建（obs v11 / ctrl v5，233,472 B，`2B58FD44…`）复制到 MO；旧 DLL/配置/日志在 `_yr_hook_backup_20261019_080537`。
+- 2026-10-21 已把当前构建（obs v11 / ctrl v5，233,984 B，`3C57CFCA…`）复制到 MO；旧 DLL/配置/日志在 `_yr_hook_backup_20261019_080537`，重复 hook DLL 归档在 `_yr_hook_archive_20261021`。
 - 启动后日志确认 `ctrl v5`、`obs layout v11`、`match: begin`；`Bridge(E:\Mental Omega).attach()` 读取和 `stop` 写入均可用。
 - MO 仍有 CopyProtect 两处签名失配、spawn 调用点 FAIL（cncnet5 抢开局），均为已知预期，不影响钩子加载和观测。
 
@@ -552,8 +552,26 @@ py -3 tools/protocol_contract.py --instance "E:\Mental Omega" 静态+活段均�
 - 生产完成、未放置时“就绪”正常；建造中进度动画保留。
 - place 后侧栏覆盖层消失；自动放置能看到落地 buildup 动画（用户目视确认）。
 - 数据侧：place accepted、frame 推进、owned_buildings 增加、production() 清空，进程无崩溃。
-- 当前构建：233,472 B / MD5 2B58FD441A5655F366D4772AFCB0AB86。
+- 6.7 验证构建：233,472 B / MD5 2B58FD441A5655F366D4772AFCB0AB86。
 - 注意：Ares 向量靠内存扫描定位，换 Ares 版本后要重新确认；opcode 26/27 与 yr_trace.log 是定位用诊断，可后续清理。
+
+### 6.8 战役侧栏崩溃修复（2026-10-21）
+
+症状：从客户端或直接 Syringe 拉起战役（AREDDAWN.MAP）后数十秒内 C0000005，Ares 异常栈返回地址为 `0x6A9812`，崩溃 EIP 在 `yr_hook.dll` 的 cameo 回调内。
+
+根因：
+- `0x6A9812` 的原指令是 `mov ecx,[ecx+0x64]`，cameo 条目指针在 **ECX**；旧实现取 `R->EAX()`，把 EAX 当成条目指针。战役里 EAX=0x90C3C033，`+0x64` 得到的“工厂”是野指针，`FactoryStillShowsCameo` 解引用即崩。
+- 根目录的 `yr_hook_prev.dll` / `yr_hook_backup_20261019_184147.dll` 也会被 Syringe 当成独立 hook DLL 加载，导致同一批地址有多份 hook；已移到 `_yr_hook_archive_20261021`。
+
+修法：
+- 改用 `R->ECX()`，先 `IsBadReadPtr(e,0x70)`；
+- 工厂指针先用 `IsLiveFactory` 验证仍在 `FactoryClass::Array` 中，再调用 `FactoryStillShowsCameo`；
+- `SidebarClass::Draw` 的 stock cameo 兜底同样验证 `BuildType::CurrentFactory`。
+
+验证：
+- 战役连续两次拉起（60s / 45s）无崩溃；`yr_hook.log` 有 `obs: pre-sidebar`，侧栏绘制路径已实际执行。
+- Syringe 日志只识别 `yr_hook.dll`，`Done (2571 hooks added)`。
+- 当前构建：233,984 B / MD5 `3C57CFCAB425968BF71454A6C811BFE2`。
 
 ---
 

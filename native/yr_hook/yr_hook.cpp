@@ -6588,6 +6588,17 @@ DEFINE_HOOK(0x44D686, YRHook_AutoUnlimbo_SkipEarlyPlace, 0xA)
     return 0x44D690;
 }
 
+static bool IsLiveFactory(FactoryClass* pF)
+{
+    if (!pF)
+        return false;
+    for (auto const& cur : FactoryClass::Array) {
+        if (cur == pF)
+            return true;
+    }
+    return false;
+}
+
 static bool FactoryStillShowsCameo(FactoryClass* pF)
 {
     if (!pF)
@@ -6608,15 +6619,20 @@ static bool FactoryStillShowsCameo(FactoryClass* pF)
 
 // 在 stock cameo 绘制读取 CurrentFactory 之前，把“工厂已空”的 stock BuildType 清掉。
 // Ares 的 RulesExt::TabCameos 只是绘制源；stock TabDataStruct 仍会被绘制代码读取。
+//
+// 注意 0x6A9812 的原指令是 `mov ecx,[ecx+0x64]`：BuildType* 在 **ECX**，不是 EAX。
+// 旧实现误读 EAX，把任意值当成 BuildType*，再解引用 +0x64 得到野指针
+// （战役实测 EAX=0x90C3C033，崩溃于 FactoryClass 读取）。
 DEFINE_HOOK(0x6A9812, YRHook_CameoDraw_ClearStockFactory, 0x5)
 {
     if (!g_obs || !g_obs->in_match)
         return 0;
-    char* const e = reinterpret_cast<char*>(R->EAX());
-    if (!e)
+    char* const e = reinterpret_cast<char*>(R->ECX());
+    if (!e || IsBadReadPtr(e, 0x70))
         return 0;
     FactoryClass* const f = *reinterpret_cast<FactoryClass**>(e + 0x64);
-    if (f && !FactoryStillShowsCameo(f)) {
+    // 失效/野工厂指针直接清；仍存活的工厂只在“确实没有产物、队列为空”时清。
+    if (f && (!IsLiveFactory(f) || !FactoryStillShowsCameo(f))) {
         *reinterpret_cast<FactoryClass**>(e + 0x64) = nullptr;
         *reinterpret_cast<long*>(e + 0x68) = 0;   // unknown_10 / ready flag
         *reinterpret_cast<long*>(e + 0x6C) = 0;   // Progress.Value
@@ -6707,9 +6723,12 @@ DEFINE_HOOK(0x6A6C30, YRHook_SidebarDraw_ClearWaiting, 0x9)
         for (int ci = 0; ci < cc; ++ci) {
             BuildType& bt = stc.Cameos[ci];
             FactoryClass* const cf = bt.CurrentFactory;
-            bool const idleFactory = cf && cf->Owner == me && !cf->Object
+            // BuildType::CurrentFactory 可能残留已析构的工厂指针；先验证它仍在
+            // FactoryClass::Array 中，再解引用。战役里这条路径同样会被绘制触发。
+            bool const invalidFactory = cf && !IsLiveFactory(cf);
+            bool const idleFactory = cf && !invalidFactory && cf->Owner == me && !cf->Object
                                      && cf->QueuedObjects.Count == 0;
-            if (idleFactory || (!cf && bt.Progress.Value >= 54)) {
+            if (invalidFactory || idleFactory || (!cf && bt.Progress.Value >= 54)) {
                 if (bt.CurrentFactory || bt.Progress.Value != 0) {
                     bt.CurrentFactory = nullptr;
                     bt.Progress.Value = 0;
