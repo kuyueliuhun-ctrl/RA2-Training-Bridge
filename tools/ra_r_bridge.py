@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 r"""ra_r_bridge：RA_r 读写桥的 Python 库（P4；不含 NEKO 壳）。
 
-一个实例 = 一个 Bridge 对象。读走 obs v11（实体/类型目录/地形区/生产/支援技能/格边界），
+一个实例 = 一个 Bridge 对象。读走 obs v12（实体/类型目录/地形区/生产/支援技能/格边界/控制权），
 写走 ctrl v5（命令槽 + status/error/post_state/幂等），时间控制走同一 ctrl 块（paused/steps）。
 
 5 行上手：
@@ -150,6 +150,7 @@ class Bridge:
                     "reason": self._obs_error or "obs disabled (Obs=0)",
                     "frame": lv.get("frame"), "in_match": lv.get("in_match"),
                     "match_id": lv.get("match_id"), "defeated": lv.get("defeated"),
+                    "user_input_locked": None, "can_operate": False,
                     "live_state": lv.get("state"), "live_reason": lv.get("reason_name"),
                     "live": lv}
         s = self._snap()
@@ -570,6 +571,14 @@ class Bridge:
 
     def in_match(self) -> bool:
         return bool(self._snap()["in_match"])
+
+    def user_input_locked(self) -> bool:
+        """v12：战役 Lock/Unlock input（含模态/暂停）是否正在锁住玩家输入。"""
+        return bool(self._snap()["user_input_locked"])
+
+    def can_operate(self) -> bool:
+        """v12：模型现在是否可以下发操作（in_match 且未锁、未败、未暂停）。"""
+        return bool(self._snap()["can_operate"])
 
     def fps(self, seconds=3.0) -> float:
         a = self._snap()

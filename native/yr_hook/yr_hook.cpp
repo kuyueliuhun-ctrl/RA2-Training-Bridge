@@ -964,6 +964,11 @@ struct ObsBlock
     volatile long map_max_x;
     volatile long map_max_y;
     volatile long map_bounds_valid;    // 1 = 上面四个值有效；0 = 引擎还没给出（不要当 0,0,0,0）
+    // ---- v12：玩家控制权 ----
+    // 战役的 Lock/Unlock input 触发器（动作 0x2E/0x2F）会改 ScenarioClass::UserInputLocked；
+    // 引擎同时把它镜像到全局 0xA8ED9C（真正拦输入的门）。两者任一为 1 即视为锁定。
+    volatile long user_input_locked;   // 1 = 当前输入被锁（战役过场/模态/暂停等）
+    volatile long can_operate;         // 1 = 模型现在可以下发操作（in_match 且未锁、未败、未暂停）
     ObsTypeEntry types[kObsTypeCap];      // 类型目录（kind 1=建筑 2=载具 3=步兵 4=空军）
     volatile long obs_house_count;
     ObsHouse obs_houses[8];      // 逐房经济（受控玩家可多于一房）
@@ -1126,15 +1131,15 @@ void EnsureObs()
         return;
     }
     g_obs = reinterpret_cast<ObsBlock*>(p);
-    if (g_obs->magic != kObsMagic || g_obs->version != 11) {
+    if (g_obs->magic != kObsMagic || g_obs->version != 12) {
         // version 也要查：同名的旧块（v10 及更早）布局不同，必须整块重置——否则读侧会按新偏移误读旧数据
         memset(g_obs, 0, sizeof(ObsBlock));
         g_obs->magic = kObsMagic;
-        g_obs->version = 11;         // v11：v10 + 侧栏(R1) + 格边界(R9) + 代次/满血(R10/R12) + 断电累计(R13)
+        g_obs->version = 12;         // v12：v11 + user_input_locked/can_operate（战役 Lock/Unlock input）
     }
     g_obs->obs_filter = g_obsFilter ? 1 : 0;
     g_obs->max_entities = kObsEntityCap;
-    LogFmt("obs: shared memory '%s' ready (layout v11, sizeof=%u, typeEntry=%u, typeCap=%ld, entityCap=%ld, maxEntities=%d, terrCap=%ld, prodCap=%ld, superCap=%ld, placeCap=%ld, buildCap=%ld, oreCap=%ld)",
+    LogFmt("obs: shared memory '%s' ready (layout v12, sizeof=%u, typeEntry=%u, typeCap=%ld, entityCap=%ld, maxEntities=%d, terrCap=%ld, prodCap=%ld, superCap=%ld, placeCap=%ld, buildCap=%ld, oreCap=%ld)",
            name, (unsigned)sizeof(ObsBlock), (unsigned)sizeof(ObsTypeEntry), kObsTypeCap, kObsEntityCap,
            g_obsMaxEntities, kObsTerrMax, kObsProdCap, kObsSuperCap, kObsPlaceMax, kObsBuildMax, kObsOreMax);
 }
@@ -3303,6 +3308,30 @@ void WriteObs()
         g_obs->map_bounds_valid = (b.Left <= b.Right && b.Top <= b.Bottom
                                    && b.Left >= 0 && b.Top >= 0
                                    && b.Right < 512 && b.Bottom < 512) ? 1 : 0;
+    }
+
+    // v12：玩家控制权。UserInputLocked 是 ScenarioClass 的触发器锁；0xA8ED9C 是引擎
+    // 输入处理实际查的全局镜像（模态对话框/暂停也会置位）。任一为 1 都不可操作。
+    {
+        long locked = 0;
+        if (GameMapped()) {
+            ScenarioClass* const scen = ScenarioClass::Instance;
+            if (scen && scen->UserInputLocked)
+                locked = 1;
+            if (*reinterpret_cast<volatile unsigned char*>(0xA8ED9Cu))
+                locked = 1;
+        }
+        bool const paused = (g_ctrl && g_ctrl->paused);
+        long const canOperate = (g_obs->in_match && !locked && !g_obs->defeated && !paused) ? 1 : 0;
+        g_obs->user_input_locked = locked;
+        g_obs->can_operate = canOperate;
+        static long lastLocked = -1;
+        if (locked != lastLocked) {
+            lastLocked = locked;
+            LogFmt("control: user_input_locked=%ld can_operate=%ld paused=%d frame=%ld",
+                   locked, canOperate, paused ? 1 : 0, (long)g_obs->frame);
+            FlushLog();
+        }
     }
 
     {   // 诊断：工厂对象数量变化（用于判断原版在什么时机创建 FactoryClass）

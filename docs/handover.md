@@ -416,8 +416,8 @@ Start-ScheduledTask -TaskName 'VOLKNET-MO-Launch'
 
 - 配置文件是 `E:\Mental Omega\RA_r.ini`（**不是** `SPAWN.INI`；MO 的 cncnet5 会重写后者）。
 - 钩子清单是 `E:\Mental Omega\yr_hook.dll.inj`，Ares 占用的站点已剔除。
-- 2026-10-21 已把当前构建（obs v11 / ctrl v5，233,984 B，`3C57CFCA…`）复制到 MO；旧 DLL/配置/日志在 `_yr_hook_backup_20261019_080537`，重复 hook DLL 归档在 `_yr_hook_archive_20261021`。
-- 启动后日志确认 `ctrl v5`、`obs layout v11`、`match: begin`；`Bridge(E:\Mental Omega).attach()` 读取和 `stop` 写入均可用。
+- 2026-10-21 已把当前构建（obs v12 / ctrl v5，233,984 B，`942A56CD…`）复制到 MO；旧 DLL/配置/日志在 `_yr_hook_backup_20261019_080537`，重复 hook DLL 归档在 `_yr_hook_archive_20261021`。
+- 启动后日志确认 `ctrl v5`、`obs layout v12`、`match: begin`；`Bridge(E:\Mental Omega).attach()` 读取和 `stop` 写入均可用。
 - MO 仍有 CopyProtect 两处签名失配、spawn 调用点 FAIL（cncnet5 抢开局），均为已知预期，不影响钩子加载和观测。
 
 ---
@@ -571,7 +571,14 @@ py -3 tools/protocol_contract.py --instance "E:\Mental Omega" 静态+活段均�
 验证：
 - 战役连续两次拉起（60s / 45s）无崩溃；`yr_hook.log` 有 `obs: pre-sidebar`，侧栏绘制路径已实际执行。
 - Syringe 日志只识别 `yr_hook.dll`，`Done (2571 hooks added)`。
-- 当前构建：233,984 B / MD5 `3C57CFCAB425968BF71454A6C811BFE2`。
+- 6.8 验证构建：233,984 B / MD5 `3C57CFCAB425968BF71454A6C811BFE2`。
+
+### 6.9 战役控制权标志（obs v12，2026-10-21）
+
+- 引擎字段：`ScenarioClass::UserInputLocked`（`ScenarioClass::Instance + 0x35A2`）与全局输入门 `0xA8ED9C`。战役触发器动作 **0x2E Lock input / 0x2F Unlock input** 会同时改写两者；模态对话框/暂停也会置位。
+- obs v12 头部新增 `user_input_locked`（两者任一为 1 即 1）与 `can_operate`（`in_match && !locked && !defeated && !ctrl.paused`）。
+- 实测 AREDDAWN：帧 1 的日志为 `control: user_input_locked=1 can_operate=0`，帧 931 变为 `user_input_locked=0 can_operate=1`；中间帧 473 读取仍为锁定。模型应在 `can_operate=0` 时不下发操作。
+- 版本/尺寸：obs **v12**，`sizeof(ObsBlock)=3,711,472`；契约测试通过。当前构建 233,984 B / MD5 `942A56CD06712EB8A14DDE402552C2CC`。
 
 ---
 
@@ -603,7 +610,7 @@ py -3 tools/protocol_contract.py --instance "E:\Mental Omega" 静态+活段均�
 2. `cameoact` 仍切 tab；训练主路径固定用 `beginprod3`。
 3. `swcharge` 是测试辅助；若要求完全正式，可移除或加配置门。
 4. **模型工具面**应只暴露 `beginprod3`/`build`（及只读查询），不要暴露 `beginprod2`、`legacy=True` 或 `raw`；旧路径只建议调试使用。
-4. `docs/bridge-protocol.md`、`docs/bridge-library.md` 已同步到 v11/v5；`docs/r*-answers.md`、`r7-r8-v10.md` 等是历史记录，引用时以本报告和代码为准。
+4. `docs/bridge-protocol.md`、`docs/bridge-library.md` 已同步到 v12/v5；`docs/r*-answers.md`、`r7-r8-v10.md` 等是历史记录，引用时以本报告和代码为准。
 5. 当前工作区改动未提交 git；交接前确认 `native/yr_hook/build/yr_hook.dll` 与实例目录中的 DLL 是同一 hash。
 
 ---
