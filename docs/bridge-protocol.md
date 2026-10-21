@@ -8,17 +8,17 @@
 
 | 通道 | 映射名 | 方向 | 状态 |
 |---|---|---|---|
-| 观测 obs | `Local\RA_r_obs_<tag>` | 游戏 → 外部 | **v12（现役）** |
+| 观测 obs | `Local\RA_r_obs_<tag>` | 游戏 → 外部 | **v13（现役）** |
 | 控制 ctrl | `Local\RA_r_ctrl_<tag>` | 外部 → 游戏 | **v5（现役，见 §6）** |
 
 - `<tag>` = `Fnv1a(实例目录绝对路径，大写转小写、/ 转 \)` 的 8 位十六进制（同一实例的 obs/ctrl 用同一个 tag）。
 - 段内**只由游戏进程写**；外部只读（obs）或写"命令槽 + 序号"（ctrl）。seqlock 约定：`seq` 为奇数 = 正在写，偶数 = 稳定可读。
 - 公平口径：`ObsFilter=1` 时只上报"本机玩家可见"的实体（未探明的敌方单位/建筑不出现），并在头部 `obs_filter=1` 自证。
 
-## 2. obs v12 段布局（**权威**）
+## 2. obs v13 段布局（**权威**）
 
-- `magic = 0x4F724152`（"RArO" 小端）；`version = 12`；`sizeof(ObsBlock) = 3711472` 字节（v12 = v11 + 2 个 long 的控制权字段）。
-- **v12 偏移注**：v12 只在 header 末尾追加 2 个 long；本文件 §2.2 以下仍按 v11 写的绝对偏移，使用前统一 **+8**，或直接以 `tools/protocol_contract.py` / `tools/yr_observe.py` 的当前值为准。
+- `magic = 0x4F724152`（"RArO" 小端）；`version = 13`；`sizeof(ObsBlock) = 3973616` 字节（v13 = v12 + 4 个 long 的部署字段）。
+- **v13 偏移注**：v13 在每个实体末尾追加 4 个 long（实体 96→112 B），实体之后的区段整体 **+262144**；header 与实体内部偏移见下表。使用绝对偏移时以 `tools/protocol_contract.py` / `tools/yr_observe.py` 的当前值为准。
 - 全部字段 4 字节；字符串为定长 ASCII（含 NUL 填充）。段 = 结构体**原样**平铺，无对齐空洞（x86/4 字节对齐）。
 
 ### 2.1 头部（`HEADER`，140 B）
@@ -93,7 +93,7 @@
 字段顺序：`index, is_human, money, power_output, power_drain, units, buildings, infantry, aircraft, defeated`。
 `ObsFilter=1` 时，非本机玩家的 `money/power_*/units/…` 一律写 `-1`（未知），`defeated` 照写（公开信息）。
 
-### 2.4 实体表 `entities[16384]`（起始偏移 245,896 + 8×40 = 246,216；每项 **96 B**）
+### 2.4 实体表 `entities[16384]`（起始偏移 246,224；每项 **112 B** = 28×long）
 
 | 项内偏移 | 字段 | 含义 |
 |---|---|---|
@@ -113,18 +113,24 @@
 | 60 | veterancy_x100 | `Veterancy*100`（0/100/200 = 新兵/老兵/精英） |
 | 64 | passengers | 当前载员数 |
 | 68 | max_passengers | 类型载员位 |
-| 72 | cap_flags | 位域：b0 工程师 b1 可展开 b2 可载员（与类型目录 flags 同义） |
+| 72 | cap_flags | 位域：b0 工程师 b1 可部署（类型级） b2 可载员（与类型目录 flags 同义） |
 | 76 | cargo | **v10（R8）** 载货**价值** = `StorageClass::GetTotalValue()` @0x6C9600（`TechnoClass::Tiberium`）；0 = 空 / 非采矿单位 |
 | 80 | cargo_cap | **v10（R8）** 载货上限，**价值口径** = `Storage × TiberiumClass::Value`（与 `cargo` 同量纲，实测 `20×25=500`） |
 | 84 | cargo_units_cap | **v10（R8）** 载货上限，**数量口径** = `TechnoTypeClass::Storage`（实测采矿车 20）|
 | 88 | **unique_id** | **v11（R10）** 引擎 `AbstractClass::UniqueID`（`ScenarioClass::Instance->UniqueID` 单调分配）。**身份键 = (id, unique_id)**：同地址新对象一定换 uid；DLL 也会给新对象分配新 id、旧 id 立即失效 |
 | 92 | **max_health** | **v11（R12）** 类型满血量 = `ObjectTypeClass::Strength`；`-1` = 没有类型对象（未知），正数才是满血值。训练侧 `hp_ratio = health / max_health`，不要再用 1000 归一 |
+| 96 | **can_deploy** | **v13** 该类型是否支持部署（类型级，不是“当前可执行”）。来源见下；已部署后仍可能为 1，是否已部署看 `is_deployed` |
+| 100 | **is_deployed** | **v13** 1 = 当前处于部署完成状态。GI 用 `InfantryClass::IsDeployed()`；载具用 `UnitClass::Deployed`；飞行器退到 `Mission::Deployed`（28） |
+| 104 | **deploy_state** | **v13** 0 未部署 / 1 正在部署 / 2 已部署 / 3 正在取消部署（载具的 `Deploying/Undeploying` + `FootClass::IsDeploying`） |
+| 108 | **deploy_kind** | **v13** 0 无 / 1 变成建筑（MCV，`DeploysInto`）/ 2 原地固定（GI，`Deployer`）/ 3 载具模式（换武器/buff，`DeployToFire`/`IsSimpleDeployer`）/ 4 飞行器模式（近似） |
+
+**v13 部署口径**：`can_deploy` 是**类型级**能力，来源为步兵 `InfantryTypeClass::Deployer`、载具 `UnitTypeClass::DeploysInto` / `DeployToFire` / `IsSimpleDeployer`，飞行器暂用 `TechnoTypeClass::DeployTime > 0` 近似。**不要**用 `DeployTime > 0` 判断载具：实测 Stryker IFV `DeployTime=0.021` 但部署无效果；GI `DeployTime=0` 但 `Deployer=1`。`is_deployed` 是当前状态；已部署单位 `can_deploy` 仍可为 1。
 
 
 **暂缺字段**：`group`（编组号 0-9）。本版 YRpp 未声明对应成员，需要先从引擎反推偏移（P2 未做，改列 **P3**）；
 在此之前「编组」只能通过 ctrl 下发 `assign_group`，读侧拿不到当前编组。
 
-**写入策略**：只写前 `entity_count` 条（不写整表）。每帧写量 ≈ `132 + 4 + 320 + entity_count×96` 字节
+**写入策略**：只写前 `entity_count` 条（不写整表）。每帧写量 ≈ `132 + 4 + 320 + entity_count×112` 字节
 （200 实体 ≈ 19 KB/帧；4096 实体 ≈ 393 KB/帧）。实体上限由配置 `ObsMaxEntities` 决定（clamp 200..16384，默认 4096）。
 
 ### 2.5 读算法（参考实现 `tools/yr_observe.py`）
@@ -496,8 +502,9 @@ use b                        # seq 稳定且为偶 → 一致快照
 - 布局版本写在头部 `version`。**读侧遇到非本版本直接报错**（`tools/yr_observe.py` 会打印期望/实际版本），不猜布局。
 - 旧版历史：v3 = 全知版（实体 200、类型 512、无新字段）；v4 = 同布局 + 可见性过滤；v5 = 类型 2048 + 名称/属性、实体 16384 容量、8 个新实体字段；v6 = v5 + 地形区（§2.6）；v7 = v6 + 生产队列/支援技能（§2.7）；v8 = v7 + 建筑放置查询段（§2.9）。
 - v9（2026-10-18）：v8 + 建造可用性段（§2.10）+ 停更镜像（§2.11）+ 类型目录每项 48 → **120 B**（加 `ini_id`/`name_len`/`ini_name`，需求 R6）。`sizeof = 2854532`。
-- **本文件即 v12**（2026-10-21）：v11 + 头部 `user_input_locked` / `can_operate`（2 个 long；战役 Lock/Unlock input）。
-  `sizeof(ObsBlock) = 3711472`；`SIZE_BASE = 1819088`；`PLACE_OFF = 2915864` / `BUILD_OFF = 3178072` / `LIVE_MIRROR_OFF = 3182232` / `ORE_OFF = 3182256` / `ORE_CELL_OFF = 3182320`。
+- **本文件即 v13**（2026-10-21）：v12 + 实体 `can_deploy` / `is_deployed` / `deploy_state` / `deploy_kind`（4 个 long）。
+  `sizeof(ObsBlock) = 3973616`；`SIZE_BASE = 2081232`；`PLACE_OFF = 3178008` / `BUILD_OFF = 3440216` / `LIVE_MIRROR_OFF = 3444376` / `ORE_OFF = 3444400` / `ORE_CELL_OFF = 3444464`。
+- v12（2026-10-21）：v11 + 头部 `user_input_locked` / `can_operate`（2 个 long；战役 Lock/Unlock input）；`sizeof = 3711472`。
   - v11（2026-10-19）：v10 + 原生侧栏段（`SB_OFF`）+ R9 格边界（头部）+ R10 `unique_id` / R12 `max_health`（实体）+ R13 断电累计（头部）；`sizeof = 3711464`，头部 33 long。
   - v10（2026-10-18）：v9 + 头部 `mode` + 矿格段 + 实体 `cargo/cargo_cap/cargo_units_cap`；`sizeof = 3580360`。
 - 另有**独立存活段**（§2.11，`Local\RA_r_live_<hash>`，72 B，v1）：与主段解耦，`Obs=0` 时也存在。
@@ -673,7 +680,7 @@ use b                        # seq 稳定且为偶 → 一致快照
 
 ### 6.9 其它
 
-- 日志：`ctrl: shared memory ... ready (v5, sizeof=3844 ...)`、`obs: shared memory ... (layout v12, sizeof=3711472 ...)`、`live: shared memory ... (v1, sizeof=72)`。
+- 日志：`ctrl: shared memory ... ready (v5, sizeof=3844 ...)`、`obs: shared memory ... (layout v13, sizeof=3973616 ...)`、`live: shared memory ... (v1, sizeof=72)`。
 - 兼容视图的存在是为了不打断已有脚本（`.local/tools/day3_*.py` 等按 20 B 步长读写）；新代码请用扩展视图。
 
 ## 7. 契约测试（改布局必须过）
@@ -685,17 +692,17 @@ py -3 tools/protocol_contract.py                          # 静态：布局常�
 py -3 tools/protocol_contract.py --instance .local/instances/inst12   # 活实例：主段/存活段/canbuild 段 + 读侧自证
 ```
 
-当前断言（v12 / ctrl v5）：
+当前断言（v13 / ctrl v5）：
 
 | 量 | 值 |
 |---|---|
 | obs `version` / `SIZE` | 12 / **3,711,472** |
 | `SIZE_BASE` / `PLACE_OFF` / `BUILD_OFF` / `LIVE_MIRROR_OFF` / `ORE_OFF` | 1,819,088 / 2,915,864 / 3,178,072 / 3,182,232 / 3,182,256 |
 | 类型项 `TYPE_ENTRY_SIZE` | **120** |
-| 实体项 `len(ENT)` / 字节 | **24 字段 / 96 B** |
+| 实体项 `len(ENT)` / 字节 | **28 字段 / 112 B** |
 | 存活段 `LIVE_SIZE` / `LIVE_MAGIC` | 72 / `0x4C724152` |
 | ctrl `version` / `SIZE` / 槽大小 / 槽数 | 5 / **3,844** / **216** / 16 |
-| 实测（2026-10-21，MO） | `obs SIZE=3711472 VERSION=12 类型 2048 / 实体 16384（24 字段）；ctrl SIZE=3844 VERSION=5 槽 216 B`，退出码 0；AREDDAWN 帧 1 锁、帧 931 解锁 |
+| 实测（2026-10-21，MO） | `obs SIZE=3973616 VERSION=13 类型 2048 / 实体 16384（28 字段）；ctrl SIZE=3844 VERSION=5 槽 216 B`；AREDDAWN 帧 1 锁、帧 931 解锁；Bulldog 部署后 `can_deploy=1 / is_deployed=1 / state=2 / kind=3`，Stryker `can_deploy=0` |
 
 ## 8. 与 mo_companion v10 的对照（为什么要这么设计）
 

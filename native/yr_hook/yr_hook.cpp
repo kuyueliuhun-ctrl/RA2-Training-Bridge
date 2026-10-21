@@ -42,6 +42,7 @@
 #include <InfantryTypeClass.h>
 #include <AircraftTypeClass.h>
 #include <UnitClass.h>
+#include <InfantryClass.h>
 #include <CellClass.h>
 #include <OverlayTypeClass.h>
 #include <TerrainClass.h>       // 内含 TerrainTypeClass.h（树/岩石等地表物）
@@ -758,6 +759,17 @@ struct ObsEntity
     long unique_id;
     // max_health：类型满血量 = ObjectTypeClass::Strength（-1 = 该实体没有类型对象，未知）。
     long max_health;
+    // ---- v13：部署（deploy）能力与状态 ----
+    // 类型是否支持部署：InfantryTypeClass::Deployer / UnitTypeClass::DeploysInto、
+    // DeployToFire、IsSimpleDeployer；Aircraft 没有专用标志，近似用 DeployTime > 0。
+    long can_deploy;
+    // 当前是否处于“部署完成”状态：InfantryClass::IsDeployed / UnitClass::Deployed /
+    // 飞行器 Mission::Deployed；正在部署/取消部署时仍按实际字段置位。
+    long is_deployed;
+    // 0 = 未部署，1 = 正在部署，2 = 已部署，3 = 正在取消部署。
+    long deploy_state;
+    // 0 = 无，1 = 变成建筑（MCV），2 = 原地固定（GI），3 = 载具/飞行器模式（换武器/buff）。
+    long deploy_kind;
 };
 
 // ---- 生产队列 / 支援技能（v7）----------------------------------------------------------
@@ -1131,15 +1143,15 @@ void EnsureObs()
         return;
     }
     g_obs = reinterpret_cast<ObsBlock*>(p);
-    if (g_obs->magic != kObsMagic || g_obs->version != 12) {
+    if (g_obs->magic != kObsMagic || g_obs->version != 13) {
         // version 也要查：同名的旧块（v10 及更早）布局不同，必须整块重置——否则读侧会按新偏移误读旧数据
         memset(g_obs, 0, sizeof(ObsBlock));
         g_obs->magic = kObsMagic;
-        g_obs->version = 12;         // v12：v11 + user_input_locked/can_operate（战役 Lock/Unlock input）
+        g_obs->version = 13;         // v13：v12 + can_deploy/is_deployed/deploy_state/deploy_kind（部署能力与状态）
     }
     g_obs->obs_filter = g_obsFilter ? 1 : 0;
     g_obs->max_entities = kObsEntityCap;
-    LogFmt("obs: shared memory '%s' ready (layout v12, sizeof=%u, typeEntry=%u, typeCap=%ld, entityCap=%ld, maxEntities=%d, terrCap=%ld, prodCap=%ld, superCap=%ld, placeCap=%ld, buildCap=%ld, oreCap=%ld)",
+    LogFmt("obs: shared memory '%s' ready (layout v13, sizeof=%u, typeEntry=%u, typeCap=%ld, entityCap=%ld, maxEntities=%d, terrCap=%ld, prodCap=%ld, superCap=%ld, placeCap=%ld, buildCap=%ld, oreCap=%ld)",
            name, (unsigned)sizeof(ObsBlock), (unsigned)sizeof(ObsTypeEntry), kObsTypeCap, kObsEntityCap,
            g_obsMaxEntities, kObsTerrMax, kObsProdCap, kObsSuperCap, kObsPlaceMax, kObsBuildMax, kObsOreMax);
 }
@@ -3409,9 +3421,18 @@ void WriteObs()
                 long flags = 0;
                 if (pT->DeploysInto) flags |= kObsTypeFlag_Deployable;
                 if (pT->Passengers > 0) flags |= kObsTypeFlag_Transport;
-                // 该 lambda 对所有类型数组实例化，只有 kind==3（步兵）时才会走到这次解读；
-                // 用 reinterpret_cast 绕过「泛型 lambda 里无法按实参类型 static_cast」的限制。
-                if (kind == 3 && reinterpret_cast<InfantryTypeClass const*>(pT)->Engineer) flags |= kObsTypeFlag_Engineer;
+                // v13：类型级部署标志与实体 can_deploy 同源。只有 Unit/Infantry 有专用标志；
+                // 不能用 DeployTime 泛化（Stryker IFV 的 DeployTime 非 0 但不可部署）。
+                if (kind == 2) {
+                    UnitTypeClass const* const pUT = reinterpret_cast<UnitTypeClass const*>(pT);
+                    if (pUT->DeployToFire || pUT->IsSimpleDeployer) flags |= kObsTypeFlag_Deployable;
+                } else if (kind == 3) {
+                    InfantryTypeClass const* const pIT = reinterpret_cast<InfantryTypeClass const*>(pT);
+                    if (pIT->Deployer) flags |= kObsTypeFlag_Deployable;
+                    if (pIT->Engineer) flags |= kObsTypeFlag_Engineer;
+                } else if (kind == 4 && pT->DeployTime > 0.0) {
+                    flags |= kObsTypeFlag_Deployable;
+                }
                 te.flags = flags;
                 // v9（R6）：类型可完整指代 —— 显示名 + 长度自证 + INI 段名 + 类别内下标
                 te.ini_id = (long)i;
@@ -3506,13 +3527,85 @@ void WriteObs()
         e.passengers = (long)pT->Passengers.NumPassengers;
         e.max_passengers = pType ? (long)pType->Passengers : 0;
         long cap = 0;
+        long canDeploy = 0;
+        long deployKind = 0;
         if (pType) {
-            if (pType->DeploysInto) cap |= kObsTypeFlag_Deployable;
+            bool typeCanDeploy = false;
+            switch (pT->WhatAmI()) {
+            case AbstractType::Infantry: {
+                InfantryTypeClass* const pIT = static_cast<InfantryTypeClass*>(pType);
+                if (pIT->Deployer) {
+                    typeCanDeploy = true;
+                    deployKind = 2;                 // GI/Guardian GI：原地固定
+                }
+                break;
+            }
+            case AbstractType::Unit: {
+                UnitTypeClass* const pUT = static_cast<UnitTypeClass*>(pType);
+                if (pUT->DeploysInto) {
+                    typeCanDeploy = true;
+                    deployKind = 1;                 // MCV：变成建筑
+                } else if (pUT->DeployToFire || pUT->IsSimpleDeployer) {
+                    typeCanDeploy = true;
+                    deployKind = 3;                 // 天火等：换武器/阵地模式
+                }
+                break;
+            }
+            case AbstractType::Aircraft:
+                if (pType->DeployTime > 0.0) {
+                    typeCanDeploy = true;
+                    deployKind = 4;                 // 飞行器：模式/武器/buff
+                }
+                break;
+            default:
+                break;
+            }
+            // 注意：不能拿 DeployTime > 0 当通用标志。实测 Stryker IFV 的 DeployTime=0.021，
+            // 但 TryToDeploy/Deploy 没有任何效果；DeployTime 只是动画/时长字段。
+            // 只认真正的部署类型标志；Aircraft 没有专用标志，只能保留 DeployTime 近似。
+            canDeploy = typeCanDeploy ? 1 : 0;
             if (pType->Passengers > 0) cap |= kObsTypeFlag_Transport;
             if (e.whatami == (long)AbstractType::Infantry && static_cast<InfantryTypeClass*>(pType)->Engineer)
                 cap |= kObsTypeFlag_Engineer;
         }
+        if (canDeploy) cap |= kObsTypeFlag_Deployable;
         e.cap_flags = cap;
+
+        // v13：部署状态。Infantry 用虚函数 IsDeployed；Unit 用 Deployed/Deploying/Undeploying；
+        // Aircraft 没有独立布尔字段，退到 Mission::Deployed；所有 FootClass 的 IsDeploying 作为过渡态。
+        long deployed = 0, deploying = 0, undeploying = 0;
+        switch (pT->WhatAmI()) {
+        case AbstractType::Infantry:
+            deployed = reinterpret_cast<InfantryClass*>(pT)->IsDeployed() ? 1 : 0;
+            break;
+        case AbstractType::Unit: {
+            UnitClass* const pU = static_cast<UnitClass*>(pT);
+            deployed = pU->Deployed ? 1 : 0;
+            deploying = pU->Deploying ? 1 : 0;
+            undeploying = pU->Undeploying ? 1 : 0;
+            break;
+        }
+        case AbstractType::Aircraft:
+            deployed = (pT->GetCurrentMission() == (Mission)28) ? 1 : 0;   // Mission::Deployed
+            break;
+        default:
+            break;
+        }
+        if (pT->WhatAmI() != AbstractType::Building && static_cast<FootClass*>(pT)->IsDeploying)
+            deploying = 1;
+        if (!deployed && pT->GetCurrentMission() == (Mission)28)   // Mission::Deployed
+            deployed = 1;
+        long deployState = 0;
+        if (undeploying)
+            deployState = 3;
+        else if (deploying)
+            deployState = 1;
+        else if (deployed)
+            deployState = 2;
+        e.can_deploy = canDeploy;
+        e.is_deployed = deployed;
+        e.deploy_state = deployState;
+        e.deploy_kind = deployKind;
         // v10（R8）：采矿车/运输货量。TechnoClass::Tiberium 是 StorageClass（yrpp/TechnoClass.h:734），
         // 用它自己的接口取（0x6C9600 总价值 / 0x6C9650 总量），不猜字段偏移。
         // 非采矿/运输单位这两个调用也安全（StorageClass 全 0），但为了省时间只对有载货能力的类型调。

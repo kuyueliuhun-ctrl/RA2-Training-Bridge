@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""读取实例的帧边界观测快照（obs v12：实体表 + 类型目录 + 地形区 + 格边界/断电累计 + 控制权）。seqlock 一致性读取。
+"""读取实例的帧边界观测快照（obs v13：实体表 + 类型目录 + 地形区 + 格边界/断电累计 + 控制权 + 部署状态）。seqlock 一致性读取。
 
 用法：
   py -3 tools/yr_observe.py --instance .local/instances/inst01 [--entities] [--limit 20]
@@ -14,7 +14,8 @@
   py -3 tools/yr_observe.py --instance DIR --canplace-cell 30 30    # 单格：这格能不能放
   py -3 tools/yr_observe.py --instance DIR --canplace-ppm out.pgm   # 可放掩码图（白=可放）
 
-布局版本：v12（2026-10-21 起）。更早布局不同，本工具会显式报错而不是误读（并顺手报存活段）。
+布局版本：v13（2026-10-21 起）。更早布局不同，本工具会显式报错而不是误读（并顺手报存活段）。
+  v13 相比 v12：实体追加 can_deploy / is_deployed / deploy_state / deploy_kind（部署能力与状态）。
   v12 相比 v11：header 追加 user_input_locked / can_operate（战役 Lock/Unlock input 与等效输入门）。
   v11 相比 v10：①实体加 unique_id / max_health（R10/R12）；②header 加断电累计（R13）与格边界（R9）；
   ③侧栏段（R1）正式计入版本号（此前注释写 v11 但 VERSION 仍是 10）。
@@ -23,9 +24,10 @@
           obs_filter max_entities mode power_low_frames power_low_streak power_low_last_frame
           map_min_x map_min_y map_max_x map_max_y map_bounds_valid user_input_locked can_operate
   types[2048]（120 B/项）: hash kind sight ammo passengers flags ini_id name_len name[64] ini_name[24]
-  entities[16384]（96 B/项 = 24×long）: id whatami type_hash house x y z health mission is_building
+  entities[16384]（112 B/项 = 28×long）: id whatami type_hash house x y z health mission is_building
           target_id relation alive controllable visible veterancy_x100 passengers max_passengers cap_flags
           cargo cargo_cap cargo_units_cap unique_id max_health
+           can_deploy is_deployed deploy_state deploy_kind
   ---- v6 地形区（独立 seqlock：terr_seq 奇=写入中）----
   14×long: terr_seq terr_frame terr_match_id terr_width terr_height terr_origin_x terr_origin_y
           terr_cells terr_truncated terr_scan_frame terr_change_write terr_hp_count
@@ -78,7 +80,7 @@ k32.MapViewOfFile.restype = ctypes.c_void_p
 k32.MapViewOfFile.argtypes = [wt.HANDLE, wt.DWORD, wt.DWORD, wt.DWORD, ctypes.c_size_t]
 
 MAGIC = 0x4F724152
-VERSION = 12
+VERSION = 13
 # v10（R7）：引擎模式枚举（yrpp/GeneralDefinitions.h:872 的 GameMode）
 #   -1 = 读不到（引擎未就绪）；0 战役 / 3 LAN / 4 Internet / 5 遭遇战
 MODE_NAMES = {-1: "unavailable", 0: "campaign", 3: "lan", 4: "internet", 5: "skirmish"}
@@ -121,7 +123,9 @@ ENT = ["id", "whatami", "type_hash", "house", "x", "y", "z", "health", "mission"
        # v11（R10/R12）：身份代次 + 类型满血量
        #   unique_id = 引擎 AbstractClass::UniqueID；身份键 = (id, unique_id)，同地址新对象必然换 uid。
        #   max_health = ObjectTypeClass::Strength；-1 = 没有类型对象（未知），正数才是满血值。
-       "unique_id", "max_health"]
+       "unique_id", "max_health",
+       # v13：部署能力/状态/形态（详见 C++ ObsEntity 注释）
+       "can_deploy", "is_deployed", "deploy_state", "deploy_kind"]
 MAX_ENT = 16384
 
 # ---- 地形区（v6）----
