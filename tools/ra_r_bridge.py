@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 r"""ra_r_bridge：RA_r 读写桥的 Python 库（P4；不含 NEKO 壳）。
 
-一个实例 = 一个 Bridge 对象。读走 obs v13（实体/类型目录/地形区/生产/支援技能/格边界/控制权/部署状态），
+一个实例 = 一个 Bridge 对象。读走 obs v14（实体/类型目录/地形区/生产/支援技能/格边界/控制权/部署状态/主要建筑），
 写走 ctrl v5（命令槽 + status/error/post_state/幂等），时间控制走同一 ctrl 块（paused/steps）。
 
 5 行上手：
@@ -602,10 +602,13 @@ class Bridge:
     def attack(self, unit, target, **kw) -> dict:  return self.cmd("attack", unit=unit, target=target, **kw)
     def stop(self, unit, **kw) -> dict:            return self.cmd("stop", unit=unit, **kw)
     def deploy(self, unit, **kw) -> dict:
-        """展开单位（R11：回执带 post_state / post_text / post_entity_id）。
+        """部署/展开目标（v14：载具 / 步兵 / 建筑；回执带 post_state / post_text / post_entity_id）。
 
-        post_state: -1 不适用 / 0 没有产生部署产物 / 1 已确认产生新建筑 / 2 已受理但当前帧还看不到。
-        训练侧不要把 status=accepted 当成“已展开”；以 post_state 为准，2 时继续观测。
+        - Unit：MCV/可展开载具，可能产生新建筑（post_state=1 时 post_entity_id 可用）；
+        - Infantry：GI/Guardian GI 部署或收起（TechnoClass::ClickedEvent(EventType::Deploy)）；
+        - Building：切换主要建筑（ClickedEvent，失败时引擎侧兜底 Toggle/SetPrimaryFactory）。
+        post_state: -1 不适用 / 0 没有产物 / 1 已确认新建筑 / 2 已受理但当前帧还看不到。
+        步兵/建筑没有新建筑产物，通常回 2；训练侧读实体的 is_deployed / is_primary 确认。
         """
         return self.cmd("deploy", unit=unit, **kw)
     def produce(self, type_name, house=-1, legacy=False, **kw) -> dict:

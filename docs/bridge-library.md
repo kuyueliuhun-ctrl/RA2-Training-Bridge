@@ -46,7 +46,7 @@ b.cell_of(entity)                       # 实体世界坐标(lepton,256/格) -> 
 - 判定不看视野/迷雾；水中不可放、占位格不可放（实测）；`place` 命令与它是同一个原生函数（`0x464AC0`）。
 - 耗时：原版 Barrel 70×73 = 5110 格全图 0–15 ms；MO `SHEART.MAP` 106×130 = 13,780 格 62 ms。
 
-## 建造可用性 / 任务 / 存活旁路（obs v13 / ctrl v5，2026-10-21）
+## 建造可用性 / 任务 / 存活旁路（obs v14 / ctrl v5，2026-10-21）
 
 ```python
 b.can_build("GAPOWR")            # 定向：{state: can|cannot|temp|unknown, level, reason, reason_text, ini_name, ini_id, fault, fault_text}
@@ -62,7 +62,7 @@ b.map_bounds()                   # R9：{valid,min_x,min_y,max_x,max_y}（MapCoo
 b.power_low()                    # R13：{frames,streak,last_frame,now}（本局断电累计）
 b.user_input_locked()            # v12：战役 Lock/Unlock input（含模态/暂停）是否锁住输入
 b.can_operate()                  # v12：现在是否可以下发操作（in_match 且未锁、未败、未暂停）
-b.entities()                     # 实体 dict 含 v13 的 can_deploy / is_deployed / deploy_state / deploy_kind
+b.entities()                     # 实体 dict 含 v14 的 can_deploy / is_deployed / deploy_state / deploy_kind / is_primary
 ```
 
 | 方法 | 说明 |
@@ -77,8 +77,8 @@ b.entities()                     # 实体 dict 含 v13 的 can_deploy / is_deplo
 | `map_bounds()` | R9：`MapClass::MapCoordBounds` 的格坐标包围盒；不是逐格合法，候选仍要 `canmove` |
 | `power_low()` | R13：本局累计/连续断电帧与最近断电帧；两次决策相减 = 期间断电帧数 |
 | `user_input_locked()` / `can_operate()` | v12：战役 Lock/Unlock input（动作 0x2E/0x2F）期间为锁定；模型操作前先看 `can_operate()` |
-| `deploy(unit)` | R11：回执 `post_state`（-1/0/1/2）与 `post_entity_id`；2 = pending 继续观测。**当前 native 只接受 Unit（载具）**；GI 等步兵的部署信息可从实体字段读，但 `deploy` 命令还不支持 |
-| `can_deploy` / `is_deployed` / `deploy_state` / `deploy_kind` | v13 实体字段：类型是否支持部署 / 是否已部署 / 0 未部署、1 部署中、2 已部署、3 取消部署中 / 0 无、1 变建筑、2 原地固定、3 载具模式、4 飞行器模式 |
+| `deploy(unit)` | opcode 4，现已支持三类目标：Unit（MCV/可展开载具，原有路径）、Infantry（GI/Guardian GI 部署与收起，走 `TechnoClass::ClickedEvent(EventType::Deploy)`）、Building（切换主要建筑，走 ClickedEvent + `TogglePrimaryFactory`/`SetPrimaryFactory` 兜底）。回执 `post_state=2` 表示已受理，训练侧继续读 `is_deployed` / `is_primary` 确认 |
+| `can_deploy` / `is_deployed` / `deploy_state` / `deploy_kind` / `is_primary` | v14 实体字段：类型是否支持部署 / 是否已部署 / 0 未部署、1 部署中、2 已部署、3 取消部署中 / 0 无、1 变建筑、2 原地固定、3 载具模式、4 飞行器模式、5 建筑切换主要建筑 / 建筑是否主要建筑 |
 
 **类型名口径（R6）**：`canbuild`/`produce`/`place`/`canplace` 现在**同时接受** INI 段名（`GAPOWR`）与引擎显示名（`Allied Power Plant`）——
 库侧 `_resolve_type()` 先查类型目录换成显示名再下发。注意**显示名可能重复**（原版 573 条里 12 个重名，如 `Light`×4），
@@ -109,6 +109,6 @@ prod-scan: bldTotal=156 withFactory=2 objects=2 prod=2
 
 ## 相关
 
-- 协议真源：`docs/bridge-protocol.md`（obs v13 + ctrl v5；§2.9 = 放置查询）
+- 协议真源：`docs/bridge-protocol.md`（obs v14 + ctrl v5；§2.9 = 放置查询）
 - 地形通道：`docs/terrain-channel.md`
 - 路线与阶段：`docs/read-inject-bridge-plan.md`（P3b/P4 已完成；P5 授权门待做）

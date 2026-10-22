@@ -38,6 +38,7 @@
 #include <TacticalClass.h>
 #include <FactoryClass.h>
 #include <BuildingTypeClass.h>
+#include <BuildingClass.h>
 #include <UnitTypeClass.h>
 #include <InfantryTypeClass.h>
 #include <AircraftTypeClass.h>
@@ -763,13 +764,16 @@ struct ObsEntity
     // 类型是否支持部署：InfantryTypeClass::Deployer / UnitTypeClass::DeploysInto、
     // DeployToFire、IsSimpleDeployer；Aircraft 没有专用标志，近似用 DeployTime > 0。
     long can_deploy;
-    // 当前是否处于“部署完成”状态：InfantryClass::IsDeployed / UnitClass::Deployed /
-    // 飞行器 Mission::Deployed；正在部署/取消部署时仍按实际字段置位。
+    // 当前是否处于“部署完成”状态：InfantryClass::IsDeployed / UnitClass::Deployed；
+    // 飞行器没有稳定布尔字段（不能用 Mission 28=Wait 冒充），只保留 IsDeploying 过渡。
     long is_deployed;
     // 0 = 未部署，1 = 正在部署，2 = 已部署，3 = 正在取消部署。
     long deploy_state;
-    // 0 = 无，1 = 变成建筑（MCV），2 = 原地固定（GI），3 = 载具/飞行器模式（换武器/buff）。
+    // 0 = 无，1 = 变成建筑（MCV），2 = 原地固定（GI），3 = 载具/飞行器模式（换武器/buff），
+    // 5 = 建筑切换主要建筑（TogglePrimaryFactory）。
     long deploy_kind;
+    // v14：建筑是否为所属房的主要建筑（主生产/主防御/主兵营等）。
+    long is_primary;
 };
 
 // ---- 生产队列 / 支援技能（v7）----------------------------------------------------------
@@ -1143,15 +1147,15 @@ void EnsureObs()
         return;
     }
     g_obs = reinterpret_cast<ObsBlock*>(p);
-    if (g_obs->magic != kObsMagic || g_obs->version != 13) {
+    if (g_obs->magic != kObsMagic || g_obs->version != 14) {
         // version 也要查：同名的旧块（v10 及更早）布局不同，必须整块重置——否则读侧会按新偏移误读旧数据
         memset(g_obs, 0, sizeof(ObsBlock));
         g_obs->magic = kObsMagic;
-        g_obs->version = 13;         // v13：v12 + can_deploy/is_deployed/deploy_state/deploy_kind（部署能力与状态）
+        g_obs->version = 14;         // v14：v13 + is_primary（建筑主要建筑）
     }
     g_obs->obs_filter = g_obsFilter ? 1 : 0;
     g_obs->max_entities = kObsEntityCap;
-    LogFmt("obs: shared memory '%s' ready (layout v13, sizeof=%u, typeEntry=%u, typeCap=%ld, entityCap=%ld, maxEntities=%d, terrCap=%ld, prodCap=%ld, superCap=%ld, placeCap=%ld, buildCap=%ld, oreCap=%ld)",
+    LogFmt("obs: shared memory '%s' ready (layout v14, sizeof=%u, typeEntry=%u, typeCap=%ld, entityCap=%ld, maxEntities=%d, terrCap=%ld, prodCap=%ld, superCap=%ld, placeCap=%ld, buildCap=%ld, oreCap=%ld)",
            name, (unsigned)sizeof(ObsBlock), (unsigned)sizeof(ObsTypeEntry), kObsTypeCap, kObsEntityCap,
            g_obsMaxEntities, kObsTerrMax, kObsProdCap, kObsSuperCap, kObsPlaceMax, kObsBuildMax, kObsOreMax);
 }
@@ -3423,7 +3427,10 @@ void WriteObs()
                 if (pT->Passengers > 0) flags |= kObsTypeFlag_Transport;
                 // v13：类型级部署标志与实体 can_deploy 同源。只有 Unit/Infantry 有专用标志；
                 // 不能用 DeployTime 泛化（Stryker IFV 的 DeployTime 非 0 但不可部署）。
-                if (kind == 2) {
+                if (kind == 1) {
+                    BuildingTypeClass const* const pBT = reinterpret_cast<BuildingTypeClass const*>(pT);
+                    if (pBT->Factory != AbstractType::None) flags |= kObsTypeFlag_Deployable;
+                } else if (kind == 2) {
                     UnitTypeClass const* const pUT = reinterpret_cast<UnitTypeClass const*>(pT);
                     if (pUT->DeployToFire || pUT->IsSimpleDeployer) flags |= kObsTypeFlag_Deployable;
                 } else if (kind == 3) {
@@ -3554,9 +3561,19 @@ void WriteObs()
             case AbstractType::Aircraft:
                 if (pType->DeployTime > 0.0) {
                     typeCanDeploy = true;
-                    deployKind = 4;                 // 飞行器：模式/武器/buff
+                    deployKind = 4;                 // 飞行器：模式/武器/buff（近似）
                 }
                 break;
+            case AbstractType::Building: {
+                BuildingClass* const pB = reinterpret_cast<BuildingClass*>(pT);
+                // 建筑是否可“部署”看类型的 Factory 字段：兵营/工厂/防御工厂等。
+                // 运行期 BuildingClass::Factory 在部分建筑上为空（例如战役兵营），不能拿它当判据。
+                if (pB->Type && pB->Type->Factory != AbstractType::None) {
+                    typeCanDeploy = true;
+                    deployKind = 5;                 // 建筑：切换主要建筑
+                }
+                break;
+            }
             default:
                 break;
             }
@@ -3572,7 +3589,7 @@ void WriteObs()
         e.cap_flags = cap;
 
         // v13：部署状态。Infantry 用虚函数 IsDeployed；Unit 用 Deployed/Deploying/Undeploying；
-        // Aircraft 没有独立布尔字段，退到 Mission::Deployed；所有 FootClass 的 IsDeploying 作为过渡态。
+        // Aircraft 没有独立布尔字段，不能拿 Mission 28（Wait）冒充；所有 FootClass 的 IsDeploying 作为过渡态。
         long deployed = 0, deploying = 0, undeploying = 0;
         switch (pT->WhatAmI()) {
         case AbstractType::Infantry:
@@ -3586,15 +3603,25 @@ void WriteObs()
             break;
         }
         case AbstractType::Aircraft:
-            deployed = (pT->GetCurrentMission() == (Mission)28) ? 1 : 0;   // Mission::Deployed
+            // AircraftClass 没有 Deployed 布尔字段；Mission 28 是 Wait，不是 Deployed，
+            // 不能拿它冒充部署状态。飞行器只保留过渡态（IsDeploying），稳定态暂不猜测。
             break;
         default:
             break;
         }
         if (pT->WhatAmI() != AbstractType::Building && static_cast<FootClass*>(pT)->IsDeploying)
             deploying = 1;
-        if (!deployed && pT->GetCurrentMission() == (Mission)28)   // Mission::Deployed
-            deployed = 1;
+        long isPrimary = 0;
+        if (pT->WhatAmI() == AbstractType::Building) {
+            BuildingClass* const pB = reinterpret_cast<BuildingClass*>(pT);
+            HouseClass* const own = pB->Owner;
+            FactoryClass* const f = pB->Factory;
+            if (own && f
+                && (own->Primary_ForBuildings == f || own->Primary_ForDefenses == f
+                    || own->Primary_ForInfantry == f || own->Primary_ForVehicles == f
+                    || own->Primary_ForAircraft == f || own->Primary_ForShips == f))
+                isPrimary = 1;
+        }
         long deployState = 0;
         if (undeploying)
             deployState = 3;
@@ -3606,6 +3633,7 @@ void WriteObs()
         e.is_deployed = deployed;
         e.deploy_state = deployState;
         e.deploy_kind = deployKind;
+        e.is_primary = isPrimary;
         // v10（R8）：采矿车/运输货量。TechnoClass::Tiberium 是 StorageClass（yrpp/TechnoClass.h:734），
         // 用它自己的接口取（0x6C9600 总价值 / 0x6C9650 总量），不猜字段偏移。
         // 非采矿/运输单位这两个调用也安全（StorageClass 全 0），但为了省时间只对有载货能力的类型调。
@@ -4404,6 +4432,34 @@ static TechnoClass* FindDeployedBuilding(HouseClass* pOwner, BuildingTypeClass* 
             return p;
     }
     return nullptr;
+}
+
+// 建筑“部署”= 切换主要建筑。战役里很多建筑运行期没有 FactoryClass（以生产时才懒建），
+// 直接 TogglePrimaryFactory 会失败；这里按 produce 路径补建并登记，之后引擎的 Toggle 才能选主。
+static FactoryClass* EnsureBuildingFactory(BuildingClass* pB)
+{
+    if (!pB)
+        return nullptr;
+    if (pB->Factory)
+        return pB->Factory;
+    if (!pB->Type || pB->Type->Factory == AbstractType::None)
+        return nullptr;
+    void* const mem = reinterpret_cast<void*(__cdecl*)(size_t)>(0x7C8E17u)(0x74u);
+    if (!mem)
+        return nullptr;
+    FactoryClass* const pF = reinterpret_cast<FactoryClass*>(mem);
+    reinterpret_cast<void(__thiscall*)(void*)>(0x4C98B0u)(pF);
+    if (FactoryClass::Array.FindItemIndex(pF) < 0)
+        FactoryClass::Array.AddItem(pF);
+    pF->Owner = pB->Owner;
+    pB->Factory = pF;
+    if (pB->Owner && pB->Owner->FactoryPlants.FindItemIndex(pB) < 0)
+        pB->Owner->FactoryPlants.AddItem(pB);
+    LogFmt("deploy: building factory created %s=%08X owner=%d",
+           pB->Type ? pB->Type->ID : "?", (unsigned)(uintptr_t)pF,
+           pB->Owner ? pB->Owner->ArrayIndex : -1);
+    FlushLog();
+    return pF;
 }
 
 void ProcessCommands()
@@ -5771,8 +5827,55 @@ void ProcessCommands()
             case 3:                         // stop：回守卫
                 pT->QueueMission(Mission::Guard, false);
                 break;
-            case 4: {                       // deploy：MCV 展开
-                if (pT->WhatAmI() != AbstractType::Unit) {
+            case 4: {                       // deploy：载具展开 / 步兵部署 / 建筑切主要
+                AbstractType const wt = pT->WhatAmI();
+                if (wt == AbstractType::Infantry) {
+                    InfantryClass* const pI = reinterpret_cast<InfantryClass*>(pT);
+                    if (!pI->Type || !pI->Type->Deployer) {
+                        err = 4;            // 该步兵类型不可部署（如工程师）
+                        break;
+                    }
+                    // 走引擎的对象级部署入口（点击 Deploy 的同一条虚拟函数）；
+                    // 失败才退回 ShouldDeploy 请求位（AI 路径）。
+                    bool const clicked = pT->ClickedEvent(EventType::Deploy);
+                    bool const wantDeploy = !pI->IsDeployed();
+                    if (!clicked)
+                        pI->ShouldDeploy = wantDeploy;
+                    postState = kPost_Pending;
+                    LogFmt("deploy: infantry=%d deployed=%d clicked=%d should=%d", (int)pT->GetArrayIndex(),
+                           pI->IsDeployed() ? 1 : 0, clicked ? 1 : 0, wantDeploy ? 1 : 0);
+                    FlushLog();
+                    break;
+                }
+                if (wt == AbstractType::Building) {
+                    BuildingClass* const pB = reinterpret_cast<BuildingClass*>(pT);
+                    if (!pB->Type || pB->Type->Factory == AbstractType::None) {
+                        err = 4;            // 不是工厂/主建筑类型的建筑
+                        break;
+                    }
+                    bool clicked = pT->ClickedEvent(EventType::Deploy);
+                    FactoryClass* const pF = pB->Factory ? pB->Factory : EnsureBuildingFactory(pB);
+                    bool toggled = false;
+                    if (!clicked && pF)
+                        toggled = pB->TogglePrimaryFactory();
+                    if (!toggled && pF) {
+                        // 战役建筑可能刚补建 Factory，Toggle 的内部前置仍不满足；直接走
+                        // HouseClass::SetPrimaryFactory（与 produce 路径同一个原语）。
+                        pB->Owner->SetPrimaryFactory(pF, pB->Type->Factory,
+                                                     pB->Type->Naval, pB->Type->BuildCat);
+                        pB->Owner->Update_FactoriesQueues(pB->Type->Factory,
+                                                          pB->Type->Naval, pB->Type->BuildCat);
+                    } else if (!toggled && !pF) {
+                        err = 4;            // 没有可用的工厂对象
+                        break;
+                    }
+                    postState = kPost_Pending;
+                    LogFmt("deploy: building=%d type=%s primary-toggle=%d set-primary=1", (int)pT->GetArrayIndex(),
+                           pB->Type ? pB->Type->ID : "-", toggled ? 1 : 0);
+                    FlushLog();
+                    break;
+                }
+                if (wt != AbstractType::Unit) {
                     err = 4;
                     break;
                 }

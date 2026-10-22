@@ -7,8 +7,8 @@
 - **单实例：已完全达成** —— 走你们既有的 `VOLKNET-MO-Launch` 计划任务，游戏进对局、**窗口全隐藏、全程静音、战场绘制已跳过**，我们的观测通道在非提升会话里也能读到。
 - **多实例：机制已就绪，差一次提权注册** —— 计划任务默认 `MultipleInstances=IgnoreNew`（第二次启动会被丢弃），且 MO 的 `gamemd.exe`/`Syringe.exe` 带 `RUNASADMIN`（非提升启动会停在"无法启始，请重新安装。"，实测 `frame` 恒为 0）。所以多实例 = **每实例一个克隆目录 + 每实例一个任务**。
 
-> **2026-10-21 更新**：当前构建为 233,984 B / hash `24C34FC3…`（obs v13/ctrl v5）；v13 在实体表新增 `can_deploy` / `is_deployed` / `deploy_state` / `deploy_kind`（部署能力与状态），v12 的 `user_input_locked` / `can_operate` 继续有效。此前还修复了 `0x6A9812` cameo 回调误用 EAX 导致的侧栏崩溃，并把会被 Syringe 一并加载的 `yr_hook_prev.dll` / `yr_hook_backup_*.dll` 归档到 `_yr_hook_archive_20261021`。
-> 运行日志已确认 `ctrl v5`、`obs layout v13`、`match: begin`，`Bridge` 读和 `stop` 写均可工作；无科技 `beginprod3("GACSPH")` 返回 `-24`。旧 DLL/配置/日志备份在 `_yr_hook_backup_20261019_080537`。
+> **2026-10-21 更新**：当前构建为 233,984 B / hash `7D13404C…`（obs v14/ctrl v5）；v14 在 v13 部署字段基础上新增 `is_primary`（建筑主要建筑），并把 `deploy` 命令扩展到步兵（GI/Guardian GI 部署/收起）和建筑（切换主要建筑）；v12 的 `user_input_locked` / `can_operate` 继续有效。此前还修复了 `0x6A9812` cameo 回调误用 EAX 导致的侧栏崩溃，并把会被 Syringe 一并加载的 `yr_hook_prev.dll` / `yr_hook_backup_*.dll` 归档到 `_yr_hook_archive_20261021`。
+> 运行日志已确认 `ctrl v5`、`obs layout v14`、`match: begin`，`Bridge` 读和 `stop` 写均可工作；无科技 `beginprod3("GACSPH")` 返回 `-24`。旧 DLL/配置/日志备份在 `_yr_hook_backup_20261019_080537`。
 > MO 的 CopyProtect 两处签名失配与 spawn 调用点 FAIL 仍存在（前者是 MO 构建差异，后者是 cncnet5 抢开局，均为已知预期）；不影响本次加载和观测。
 
 ## 1. 接入你们通道时改动的三处（只新增，不动任何原有文件）

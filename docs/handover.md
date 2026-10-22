@@ -119,7 +119,7 @@ print(b.mapping_names)
 id, whatami, type_hash, house, x, y, z, health, mission,
 is_building, target_id, relation, alive, controllable,
 visible, passengers, max_passengers, cargo, ..., unique_id, max_health,
-can_deploy, is_deployed, deploy_state, deploy_kind
+can_deploy, is_deployed, deploy_state, deploy_kind, is_primary
 ```
 
 类型目录每条包含 `hash/kind/ini_id/ini_name/name/passengers/flags`；显示名可能重复，唯一标识应使用 `hash + ini_id` 或 `ini_name`。
@@ -417,8 +417,8 @@ Start-ScheduledTask -TaskName 'VOLKNET-MO-Launch'
 
 - 配置文件是 `E:\Mental Omega\RA_r.ini`（**不是** `SPAWN.INI`；MO 的 cncnet5 会重写后者）。
 - 钩子清单是 `E:\Mental Omega\yr_hook.dll.inj`，Ares 占用的站点已剔除。
-- 2026-10-21 已把当前构建（obs v13 / ctrl v5，233,984 B，`24C34FC3…`）复制到 MO；旧 DLL/配置/日志在 `_yr_hook_backup_20261019_080537`，重复 hook DLL 归档在 `_yr_hook_archive_20261021`。
-- 启动后日志确认 `ctrl v5`、`obs layout v13`、`match: begin`；`Bridge(E:\Mental Omega).attach()` 读取和 `stop` 写入均可用。
+- 2026-10-21 已把当前构建（obs v14 / ctrl v5，233,984 B，`7D13404C…`）复制到 MO；旧 DLL/配置/日志在 `_yr_hook_backup_20261019_080537`，重复 hook DLL 归档在 `_yr_hook_archive_20261021`。
+- 启动后日志确认 `ctrl v5`、`obs layout v14`、`match: begin`；`Bridge(E:\Mental Omega).attach()` 读取和 `stop` 写入均可用。
 - MO 仍有 CopyProtect 两处签名失配、spawn 调用点 FAIL（cncnet5 抢开局），均为已知预期，不影响钩子加载和观测。
 
 ---
@@ -581,14 +581,14 @@ py -3 tools/protocol_contract.py --instance "E:\Mental Omega" 静态+活段均�
 - 实测 AREDDAWN：帧 1 的日志为 `control: user_input_locked=1 can_operate=0`，帧 931 变为 `user_input_locked=0 can_operate=1`；中间帧 473 读取仍为锁定。模型应在 `can_operate=0` 时不下发操作。
 - 版本/尺寸：obs **v12**，`sizeof(ObsBlock)=3,711,472`；契约测试通过。v12 验证构建 233,984 B / MD5 `942A56CD06712EB8A14DDE402552C2CC`。
 
-### 6.10 部署能力与状态（obs v13，2026-10-21）
+### 6.10 部署能力与状态（obs v14，2026-10-21）
 
-- 实体表 v13 新增 4 个 long：`can_deploy`（类型级是否支持部署）、`is_deployed`（是否已部署）、`deploy_state`（0 未部署 / 1 部署中 / 2 已部署 / 3 取消部署中）、`deploy_kind`（0 无 / 1 变建筑 / 2 原地固定 / 3 载具模式 / 4 飞行器模式）。
+- 实体表 v13/v14 新增 5 个 long：`can_deploy`（类型级是否支持部署）、`is_deployed`（是否已部署）、`deploy_state`（0 未部署 / 1 部署中 / 2 已部署 / 3 取消部署中）、`deploy_kind`（0 无 / 1 变建筑 / 2 原地固定 / 3 载具模式 / 4 飞行器模式 / 5 建筑切主要）、`is_primary`（建筑是否主要建筑）。
 - 类型来源：步兵 `InfantryTypeClass::Deployer`；载具 `UnitTypeClass::DeploysInto` / `DeployToFire` / `IsSimpleDeployer`；飞行器近似用 `DeployTime > 0`。**不能**把 `DeployTime > 0` 泛化到载具：实测 Stryker IFV `DeployTime=0.021` 但部署无效果，GI `DeployTime=0` 但 `Deployer=1`。
-- 状态来源：步兵 `InfantryClass::IsDeployed()`；载具 `UnitClass::Deployed` 与 `Deploying/Undeploying`；飞行器 `Mission::Deployed`（28）；所有 FootClass 的 `IsDeploying` 作为过渡。
-- 实测 AREDDAWN：Bulldog `can_deploy=1/is_deployed=0/state=0/kind=3`，Stryker `can_deploy=0`，GI `can_deploy=1/kind=2`，Engineer `can_deploy=0`；Bulldog 执行 deploy 后 `is_deployed=1/state=2`。
-- 版本/尺寸：obs **v13**，`sizeof(ObsBlock)=3,973,616`；实体 112 B（28×long）；契约测试通过。当前构建 233,984 B / MD5 `24C34FC32A4001601F85A918A7658325`。
-- 已知限制：native `deploy`（opcode 4）目前只接受 `Unit`（载具）；GI 等步兵的部署字段已可读，但用 deploy 命令部署步兵仍会返回 `-7`，后续可接 `InfantryClass::ShouldDeploy`。
+- 状态来源：步兵 `InfantryClass::IsDeployed()`；载具 `UnitClass::Deployed` 与 `Deploying/Undeploying`；飞行器没有稳定布尔字段（Mission 28 是 Wait，不能冒充部署），只保留 `IsDeploying` 过渡；建筑用 `is_primary` 表示主要建筑。
+- 实测 AREDDAWN：Bulldog `can_deploy=1/kind=3`，Stryker `can_deploy=0`，GI `can_deploy=1/kind=2`，Engineer `can_deploy=0`；GI `deploy` 后 `is_deployed=1/state=2`，再 deploy 收起回 0；兵营 `deploy` 后 `is_primary` 143→1，再对 178 deploy 则 178→1、143→0。
+- 版本/尺寸：obs **v14**，`sizeof(ObsBlock)=4,039,152`；实体 116 B（29×long）；契约测试通过。当前构建 233,984 B / MD5 `7D13404C8BBA1C04649728B873851973`。
+- 命令：`deploy`（opcode 4）现已支持 Unit（MCV/可展开载具）、Infantry（GI/Guardian GI 部署/收起，`TechnoClass::ClickedEvent(EventType::Deploy)`）、Building（切换主要建筑；先 ClickedEvent，失败用 `TogglePrimaryFactory`/`SetPrimaryFactory` 兜底，必要时懒建 `FactoryClass`）。
 
 ---
 
