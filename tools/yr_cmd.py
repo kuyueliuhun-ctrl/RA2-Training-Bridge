@@ -102,6 +102,7 @@ STATUS_TEXT = {
     -36: "no such superweapon for this house (or not granted)",
     -37: "superweapon not ready / suspended / rejected by engine",
     -38: "not the local player's house (swfire only fires for the local player)",
+    -40: "command target is not an owned unit",
 }
 
 # 归属表（R4 交付：训练侧问「哪些码不该算成模型非法动作」）
@@ -137,6 +138,7 @@ STATUS_FAULT = {
     -36: (1, True),   # no such superweapon        —— 模型给了该房没有的超武
     -37: (2, False),  # superweapon not ready      —— 引擎侧状态（没充能/被挂起/迷雾闸）
     -38: (1, True),   # not the local player house —— 模型想给 AI 房开超武（桥硬性不允许）
+    -40: (1, True),   # executor not owned         —— 选中的 actor 不是本机玩家的单位（2026-12-01，幽灵 actor）
 }
 
 

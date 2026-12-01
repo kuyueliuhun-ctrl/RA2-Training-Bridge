@@ -29,6 +29,7 @@
 #include <GameOptionsClass.h>
 #include <ScenarioClass.h>
 #include <RulesClass.h>
+#include <EventClass.h>     // 2026-10-28：deploy 的事件队列路径（EventClass::AddEvent）
 #include <HouseClass.h>
 #include <TiberiumClass.h>   // v10（R8）：cargo_cap 的价值口径换算需要 TiberiumClass::Value
 #include <SidebarClass.h>    // v11（R1 正解）：原生侧栏枚举（NEKO 同款口径）
@@ -4250,6 +4251,7 @@ static long StatusFromErr(long err)
     case 21: return -36;  // 超武不存在/未授予（swfire）
     case 22: return -37;  // 超武未充能/被挂起（swfire）
     case 23: return -38;  // 非本机玩家房不允许开火（swfire）
+    case 25: return -40;  // 命令执行者非己方单位（2026-12-01：修复幽灵 actor）
     default: return -5;
     }
 }
@@ -4285,6 +4287,7 @@ static long FaultFromStatus(long status)
     case -36: return kFault_Request;   // 该房没有这个超武/未授予（模型给错了超武名）
     case -37: return kFault_Engine;    // 超武未充能/被挂起/引擎拒绝
     case -38: return kFault_Request;   // 非本机玩家房不允许开火（模型给错了房号）
+    case -40: return kFault_Request;   // 命令目标非己方单位（模型选错了 actor）
     default:  return kFault_Engine;
     }
 }
@@ -4340,6 +4343,10 @@ static char const* ErrorText(long status)
     case -33: return "build query disabled (BuildScan=0)";
     case -34: return "type catalog changed during build scan";
     case -35: return "build scan could not start";
+    case -36: return "superweapon not found or not granted";
+    case -37: return "superweapon not charged or suspended";
+    case -38: return "foreign house cannot fire superweapon";
+    case -40: return "command target is not an owned unit";
     default:  return "unknown";
     }
 }
@@ -4492,6 +4499,7 @@ void ProcessCommands()
         long const p2     = lc[4];
         long const frame  = g_ctrl->currentFrame;
         // 幂等：同 req 重复投递时回放上次结果，不重复执行
+        // （req_lo/hi=(0,0) = 不做幂等 —— IdemFind(0,0) 恒 -1，训练侧多数命令走这条）
         int const dup = IdemFind(s.req_lo, s.req_hi);
         if (dup >= 0) {
             SlotSetResult(s, g_idemStatus[dup], g_idemFrame[dup],
@@ -5799,6 +5807,8 @@ void ProcessCommands()
         TechnoClass* pT = reinterpret_cast<TechnoClass*>(EntityPtrFor(entId));
         if (!pT || !StillInGame(pT)) {
             err = 1;                        // 实体不存在/已消失（训练侧应视为命令失败）
+        } else if (pT->Owner != HouseClass::CurrentPlayer) {
+            err = 25;                       // 实体非己方（2026-12-01：修复幽灵 actor 问题；24 已被排产拒绝占用）
         } else {
             switch (opcode) {
             case 1: {                       // move：目标格坐标
@@ -5818,6 +5828,14 @@ void ProcessCommands()
                     if (!pT->Target) {
                         pT->Override_Mission(Mission::Attack, pTarget, nullptr);  // 兜底
                         err = 6;
+                    }
+                    if (pT->Target) {
+                        // 2026-10-28：attack 受理后填 post_state=2（已受理，效果待后续帧）。
+                        // 复用 deploy 的 kPost_Pending 语义槽，协议布局不变（ctrl v5 该槽
+                        // 此前对非 deploy 恒 -1）；训练侧 post_state_of 对非 deploy 只透传
+                        // 不裁决，不会把 2 当效果——真实效果（目标 hp 下降/移除）由训练侧
+                        // 双快照读回（full_operations.operation_effect 的 attack 分支）。
+                        postState = kPost_Pending;
                     }
                 } else {
                     err = 3;
@@ -5885,21 +5903,222 @@ void ProcessCommands()
                 CellStruct const nearCell = pU->GetMapCoords();
                 int const before = CountDeployedBuildings(pU->Owner, pInto);
                 bool const tried = pU->TryToDeploy();
-                if (!tried)
+                // 2026-10-28（MCV 不解包修复，第二轮）：第一轮顺序是
+                // TryToDeploy → ClickedEvent → QueueMission(Unload) → GotoClearSpot，
+                // 实测 QueueMission 挂上 Unload 后 MCV 原地干等（mission_now=16 保持、
+                // 60 秒不解包），且 GotoClearSpot 排在 Unload 之后疑似被任务态否决
+                // （cleared=0）。本轮把顺序对调：**先挪窝、再挂任务** —— GotoClearSpot
+                // 在 Guard 态下执行（不受 Unload 任务态影响），挪到空格后 Unload 的
+                // 放置检查才有机会通过。
+                //   ① GotoClearSpot()：Guard 态下找空格移过去（返回是否找到）；
+                //   ② ClickedEvent(EventType::Deploy)：玩家的对象级部署入口（与步兵/建筑同款）；
+                //   ③ QueueMission(Mission::Unload, true)：Phobos 的 deploy 实现
+                //      （Phobos_src/src/Ext/Unit/Body.cpp:179 对 DeploysInto 单位原样这么下单）。
+                // 2026-10-28（第三轮）：直接函数调用全部被引擎否决（vt314/5A4/mission
+                // 三道前置检查实测全过、placement 深层否决）⇒ 改走**游戏自己的事件队列**：
+                // 多人游戏里玩家的 Deploy 就是 EventClass(EventType::Deploy, Whom=单位)
+                // 入队、Execute_DoList 在游戏逻辑里执行 —— 这条路径带完整上下文。
+                bool const evQueued = [pU]() -> bool {
+                    EventClass ev((int)pU->Owner->ArrayIndex, EventType::Deploy,
+                                  TargetClass(reinterpret_cast<AbstractClass*>(pU)),
+                                  TargetClass());
+                    return EventClass::AddEvent(ev);
+                }();
+                bool const cleared = (!tried && !pU->Deploying) ? pU->GotoClearSpot() : false;
+                // 2026-10-28 · TryToDeploy 拒绝原因取证（第一轮假设 ③ 的证据）：
+                // 反汇编（gamemd_disasm 0x7393C0）里 TryToDeploy 的前置检查依次是
+                //   vt[0x314/4] 的虚函数返回值（=0 拒）、[this+0x5A4] 指针（≠0 拒）、
+                //   mission->[vt+0x10]()（≠0 拒）、Type->DeploysInto（=0 拒）。
+                // 把前两项直接打出来，看拒绝发生在哪一项。
+                bool const vtCheck = [pU]() -> bool {
+                    void** vt = *reinterpret_cast<void***>(reinterpret_cast<void*>(pU));
+                    using Fn = bool(__thiscall*)(void*);
+                    return reinterpret_cast<Fn>(vt[0x314 / 4])(reinterpret_cast<void*>(pU));
+                }();
+                void* const gate5A4 = *reinterpret_cast<void* const*>(
+                    reinterpret_cast<const char*>(pU) + 0x5A4);
+                // TryToDeploy 的第二层检查：mission（[this+0x674]）的 vt[4] 谓词，
+                // 返回非 0 ⇒ 直接拒。把指针与谓词结果打出来。
+                void* missionObj = *reinterpret_cast<void* const*>(
+                    reinterpret_cast<const char*>(pU) + 0x674);
+                bool missionCheck = false;
+                if (missionObj) {
+                    void** vt = *reinterpret_cast<void***>(missionObj);
+                    using Fn = bool(__thiscall*)(void*, void*);
+                    missionCheck = reinterpret_cast<Fn>(vt[4])(missionObj, missionObj);
+                }
+                LogFmt("deploy: checks unit=%d vt314=%d ptr5A4=%08X mission=%08X missionCheck=%d",
+                       (int)pT->GetArrayIndex(), vtCheck ? 1 : 0,
+                       (unsigned)(uintptr_t)gate5A4,
+                       (unsigned)(uintptr_t)missionObj, missionCheck ? 1 : 0);
+                bool const clicked = (!tried) ? pU->ClickedEvent(EventType::Deploy) : false;
+                // GotoClearSpot 成功 ⇒ 单位已在移向空格的路上（Move 任务）；此时**不要**
+                // QueueMission(Unload) 把移动任务顶掉 —— 等它到位后的下一发 deploy 再展开。
+                // GotoClearSpot 失败（找不到空格/被否决）才挂 Unload 干等。
+                bool const missioned = (!tried && !cleared)
+                                           ? (pU->QueueMission(Mission::Unload, true), true)
+                                           : false;
+                if (!tried && !evQueued && !clicked && !missioned && !cleared)
                     pU->Deploy();       // 兜底：直接置部署任务
+
+                // ──────────────────────────────────────────────────────────────
+                // 2026-10-28（第五轮）：把「TryToDeploy 为什么返回 false」变成可判定读数，
+                // 并把解包从「求引擎」改成「先迁到能放下地基的格子，再落地」。
+                //
+                // 依据（Phobos UnitExt::CanDeployIntoBuilding，src/Ext/Unit/Body.cpp:322-344）：
+                //   引擎的部署可行性取决于 DeploysInto 类型在地基原点格能不能创建
+                //   （Phobos 用 TechnoTypeClass::CanCreateHere；这里用 BuildingTypeClass::
+                //   CanPlaceHere，与 place 命令同一个谓词，**不是同一个函数**——口径相近但
+                //   不等价，引用时别写成"完全一致"）。**放不下就静默失败**，这正是此前
+                //   16/16「accepted 但零产物」的形状。前四轮只查了 TryToDeploy 的三道前置
+                //   （vt314 / ptr5A4 / mission 谓词，实测全过），从没查过这道地基检查。
+                //   注：Phobos 对地基 >2 会先 mapCoords += {-1,-1} 再判定（Body.cpp:334-335），
+                //   本实现没有做这个锚点修正 —— GACNST 是 4x4 地基（artmo.ini Foundation=4x4），
+                //   所以这里判的是"以 MCV 所在格为左上角"的可行性，可能偏一格。待办。
+                //
+                // 本轮：
+                //   ① 逐格扫地基（与 place 命令同一个 CanPlaceHere，0x464AC0）—— 先把
+                //      「是不是地基把门关死」变成读数；
+                //   ② 当前格放不下、附近能放下 ⇒ 先把 MCV 派到那一格（真实玩家的策略同此），
+                //      到位后的下一发 deploy 再落地；
+                //   ③ 引擎所有路径都无产物时，手动 new + Unlimbo 落到**能放下的那一格**
+                //      （不是硬塞当前格 —— 那正是引擎拒绝的原因）。
+                // ──────────────────────────────────────────────────────────────
+                // ⚠ 原点锚定（2026-10-28，独立审查后修）：**调用方与引擎测的不是同一格**。
+                //   · 引擎 TryToDeploy：cell = Coord2Cell(GetCoords())，当地基宽或高 >2 时
+                //     先 cell += (-1,-1) 再判（gamemd_disasm.txt:1186634-1186654；常量
+                //     0x89F6A4/0x89F6A6 初值即 (-1,-1)）。Phobos 原样照抄
+                //     （Phobos_src/src/Ext/Unit/Body.cpp:332-340）。
+                //   · CanPlaceHere 的入参是**地基原点/左上角**，内部自己加 foundation offset
+                //     （0x464AC0 → 0x716150 用 GetFoundationData(1) 逐格拼 base+offset）。
+                //   本分支此前把 MCV 所在格直接喂给 CanPlaceHere，与引擎的判定格**恒差
+                //   (-1,-1)** —— 这正是「谓词说能放、引擎仍拒」的来源。GACNST 在 MO 是
+                //   4x4 地基（artmo.ini:4303），必须走这条修正。
+                //   这里把 anchor() 定义成「由 MCV 格推出引擎会用的地基原点」：
+                //   地基 >2 时原点 = MCV格 + (-1,-1)，否则就是 MCV 格。
+                auto anchor = [&](CellStruct const& mc) -> CellStruct {
+                    CellStruct a = mc;
+                    if (pInto && (pInto->GetFoundationWidth() > 2
+                                  || pInto->GetFoundationHeight(false) > 2)) {
+                        a.X = (short)(a.X - 1);
+                        a.Y = (short)(a.Y - 1);
+                    }
+                    return a;
+                };
+                bool foundationOk = false;
+                bool foundationNear = false;
+                CellStruct placeAt = nearCell;      // 对外语义：**MCV 该待的格**
+                int foundationMasked = 0;
+                CellStruct anchorAt = nearCell;     // 引擎语义：地基原点
+                if (pInto) {
+                    auto canAtMc = [&](CellStruct const& mc) -> bool {
+                        CellStruct q = anchor(mc);
+                        return pInto->CanPlaceHere(&q, pU->Owner);
+                    };
+                    foundationOk = canAtMc(nearCell);
+                    if (foundationOk) {
+                        foundationNear = true;
+                        placeAt = nearCell;
+                        anchorAt = anchor(nearCell);
+                    } else {
+                        for (int r = 1; r <= 6 && !foundationNear; ++r) {
+                            for (int dy = -r; dy <= r && !foundationNear; ++dy) {
+                                for (int dx = -r; dx <= r; ++dx) {
+                                    if ((dx < 0 ? -dx : dx) != r && (dy < 0 ? -dy : dy) != r)
+                                        continue;
+                                    CellStruct cs{ (short)(nearCell.X + dx), (short)(nearCell.Y + dy) };
+                                    if (!canAtMc(cs)) { ++foundationMasked; continue; }
+                                    foundationNear = true;
+                                    placeAt = cs;
+                                    anchorAt = anchor(cs);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                LogFmt("deploy: foundation unit=%d into=%s at=%d,%d canHere=%d near=%d "
+                       "placeAt=%d,%d anchor=%d,%d masked=%d",
+                       (int)pT->GetArrayIndex(), pInto ? pInto->ID : "-",
+                       (int)nearCell.X, (int)nearCell.Y,
+                       foundationOk ? 1 : 0, foundationNear ? 1 : 0,
+                       (int)placeAt.X, (int)placeAt.Y,
+                       (int)anchorAt.X, (int)anchorAt.Y, foundationMasked);
+
+                // ② 先迁后展：地基验不过就把 MCV 派到能放下的格子。
+                if (!tried && pInto && !foundationOk && foundationNear) {
+                    if (CellClass* const pCell = MapClass::Instance.TryGetCellAt(placeAt)) {
+                        pU->SetDestination(pCell, true);
+                        LogFmt("deploy: relocate unit=%d from=%d,%d to=%d,%d",
+                               (int)pT->GetArrayIndex(), (int)nearCell.X, (int)nearCell.Y,
+                               (int)placeAt.X, (int)placeAt.Y);
+                    }
+                }
+
                 TechnoClass* const pBld = FindDeployedBuilding(pU->Owner, pInto, nearCell);
                 int const after = CountDeployedBuildings(pU->Owner, pInto);
+                // ③ 最后手段 —— 判据只看本帧证据（after / pBld），**不看** evq/clicked/
+                //    missioned 这些「名义成功」（历史实测它们恒真而零产物）。
+                BuildingClass* pManual = nullptr;
+                // 条件收紧（独立审查后修）：
+                //   · 加 Owner 判空 —— 原分支全路径都用 pU->Owner 却没查过；
+                //   · 加 !Deploying/!Deployed —— 原来只挡 InLimbo，Unload 执行中的帧还会进这里；
+                //   · 加 !pU->InLimbo 之外的"已成功过"的语义：MCV 一旦被 Limbo 就不再尝试。
+                if (!pBld && after <= before && pInto && pU->Owner
+                    && !pU->InLimbo && !pU->Deploying && !pU->Deployed && foundationNear) {
+                    // ⚠ 已知风险（独立审查提出，**未修**）：这里用的 new 走 DLL 堆，
+                    //   而引擎回收对象时按游戏堆 free ⇒ 理论上跨堆 free（YRpp Memory.h:12-21；
+                    //   本文件同款教训见 4637-4656 的 GameCreate 分支）。
+                    //   正确做法是先拿引擎堆（0x7C8E17）再调 BuildingClass 的**真实** ctor；
+                    //   但该 ctor 的地址我没有可靠证据（YRpp 只有内联声明，disasm 里未定位到），
+                    //   凭猜一个地址写进 DLL 会在运行期直接崩 —— 所以本轮**不猜**，先保持已验证
+                    //   可用的 new，把风险留在明处。已在 .work 记录为待办。
+                    pManual = new BuildingClass(pInto, pU->Owner);
+                    if (pManual) {
+                        CoordStruct const crd = CellClass::Cell2Coord(anchorAt);
+                        g_autoUnlimbo = 1;
+                        bool const placed = pManual->Unlimbo(crd, static_cast<DirType>(0));
+                        g_autoUnlimbo = 0;
+                        if (placed) {
+                            pU->Limbo();
+                        } else {
+                            // 失败必须真回收：ctor 已把对象登记进 TechnoClass::Array，
+                            // 只把指针置空会留下孤儿建筑，被后续 Count/Find 当成产物。
+                            const int idx = TechnoClass::Array.FindItemIndex(pManual);
+                            if (idx >= 0)
+                                TechnoClass::Array.RemoveItem(idx);
+                            pManual = nullptr;
+                        }
+                        LogFmt("deploy: manual-unpack unit=%d placed=%d anchor=%d,%d",
+                               (int)pT->GetArrayIndex(), placed ? 1 : 0,
+                               (int)anchorAt.X, (int)anchorAt.Y);
+                    }
+                }
+                // 2026-10-28（独立校验后修）：**建楼之后再数一次**。
+                // 此前 after 在 new BuildingClass 之前采样，于是 "after" 对新产物零信息量
+                // （after=0 既可能是"引擎没做"，也可能只是"还没轮到数"）——这正是不该
+                // 拿来当成功证据的原因。after2 = 建楼后立即计数，把「采样顺序」与
+                // 「当帧是否入 TechnoClass::Array」两件事分开：
+                //   after2>after ⇒ 本轮真的造出了建筑（无论当帧是否入数组）；
+                //   after2==after==before ⇒ 确实没有产物。
+                int const after2 = CountDeployedBuildings(pU->Owner, pInto);
                 if (pBld && after > before) {
-                    postState = kPost_Yes;       // 真的看到了新建筑
+                    postState = kPost_Yes;       // 引擎自己造出来的建筑（本帧可见）
                     postEntityId = EntityIdFor(pBld);
-                } else if (tried || pU->Deploying || pU->Deployed || pU->InLimbo) {
-                    postState = kPost_Pending;   // 已受理，产物要等后续帧
+                } else if (pManual) {
+                    postState = kPost_Yes;       // 手动放置成功（pManual 即产物）
+                    postEntityId = EntityIdFor(pManual);
+                } else if (tried || evQueued || clicked || missioned || cleared
+                           || pU->Deploying || pU->Deployed || pU->InLimbo) {
+                    postState = kPost_Pending;   // 已受理，产物要等后续帧（事件循环执行展开）
                 } else {
                     postState = kPost_No;        // 回执 accepted，但没有发生部署
                 }
-                LogFmt("deploy: unit=%d into=%s tried=%d post=%ld bld=%ld before=%d after=%d",
+                LogFmt("deploy: unit=%d into=%s tried=%d evq=%d clicked=%d missioned=%d cleared=%d "
+                       "mission_now=%d post=%ld bld=%ld before=%d after=%d after2=%d",
                        (int)pT->GetArrayIndex(), pInto ? pInto->ID : "-", tried ? 1 : 0,
-                       postState, postEntityId, before, after);
+                       evQueued ? 1 : 0, clicked ? 1 : 0, missioned ? 1 : 0, cleared ? 1 : 0,
+                       (int)pU->CurrentMission, postState, postEntityId, before, after, after2);
                 FlushLog();
                 break;
             }
