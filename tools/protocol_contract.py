@@ -15,8 +15,18 @@ import yr_observe as y   # noqa: E402
 
 EXPECT = {
     "MAGIC": 0x4F724152,
-    "VERSION": 14,
-    "SIZE": 4039152,          # == 游戏侧 sizeof(ObsBlock)（v14 = v13 + is_primary）
+    "VERSION": 27,
+    "SIZE": 16728112,         # == 游戏侧 sizeof(ObsBlock)
+    "SIZE_V14": 4039152,
+    "ROUTE_INTENT_OFF": 4472820,
+    "ROUTE_INTENT_ROWS_OFF": 4472840,
+    "ROUTE_INTENT_ROW_SIZE_V24": 52,
+    "ROUTE_INTENT_ROW_SIZE_V25": 60,
+    "SIZE_V24": 5324808,
+    "SIZE_V25": 5455880,
+    "SIZE_V26": 11091996,
+    "NATIVE_PLANNING_ROUTE_OFF": 11091996,
+    "NATIVE_NAV_QUEUE_ROW_SIZE": 344,
     "PLACE_OFF": 3243544,     # 放置查询段起始（v14 实体 +4 B，整体后移）
     "BUILD_OFF": 3505752,     # 建造可用性段起始（紧跟放置掩码）
     "LIVE_MIRROR_OFF": 3509912,   # 停更镜像（主 seqlock 之外写）
@@ -49,6 +59,15 @@ EXPECT = {
 def check_static() -> list:
     got = {
         "MAGIC": y.MAGIC, "VERSION": y.VERSION, "SIZE": y.SIZE,
+        "SIZE_V14": y.SIZE_V14, "ROUTE_INTENT_OFF": y.ROUTE_INTENT_OFF,
+        "ROUTE_INTENT_ROWS_OFF": y.ROUTE_INTENT_ROWS_OFF,
+        "ROUTE_INTENT_ROW_SIZE_V24": y.ROUTE_INTENT_FMT.size,
+        "ROUTE_INTENT_ROW_SIZE_V25": y.ROUTE_INTENT_FMT_V25.size,
+        "SIZE_V24": y.SIZE_V24,
+        "SIZE_V25": y.SIZE_V25,
+        "SIZE_V26": y.SIZE_V26,
+        "NATIVE_PLANNING_ROUTE_OFF": y.NATIVE_PLANNING_ROUTE_OFF,
+        "NATIVE_NAV_QUEUE_ROW_SIZE": y.NATIVE_NAV_QUEUE_ROW_SIZE,
         "MAX_TYPE": y.MAX_TYPE, "MAX_ENT": y.MAX_ENT,
         "len(TYPE)": len(y.TYPE), "len(ENT)": len(y.ENT),
         "len(HEADER)": len(y.HEADER), "len(HOUSE)": len(y.HOUSE), "MAX_HOUSE": y.MAX_HOUSE,
@@ -65,7 +84,7 @@ def check_static() -> list:
     for k, v in EXPECT.items():
         if got[k] != v:
             bad.append("%s: 期望 %r，实际 %r" % (k, v, got[k]))
-    # 结构尺寸自洽：96 + 2048*48 + 4 + 8*40 + 16384*76
+    # 校验 v14 前缀，以及当前尾部；v15–23 不移动旧区段的起始偏移。
     calc = y.SIZE_BASE + 4 * len(y.TERR_HDR) + 2 * y.TERR_DICT_CAP * y.TERR_DICT_SIZE \
         + y.TERR_HP_CAP * 8 + y.TERR_CHANGE_CAP * 16 + y.TERR_CELL_CAP * 4 \
         + 4 * 4 + 4 * (y.PROD_CAP * len(y.PROD) + y.SUPER_CAP * len(y.SUPER)) \
@@ -73,8 +92,14 @@ def check_static() -> list:
         + y.BUILD_HDR_SIZE + 2 * y.BUILD_CAP + 4 * len(y.LIVE_MIRROR) \
         + y.ORE_HDR_SIZE + 2 * y.ORE_CAP \
         + y.SB_HDR_SIZE + 4 * 4 * y.SB_CAP   # v11：原生侧栏段
-    if calc != y.SIZE:
-        bad.append("FMT 尺寸自洽失败：%d != %d" % (calc, y.SIZE))
+    if calc != y.SIZE_V14:
+        bad.append("v14 前缀尺寸自洽失败：%d != %d" % (calc, y.SIZE_V14))
+    calc = y.NATIVE_NAV_QUEUE_OFF + y.NATIVE_NAV_QUEUE_HDR_FMT.size + y.MAX_ENT * y.NATIVE_NAV_QUEUE_ROW_SIZE
+    if calc != y.SIZE_V26:
+        bad.append("v26 尾部尺寸自洽失败：%d != %d" % (calc, y.SIZE_V26))
+    calc = y.NATIVE_PLANNING_ROUTE_OFF + y.NATIVE_NAV_QUEUE_HDR_FMT.size + y.MAX_ENT * y.NATIVE_NAV_QUEUE_ROW_SIZE
+    if calc != y.SIZE or y.SUPPORTED_SIZES.get(y.VERSION) != y.SIZE:
+        bad.append("v27 尾部尺寸自洽失败：%d != %d" % (calc, y.SIZE))
     return bad
 
 
@@ -84,14 +109,17 @@ CTRL_EXPECT = {
     "legacy_off": 56,      # 兼容视图：与历史 v1 完全一致的偏移（v5 未动 legacy 视图）
     "slots_off": 376,
     "VERSION": 5,
+    "PLAN_ABI": (0x50724152, 1, 442464, 1024, 2),
+    "PLAN_HEADER": 32, "PLAN_BANK": 32, "PLAN_STRIDE": 221216,
 }
 
 
 def check_ctrl() -> list:
-    """ctrl v3 布局契约（tools/yr_cmd.py 与 native/yr_hook/yr_hook.cpp 必须一致）。"""
+    """ctrl v5 与 plan v1 的布局契约。"""
     import yr_cmd as c
     got = {"SIZE": c.SIZE, "SLOT_SIZE": c.SLOT_SIZE, "legacy_off": c.off_legacy(),
-           "slots_off": c.off_slots(), "VERSION": c.VERSION}
+           "slots_off": c.off_slots(), "VERSION": c.VERSION, "PLAN_ABI": c.PLAN_ABI,
+           "PLAN_HEADER": c.PLAN_HEADER.size, "PLAN_BANK": c.PLAN_BANK.size, "PLAN_STRIDE": c.PLAN_STRIDE}
     return ["%s: 期望 %r，实际 %r" % (k, v, got[k]) for k, v in CTRL_EXPECT.items() if got[k] != v]
 
 
@@ -174,8 +202,9 @@ def main() -> int:
             print("  - " + b)
         return 1
     import yr_cmd as c
-    print("契约测试通过：obs SIZE=%d VERSION=%d 类型 %d / 实体 %d（%d 字段）；ctrl SIZE=%d VERSION=%d 槽 %d B"
-          % (y.SIZE, y.VERSION, y.MAX_TYPE, y.MAX_ENT, len(y.ENT), c.SIZE, c.VERSION, c.SLOT_SIZE))
+    print("契约测试通过：obs SIZE=%d VERSION=%d 类型 %d / 实体 %d（%d 字段）；ctrl SIZE=%d VERSION=%d 槽 %d B；plan v%d %d×%d B"
+          % (y.SIZE, y.VERSION, y.MAX_TYPE, y.MAX_ENT, len(y.ENT), c.SIZE, c.VERSION,
+             c.SLOT_SIZE, c.PLAN_VERSION, c.PLAN_BANKS, c.PLAN_CAPACITY))
     return 0
 
 

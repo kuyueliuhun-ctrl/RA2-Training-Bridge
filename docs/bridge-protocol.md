@@ -2,22 +2,22 @@
 
 > 状态：**P0 已定稿 · P1 已实现并实测**（2026-10-15）。本文件是我们自己的「读取 + 注入」通道的字段级契约，
 > 游戏侧实现 = `native/yr_hook/yr_hook.cpp`，读侧参考实现 = `tools/yr_observe.py`（Python 3，仅标准库）。
-> 变更规则：**改布局必须同时改本文件 + 双端代码 + 契约测试**；旧布局不做兼容读取（版本不符直接报错，见 §5）。
+> 变更规则：**改布局必须同时改本文件 + 双端代码 + 契约测试**。读侧支持 v14 至 v27，见 §5。
 
 ## 1. 通道总览
 
 | 通道 | 映射名 | 方向 | 状态 |
 |---|---|---|---|
-| 观测 obs | `Local\RA_r_obs_<tag>` | 游戏 → 外部 | **v14（现役）** |
+| 观测 obs | `Local\RA_r_obs_<tag>` | 游戏 → 外部 | **v27（现役）** |
 | 控制 ctrl | `Local\RA_r_ctrl_<tag>` | 外部 → 游戏 | **v5（现役，见 §6）** |
 
 - `<tag>` = `Fnv1a(实例目录绝对路径，大写转小写、/ 转 \)` 的 8 位十六进制（同一实例的 obs/ctrl 用同一个 tag）。
 - 段内**只由游戏进程写**；外部只读（obs）或写"命令槽 + 序号"（ctrl）。seqlock 约定：`seq` 为奇数 = 正在写，偶数 = 稳定可读。
 - 公平口径：`ObsFilter=1` 时只上报"本机玩家可见"的实体（未探明的敌方单位/建筑不出现），并在头部 `obs_filter=1` 自证。
 
-## 2. obs v14 段布局（**权威**）
+## 2. obs 段布局（**权威**）
 
-- `magic = 0x4F724152`（"RArO" 小端）；`version = 14`；`sizeof(ObsBlock) = 4039152` 字节（v14 = v13 + 1 个 long 的 `is_primary`）。
+- `magic = 0x4F724152`（"RArO" 小端）。v15 大小为 4,078,312 字节，在 v14 尾部追加可建造表、生产中的建筑放置候选、地图合法格掩码（§2.13–§2.15）。v16 大小为 4,078,320 字节，v17–v18 为 4,078,340 字节（§2.16），v19 为 4,079,384 字节（§2.17）。原有区段偏移不变。
 - **v14 偏移注**：v14 在每个实体末尾追加 1 个 long（实体 112→116 B），实体之后的区段整体 **+65536**；header 不变。使用绝对偏移时以 `tools/protocol_contract.py` / `tools/yr_observe.py` 的当前值为准。
 - 全部字段 4 字节；字符串为定长 ASCII（含 NUL 填充）。段 = 结构体**原样**平铺，无对齐空洞（x86/4 字节对齐）。
 
@@ -26,7 +26,7 @@
 | 偏移 | 字段 | 含义 |
 |---|---|---|
 | 0 | magic (u32) | `0x4F724152` |
-| 4 | version (u32) | `11` |
+| 4 | version (u32) | `23` |
 | 8 | seq | seqlock 序号（奇=写入中） |
 | 12 | frame | 引擎帧号（`Unsorted::CurrentFrame` 0xA8ED84） |
 | 16 | match_id | 局身份（本 DLL 分配；变化 = 换局，实体 id / 地形缓存 / 命令环全部重置）。来源见 §2.8 |
@@ -113,7 +113,7 @@
 | 60 | veterancy_x100 | `Veterancy*100`（0/100/200 = 新兵/老兵/精英） |
 | 64 | passengers | 当前载员数 |
 | 68 | max_passengers | 类型载员位 |
-| 72 | cap_flags | 位域：b0 工程师 b1 可部署（类型级） b2 可载员（与类型目录 flags 同义） |
+| 72 | cap_flags | b0 工程师，b1 可部署，b2 可载员；b8/b9 己方建筑扳手状态已知/激活。支持飞机奖励遥测的插件：b10 己方机场型有弹药飞机读数已知，b11/b12 离地/返航，b16–30 剩余弹药；b13 己方机场附近 5 格区域已探明。 |
 | 76 | cargo | **v10（R8）** 载货**价值** = `StorageClass::GetTotalValue()` @0x6C9600（`TechnoClass::Tiberium`）；0 = 空 / 非采矿单位 |
 | 80 | cargo_cap | **v10（R8）** 载货上限，**价值口径** = `Storage × TiberiumClass::Value`（与 `cargo` 同量纲，实测 `20×25=500`） |
 | 84 | cargo_units_cap | **v10（R8）** 载货上限，**数量口径** = `TechnoTypeClass::Storage`（实测采矿车 20）|
@@ -128,11 +128,13 @@
 **v13/v14 部署口径**：`can_deploy` 是**类型级**能力，来源为步兵 `InfantryTypeClass::Deployer`、载具 `UnitTypeClass::DeploysInto` / `DeployToFire` / `IsSimpleDeployer`、建筑 `BuildingTypeClass::Factory != None`；飞行器暂用 `TechnoTypeClass::DeployTime > 0` 近似。**不要**用 `DeployTime > 0` 判断载具：实测 Stryker IFV `DeployTime=0.021` 但部署无效果；GI `DeployTime=0` 但 `Deployer=1`。`is_deployed` 是当前状态；已部署单位 `can_deploy` 仍可为 1。建筑使用 `is_primary`，不是 `is_deployed`。
 
 
+v15 的可转换载具从引擎读取展开标志以及当前和待执行的 `Unload` 任务。原生展开刚受理、车辆仍存活时，插件在命令回执之前刷新该车辆的 `deploy_state`，因此同一引擎帧也可能出现新的 `seq`。后续观测在帧末读取当时的部署状态。
+
 **暂缺字段**：`group`（编组号 0-9）。本版 YRpp 未声明对应成员，需要先从引擎反推偏移（P2 未做，改列 **P3**）；
 在此之前「编组」只能通过 ctrl 下发 `assign_group`，读侧拿不到当前编组。
 
-**写入策略**：只写前 `entity_count` 条（不写整表）。每帧写量 ≈ `132 + 4 + 320 + entity_count×116` 字节
-（200 实体 ≈ 19 KB/帧；4096 实体 ≈ 393 KB/帧）。实体上限由配置 `ObsMaxEntities` 决定（clamp 200..16384，默认 4096）。
+**写入策略**：每帧只写 `entity_count` 条实体记录，每条 116 字节。默认允许写满 16384 个实体槽。
+可通过 `ObsMaxEntities` 显式调低上限，配置范围为 200 至 16384。头部的 `max_entities` 始终是段容量。
 
 ### 2.5 读算法（参考实现 `tools/yr_observe.py`）
 
@@ -177,7 +179,7 @@ use b                        # seq 稳定且为偶 → 一致快照
 > 代价：**不扣钱**、`progress_x1000` 恒 0。训练侧按 `GetCost` 自行记账，用「产物是否出现在实体表」判完成。
 
 **生产 `prod[256]`（24 B/项）**：`house, kind, type_hash, progress_x1000, queued, flags`
-（kind 1 建筑 2 载具 3 步兵 4 飞行器；flags b0 完工待放 `IsSuspended`、b1 本机玩家）。
+（kind 1 建筑 2 载具 3 步兵 4 飞行器；flags b0 `IsSuspended`、b1 本机玩家、b2 完工待放、b3 完工状态已知、b4 `FactoryClass::OnHold` 缺钱停工、b5 缺钱状态已知。`OnHold` 不是取消或手动暂停；没有 b5 就不能推断资金状态。）
 来源：逐房建筑上的 `BuildingClass::Factory` + 逐房 `Primary_For*` + **本 DLL 自建工厂登记表**（三源按指针去重）。
 
 **支援技能 `supers[128]`（24 B/项）**：`house, type_hash, ready, charge_left, recharge_time, flags`
@@ -248,7 +250,7 @@ use b                        # seq 稳定且为偶 → 一致快照
 
 **目的**：训练侧要的是「这个建筑能不能放在这格」的**原生裁定**，而不是让模型自己猜（地基尺寸、地形、水陆、占位、邻近基地…）。这里把引擎自己的判定逐格问一遍，答案摊成掩码。
 
-**原生判定**：`BuildingTypeClass::CanPlaceHere(CellStruct* cell, HouseClass* owner) const`，VA `0x464AC0`（`__thiscall` + 2 栈参数，`ret 8`）。
+**原生判定**：`BuildingTypeClass::CanPlaceHere(CellStruct* cell, HouseClass* owner) const`，VA `0x464AC0`（`__thiscall` + 2 栈参数，`ret 8`）。遭遇战还调用游戏界面的 `DisplayClass::PassesProximityCheck` 检查扩建距离和权限。本机玩家的常规建筑调用摆放界面的 `0x4A9070` 黑幕检查。会绕过该检查的地块转换类型和编辑器模式继续按地基地块检查黑幕。
 入口前 12 字节是「可任意放置」类标志的短路（`mov al,[ecx+0x1703]` → 置位即 true），否则尾部转 `0x71614C` 继续判。
 **`place` 命令（ctrl opcode 6）用的是同一个函数**——「能不能放」与「放不放得下」是同一口径。
 
@@ -283,7 +285,7 @@ use b                        # seq 稳定且为偶 → 一致快照
   MO 上**非提升会话也能下发 canplace**（回执 `1 accepted`，26.9 ms）——写侧权限的旧结论在 ctrl v3 上不成立，见 §6。
 
 **诚实限制**：
-1. 这是**引擎自己的**判定，不带我们的额外过滤。**判定不看视野/迷雾**：实测（a）390 个可放格**全部**落在此刻未点亮（`shrouded=1`）的格子上、（b）把单位开到某个可放格附近后重扫，该格仍判 1（`ok` 由 390 → 383 只因新位置自身/周边被占）；
+1. `CanPlaceHere` 本身不检查黑幕。带 `placement-shroud-guard v1` 的插件在遭遇战或启用 `ObsRespectShroud` 时先检查完整的原生占地，任一占地未探索便排除此位置；不检查开启薄雾时的临时遮蔽。早期插件直接使用 `CanPlaceHere`，因此可能返回黑幕里的位置。
 2. v11 起掩码按 `MapCoordBounds` 扫描（格，闭区间），不再用 `MapRect` 的 61×65；实测 125×125 图扫 15,625 格。`MapCoordBounds` 仍是**包围盒**，盒外格一律 `None`；盒内格也以 `CanPlaceHere` 的原生结果为准（不是全 true）；
 3. 扫描途中换图 → `place_state = -31`；扫描中再次发起查询 → 旧结果作废、按新类型重扫；
 4. 判定是「当前这一帧的世界状态」：建筑/单位移动后要重扫（同 `req` 的重复投递只会回放旧回执，不会重扫——需要重扫请换 `req`）。
@@ -468,6 +470,75 @@ use b                        # seq 稳定且为偶 → 一致快照
 矿格样例 `(64,39,125) (65,39,200) (66,39,200) (67,39,175) (64,40,225) (65,40,300)`。
 
 读侧：`obs.ore(p)` → 头部 + `value[]` + `riched_cells[(x,y,value)]`；CLI `--ore` / `--ore-cells N`。
+
+### 2.13 常规观测可建造表（v15，偏移 4,039,152）
+
+游戏在帧末为本机玩家发布 `HouseClass::CanBuild(type, false, true)` 的结果。主 `seq` 同时保护可建造表和它对应的类型目录。玩家或目录变更时立即更新。影响前置科技、建筑、工厂或队列的已知状态发生变化时重新评估，另每 15 个引擎帧刷新一次以覆盖模组特有条件。`BuildScan` 控制 opcode 8 诊断命令，常规观测表随主观测发布。
+
+| 段内偏移 | 字段 | 含义 |
+|---|---|---|
+| +0 | state | 0 未就绪，1 已评估。已评估且没有可造项是有效结果 |
+| +4 | frame | 本表实际评估时的引擎帧号 |
+| +8 | match_id | 评估所属对局 |
+| +12 | house | 当前玩家房号（`HouseClass::ArrayIndex`） |
+| +16 | catalog_count | 有效掩码长度，对应主观测 `type_count` |
+| +20 | catalog_stamp | 本进程的类型目录版本号，目录重建时递增 |
+| +24 | generation | 本进程完成的评估次数 |
+| +28 | reserved | 保留 |
+| +32 | mask[2048] | 每项 1 字节，依照 `types` 下标排列。0 未评估（如超武），1 可造，2 不可造，3 暂时不可造 |
+
+`state=0` 表示玩家、对局或类型目录未就绪，也用于玩家已失败或可造类型超出目录容量的情况。诊断日志中的 `obs-build` 给出本次扫描耗时和累计的平均耗时、最大耗时，单位为微秒。
+
+### 2.14 常规观测建筑放置候选（v15，偏移 4,041,232）
+
+插件从本机玩家的建筑、防御主工厂以及自有建筑的工厂读取当前产物，按建筑类型去重。普通建筑从开始生产起检查基地周边，待放置时继续分批检查地图。每帧最多检查 2,048 个格，每种建筑最多检查 512 个格。列表满 128 格后每次更新最多替换 32 格，继续发布其他通过检查的格子。每批用引擎的 `CoordinatesLegal`、`CanPlaceHere`、遭遇战的扩建距离规则和 §2.9 的黑幕规则重新检查所有保留格。尝试放置时，opcode 6 按执行时的局面重新检查这些条件和完工状态。占地尚未探索时返回 `-41`。
+
+| 段内偏移 | 字段 | 含义 |
+|---|---|---|
+| +0 | state | 0 未就绪，1 已枚举当前产物。无当前产物时 `count=0` |
+| +4 | frame | 观测所属引擎帧 |
+| +8 | match_id | 对局身份 |
+| +12 | house | 当前玩家房号 |
+| +16 | count | 有效记录数量，最多 8 种建筑 |
+| +20 | reserved | 保留 |
+| +24 | types[8] | 每条记录 532 字节 |
+
+每条记录起始处依次为五个 4 字节整数：建筑类型目录的 `ini_id`、显示名哈希 `type_hash`、该条结果的检查 `frame`、候选 `count`、`flags`。`flags` 的 bit 0 表示已有本批结果，bit 1 表示该类型至少一个产物已完成 54 步且待放置。对普通建筑，bit 2 表示本轮已遍历地图边界且没有因容量丢弃格子。对升级则表示宿主代表格和原点别名未被容量裁掉。一批结果只给出已通过检查的格子，缺项可能尚未扫描或已轮换。记录尾部依次为 128 组有符号 16 位坐标 `(x, y)`。常规观测与放置诊断段各自发布，诊断命令见 §2.9。
+
+### 2.15 地图合法格掩码（v15，偏移 4,045,512）
+
+地图边界或对局变化时，游戏按 `MapCoordBounds` 的格坐标矩形分批调用 `MapClass::CoordinatesLegal`。每帧最多检查 16,384 格。与同一对局的观测一起读取时，可复用完整结果，即使已经过去多帧。单位占位和建筑地基由相应的动作判定处理。
+
+段头为八个 4 字节整数，依次是 `state`（0 未完成或不可用，1 完成）、扫描完成时的引擎 `frame`、`match_id`、`origin_x`、`origin_y`、`width`、`height` 和 `reserved`。掩码从段内 +32 开始，共 32,768 字节。格下标 `i = (y - origin_y) * width + x - origin_x`，按行优先存储。格对应 `mask[i >> 3]` 的 bit `i & 7`，1 表示引擎判定坐标合法。§2.13–§2.15 均由主 `seq` 保护。
+
+### 2.16 付款与探索计数（v16–v17）
+
+- v16：偏移 4,078,312 的两个有符号 32 位整数分别是己方未交付产物已付金额和其中已完工待交付的已付金额。不可用时为 `-1`。
+- v17：偏移 4,078,320 的五个有符号 32 位整数依次为状态（0 不可用，1 有效）、采样 `frame`、`match_id`、已探索格总数和可用格总数。只在 `ObsRespectShroud=1` 的有效对局发布。格子须同时通过静态坐标合法掩码和 `MapClass::IsWithinUsableArea`。引擎的 `CellClass::AltFlags` 第一次出现 `Mapped` 后计一次；计数不随重新遮盖回退，最多每 15 游戏帧采样一次。结构受主 `seq` 保护，读侧核对局号和帧。
+
+### 2.17 己方资产损失（v19）
+
+- 偏移 4,078,340 起为五个 32 位整数：状态（0 不可用，1 有效）、局号、己方矿车被摧毁次数、己方建筑被摧毁次数、己方建筑转移给其他玩家次数。每局重新归零。
+- 后接 64 条 16 字节的循环记录：游戏帧、引擎 `UniqueID`、类型哈希、原因（1 矿车摧毁、2 建筑摧毁、3 建筑转移）。第 `n` 次事件写入 `(n-1) % 64`；累计次数不会因为组间观测或循环覆盖而丢失。读取与实体表使用相同的主 `seq`。
+- 使用游戏自身的销毁登记和每帧看到的生命状态、所有权转换。只记录原先属于本地玩家的建筑和矿车。正常出售和单纯从实体表消失不计损失；有显式换主时，即使建筑不再对本地玩家可见也只公开原先属于本地玩家的资产事件。
+- 建筑自身修理走 opcode 9 的修理任务、无目标分支：用 `SetRepairState(1)` 开启引擎正常扣费修理；重复请求不会关闭扳手。工程师修理走原有的带目标分支。
+
+### 2.18 玩家累计迷雾与探索范围（v21 / v23）
+
+- v21 从偏移 4,144,944 起追加 32,768 字节 `unexplored_mask`，只标记原生探索扫描还未揭开的可用格。位数等于 `exploration_total - exploration_cells`。
+- v23 在 v22（4,440,052 字节）之后追加 32,768 字节 `exploration_playable_mask`，总大小 4,472,820。位图在初始化探索扫描时从清理前的 `unexplored_mask` 复制；完全探索后仍保留。可用格包括原生探索计数范围，与移动候选的装饰边过滤无关。
+- 两个位图共用 §2.15 的格坐标、索引和主 `seq`。只在有效的本地玩家视野下发布；读侧检查同一局、采样帧、合法格子和计数。已探索格是可用位图减去未探索位图，无需读黑幕中的实体。
+
+### 2.19 原生移动目标与路径意图（v24–v27）
+
+- v24 在 v23 段尾追加独立 seqlock 表：5 个 `int32` 表头，加最多 16,384 条 52 字节记录（`entity_id, unique_id, goal_x, goal_y, goal_valid, route_count, route_next, route[3][x,y]`），总大小 5,324,808 字节。每帧以 `(frame, match_id)` 对齐主观测，身份键仍为实体表的 `(id, unique_id)`。`route_next` 是当前正在执行/追踪路径点的零基下标，剩余路径包含该下标。
+- v25 仅将尾表记录扩展为 60 字节，表偏移不变、总大小 5,455,880 字节；记录为 `entity_id, unique_id, goal_kind, goal_x, goal_y, goal_valid, goal_target_id, route_count, route_next, route[3][x,y]`。`goal_kind`：0 无目标，1 格点目标，2 可安全发布的可见实体目标，3 存在对象目标但未安全发布身份/坐标。无效/不可安全发布目标坐标为 -1，`goal_target_id` 只在匹配到实体表内可见对象时填写。敌方隐藏对象身份不通过该字段泄漏。消费者应按 `goal_kind` 判断，不能由 `goal_valid=0` 推断“确定无目标”。
+- v26 在 v25 尾部追加原生 `NavQueue`。表头为 5 个 `int32`：`state, frame, match_id, row_count, capacity`；每个有效实体一条 344 字节记录（6 个 `int32` 行头 + 16 个 20 字节目标项），最多导出 16 个目标项。行头为 `entity_id, unique_id, state, original_count, token_count, truncated`；目标项为 `kind, x, y, valid, target_id`。队列为空是有效数据（`state=1, original_count=0, token_count=0, truncated=0`），段不可用、帧号/局号不一致或行校验失败则不发布该实体字段，不能把不可用当成空队列。v26 总大小为 11,091,996 字节，段偏移为 v25 总大小 5,455,880。
+- v27 在 v26 尾部追加独立的原生 `PlanningNodes` 表，布局与 v26 完全相同，偏移 11,091,996，尾表结束总大小 16,728,112 字节。它保存尚未消费的未来规划事件；当前正在执行的事件已经进入 v25 的 `Destination`，不会重复放入 `PlanningNodes`。每个队列最多导出 16 项，`original_count` 与 `truncated` 独立保留。目标项 `kind` 0/1/2/3 分别表示无效、格点、可安全读取的可见对象、不可安全读取的对象；对象坐标与身份仍受可见性过滤约束。
+- 消费者若要构造连续路线，应使用 `Destination`，再接**一个已确认的非空原生队列**。当 `NavQueue` 与 `PlanningNodes` 同时非空时，协议只保证两条独立队列都存在，不保证它们的执行先后；应保守地只保留当前 `Destination`，标记路线顺序不确定，并停止用两个队列的坐标做开图收益或队友预留。当前已验证普通的两点规划交接：`PlanningNodes[0]` 在目标切换时变成 `Destination`，随后从 `PlanningNodes` 消失；此证据不等同于证明双队列同时非空时的优先级。
+- v27 的军犬实测也观察到上述交接。opcode 31 的原生移动规划偶尔会把请求格调整到相邻格。仅在同一玩家、同一单位的新规划移动事件和对应已安装节点都确认了同一相邻格时，回执才承认该调整。post_state 9 表示路线已排入，不保证每格原样命中。下游按读回的实际路径点估算。
+- opcode 3 排入守卫任务。即使已经受理，单位也可能继续走向当前 `Destination`，到达后 `PlanningNodes` 仍可能保留旧点。观测保留原始队列，训练侧在守卫或停止状态只预留当前目标。
+
 ## 3. 实体 id 语义
 
 - id 由本 DLL 分配（`EntityIdFor(ptr)`：指针 → id 的开放寻址哈希，65536 桶；`EntityPtrFor(id)` 用 id 直接索引，O(1)）。
@@ -484,12 +555,12 @@ use b                        # seq 稳定且为偶 → 一致快照
 | 键 | 默认 | 作用 |
 |---|---|---|
 | `ObsFilter` | 0 | 1 = 公平可见口径（只给本机玩家可见信息） |
-| `ObsMaxEntities` | 4096 | 实体表写入上限（200..16384） |
+| `ObsMaxEntities` | 16384 | 实体表写入上限，可显式调低（200..16384） |
 | `MatchDetect` | 1 | 局身份检测：1 = 开 / 0 = 关 / 2 = 另打诊断行（见 §2.8） |
 | `PlaceScan` | 1 | 建筑放置查询开关：0 = 关（canplace 直接回 -29） |
 | `PlaceScanPerFrame` | 8192 | 放置查询每帧评估格数（clamp 256..65536；越大越快、单帧越重） |
 | `Obs` | 1 | 1 = 写主观测段；0 = **不建主段**，只写 72 B 存活段（§2.11，省内存/验证旁路） |
-| `BuildScan` | 1 | 建造可用性查询开关：0 = 关（canbuild 直接回 -33） |
+| `BuildScan` | 1 | opcode 8 建造诊断查询开关，0 时查询返回 -33。常规观测可建造表见 §2.13 |
 | `BuildScanPerFrame` | 32 | canbuild 全表扫描每帧评估类型数（clamp 1..1024） |
 | `OrePerFrame` | 4096 | **v10（R8）** 矿格扫描每帧评估格数（clamp 64..65536）；越小单帧越轻、扫完越慢 |
 | `OrePeriod` | 300 | **v10（R8）** 扫完一遍后隔多少帧重扫（0 = 只在换局扫）。矿会被挖走，值越大矿量越滞后 |
@@ -500,10 +571,16 @@ use b                        # seq 稳定且为偶 → 一致快照
 
 ## 5. 版本与兼容策略
 
-- 布局版本写在头部 `version`。**读侧遇到非本版本直接报错**（`tools/yr_observe.py` 会打印期望/实际版本），不猜布局。
+- 布局版本写在头部 `version`。`tools/yr_observe.py` 按头部版本选择 v14 至 v27 布局，其他版本报错。
 - 旧版历史：v3 = 全知版（实体 200、类型 512、无新字段）；v4 = 同布局 + 可见性过滤；v5 = 类型 2048 + 名称/属性、实体 16384 容量、8 个新实体字段；v6 = v5 + 地形区（§2.6）；v7 = v6 + 生产队列/支援技能（§2.7）；v8 = v7 + 建筑放置查询段（§2.9）。
 - v9（2026-10-18）：v8 + 建造可用性段（§2.10）+ 停更镜像（§2.11）+ 类型目录每项 48 → **120 B**（加 `ini_id`/`name_len`/`ini_name`，需求 R6）。`sizeof = 2854532`。
-- **本文件即 v14**（2026-10-21）：v13 + 实体 `is_primary`（建筑主要建筑，1 个 long）。
+- v15 在 v14 尾部增加可建造表、建筑放置候选和地图合法格掩码；v16 追加生产已付金额；v17 追加原生探索计数，并在现有实体标志内新增修理状态。
+- v18 与 v17 都是 4,078,340 字节；v18 的黑幕过滤和探索计数改读引擎 `AltCellFlags::Mapped`。旧版的维修状态仍有意义，旧版探索计数不供训练使用。
+- v19 追加己方资产损失计数与最近事件。旧版观察仍能读取，但不会生成新版资产损失计数。
+- v19 是 4,079,384 字节。新增己方资产损失尾段（局号、可用位、累计矿车击毁/建筑击毁/建筑换主数，以及最近 64 条事件）。累计值用于跨采样间隔结算，事件用于记录可审计的证据；局号变化时清零。旧版读数缺失不等于零。
+- v24–v27 追加原生移动目标、NavQueue 和 PlanningNodes 尾表，见 §2.19；此前 v23 区段的偏移保持不变。
+- 新插件在己方实体的 `cap_flags` 中发布飞机读数：位 10 表示弹药已知，位 11、12 分别表示离地和返航，位 16…30 保存剩余弹药。返航要求飞机正在空中，并有实际的机场降落目标或正在执行 `Return` 任务。己方机场的位 13 表示周围 5 格内的有效地块均已探索（开启薄雾时还要求未被薄雾遮蔽）。实体表满时不发布机场区域读数；旧插件未置位时上层保留为未知。
+- v14（2026-10-21）：v13 + 实体 `is_primary`（建筑主要建筑，1 个 long）。
   `sizeof(ObsBlock) = 4039152`；`SIZE_BASE = 2146768`；`PLACE_OFF = 3243544` / `BUILD_OFF = 3505752` / `LIVE_MIRROR_OFF = 3509912` / `ORE_OFF = 3509936` / `ORE_CELL_OFF = 3510000`。
 - v13（2026-10-21）：v12 + 实体 `can_deploy` / `is_deployed` / `deploy_state` / `deploy_kind`（4 个 long）；`sizeof = 3973616`。
 - v12（2026-10-21）：v11 + 头部 `user_input_locked` / `can_operate`（2 个 long；战役 Lock/Unlock input）；`sizeof = 3711472`。
@@ -583,7 +660,7 @@ use b                        # seq 稳定且为偶 → 一致快照
 | -7 | unit cannot perform this action |
 | -21 / -22 | type not found / house not found |
 | -23 / -24 | no factory building for this type / production request rejected |
-| -25 | factory allocation failed |
+| -25 | engine did not accept the production request（包括生产线忙和工厂分配失败，具体原因见原生游戏日志） |
 | -26 / -27 | no building awaiting placement / no valid cell near target |
 | -28 / -29 | type is not a building / canplace disabled（`PlaceScan=0`） |
 | -30 / -31 | place scan could not start / map changed during scan |
@@ -686,6 +763,20 @@ use b                        # seq 稳定且为偶 → 一致快照
 
 - 日志：`ctrl: shared memory ... ready (v5, sizeof=3844 ...)`、`obs: shared memory ... (layout v14, sizeof=4039152 ...)`、`live: shared memory ... (v1, sizeof=72)`。
 - 兼容视图的存在是为了不打断已有脚本（`.local/tools/day3_*.py` 等按 20 B 步长读写）；新代码请用扩展视图。
+
+## 6.10 整批命令通道 plan v1
+
+Local\\RA_r_plan_%08X 使用实例路径的 FNV-1a 哈希命名。它是 ctrl v5 的附加通道，ctrl
+本身的 3844 字节布局保持不变。通道包含两个固定区，每区最多 1024 个 CtrlSlot，总大小为
+442464 字节。训练侧先完整填写一个区，再用发布游标一次性提交。原生侧只在看到新游标后读取该区，
+并在同一游戏帧依次执行区内所有命令。
+
+区头字段依次为 ticket, match_id, count, source_frame, first_seq, issued_frame, error, completed。
+全局头包含 magic RArP、version 1、bytes、capacity 1024、banks 2，以及 match_id、published、consumed。
+completed 和 consumed 在整区处理完后写入。两个区都处于未完成状态时，写侧返回缓冲区忙，不能拆分成多帧，也不能覆盖旧回执。
+
+每条回执仍使用 ctrl v5 的 CtrlSlot 编码。训练侧同时核对 ticket、match_id、slot、seq、source_frame、issued_frame。
+issued_frame 表示原生开始处理该区的帧，路径规划等引擎状态机的 done_frame 可以晚于该帧。非法命令只影响对应槽，整区仍会完成并可读取。
 
 ## 7. 契约测试（改布局必须过）
 

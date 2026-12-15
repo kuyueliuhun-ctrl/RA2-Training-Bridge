@@ -45,6 +45,15 @@ FLDS = ["magic", "version", "paused", "steps", "frames_ran", "current_frame", "u
 SLOT_BODY = "llllllllllllllll64s24s64s"
 SLOT_FMT = "<" + SLOT_BODY
 SLOT_SIZE = struct.calcsize(SLOT_FMT)
+PLAN_MAGIC = 0x50724152
+PLAN_VERSION = 1
+PLAN_BANKS = 2
+PLAN_CAPACITY = 1024
+PLAN_HEADER = struct.Struct("<5I3i")  # ABI, match, published, consumed
+PLAN_BANK = struct.Struct("<8i")      # ticket, match, count, source, first_seq, issued, error, completed
+PLAN_STRIDE = PLAN_BANK.size + PLAN_CAPACITY * SLOT_SIZE
+PLAN_SIZE = PLAN_HEADER.size + PLAN_BANKS * PLAN_STRIDE
+PLAN_ABI = (PLAN_MAGIC, PLAN_VERSION, PLAN_SIZE, PLAN_CAPACITY, PLAN_BANKS)
 SLOT_FIELDS = ["seq", "opcode", "entity_id", "p1", "p2", "req_lo", "req_hi", "type_hash",
                "status", "done_frame", "fault", "pre_state", "pre_reason", "type_ini_id",
                "post_state", "post_entity_id",
@@ -87,13 +96,16 @@ OPCODES = {
     "swfire2": 22,
     # swcharge：测试/训练辅助，把指定超武直接设为 ready（不耗时间等充能）。
     "swcharge": 23,
+    # Native selection. See training/live_game/bridge_write_ra_r.py for typed payloads.
+    "assign_group": 28, "select_group": 29, "select_same": 30,
+    "waypoint_move": 31, "selected_move": 32, "selected_attack": 33,
 }
 STATUS_TEXT = {
     0: "pending", 1: "accepted", -1: "control is disabled", -2: "unsupported game mode",
     -3: "invalid executor entity", -4: "target cell is invalid", -5: "action is invalid",
     -6: "target object not found or not visible", -7: "unit cannot perform this action",
     -21: "type not found", -22: "house not found", -23: "no factory building for this type",
-    -24: "production request rejected", -25: "factory allocation failed",
+    -24: "production request rejected", -25: "engine did not accept the production request",
     -26: "no building awaiting placement", -27: "no valid cell near target",
     -28: "type is not a building", -29: "placement query disabled (PlaceScan=0)",
     -30: "placement scan could not start", -31: "map changed during placement scan",
@@ -103,6 +115,7 @@ STATUS_TEXT = {
     -37: "superweapon not ready / suspended / rejected by engine",
     -38: "not the local player's house (swfire only fires for the local player)",
     -40: "command target is not an owned unit",
+    -41: "building foundation contains an unexplored cell",
 }
 
 # 归属表（R4 交付：训练侧问「哪些码不该算成模型非法动作」）
@@ -124,7 +137,7 @@ STATUS_FAULT = {
     -22: (1, True),   # house not found            —— 模型给了不存在的房号
     -23: (2, False),  # no factory for this type   —— 引擎侧状态（还没造出对应工厂）
     -24: (2, False),  # production rejected        —— 引擎侧状态（资金/前置/上限）
-    -25: (2, False),  # factory alloc failed       —— 引擎侧
+    -25: (2, False),  # engine did not accept production —— 引擎侧
     -26: (2, False),  # no building awaiting place —— 训练侧时序（还没完工就去放），不算模型错
     -27: (2, False),  # no valid cell near target  —— 引擎侧（周边都被占）
     -28: (1, True),   # type is not a building     —— 模型把非建筑当建筑放
@@ -139,6 +152,7 @@ STATUS_FAULT = {
     -37: (2, False),  # superweapon not ready      —— 引擎侧状态（没充能/被挂起/迷雾闸）
     -38: (1, True),   # not the local player house —— 模型想给 AI 房开超武（桥硬性不允许）
     -40: (1, True),   # executor not owned         —— 选中的 actor 不是本机玩家的单位（2026-12-01，幽灵 actor）
+    -41: (1, True),   # building foundation includes an unexplored cell
 }
 
 
@@ -152,8 +166,11 @@ FAULT_TEXT = {0: "none", 1: "request/model", 2: "engine", 3: "harness/config",
               4: "precheck-mismatch (trainer-side legality model off)"}
 # 前置谓词/查询答案（pre_state）
 PRE_TEXT = {-9: "not_checked", 1: "yes", 0: "no", -1: "temporarily_no", 9: "unknown"}
-# deploy 后置状态（post_state；v5 / R11）
-POST_TEXT = {-1: "not_applicable", 0: "no_effect", 1: "deployed", 2: "pending"}
+# Command postconditions (ctrl v5).
+POST_TEXT = {-1: "not_applicable", 0: "no_effect", 1: "deployed", 2: "pending", 3: "upgrade_attached",
+             4: "support_power_charge_consumed", 5: "unit_queued",
+             6: "group_assigned", 7: "native_selection", 8: "selected_order_issued",
+             9: "native_waypoints_queued"}
 # 建造查询原因（pre_reason，与 obs 建造段的 build_reason 同码）
 BUILD_REASON_TEXT = {0: "none", 1: "no_producer_building", 2: "insufficient_funds",
                      3: "at_build_limit_or_temporarily_unbuildable",
@@ -257,15 +274,19 @@ def load(p) -> dict:
     return d
 
 
-def write_slot(p, idx: int, legacy5: list, slot: dict) -> None:
-    p_leg = off_legacy() + idx * 5 * 4
-    ctypes.memmove(p + p_leg, struct.pack("<5l", *legacy5), 20)
-    blob = struct.pack(SLOT_FMT,
+def pack_slot(slot: dict) -> bytes:
+    return struct.pack(SLOT_FMT,
                        slot["seq"], slot["opcode"], slot["entity_id"], slot["p1"], slot["p2"],
                        slot["req_lo"], slot["req_hi"], slot["type_hash"], 0, 0, 0, 0, 0, 0, 0, 0,
                        slot.get("type_id", "").encode("latin1")[:63].ljust(64, b"\0"),
                        slot.get("type_ini_name", "").encode("latin1")[:23].ljust(24, b"\0"),
                        b"\0" * 64)
+
+
+def write_slot(p, idx: int, legacy5: list, slot: dict) -> None:
+    p_leg = off_legacy() + idx * 5 * 4
+    blob = pack_slot(slot)
+    ctypes.memmove(p + p_leg, struct.pack("<5l", *legacy5), 20)
     ctypes.memmove(p + off_slots() + idx * SLOT_SIZE, blob, SLOT_SIZE)
 
 
@@ -293,15 +314,146 @@ def _result_fields(s: dict) -> dict:
     return out
 
 
+def plan_name(instance):
+    return "Local\\RA_r_plan_%08X" % fnv1a(os.path.abspath(instance).rstrip("\\"))
+
+
+def plan_state(q):
+    """Read the aligned cursors of a single-producer/single-consumer mapping."""
+    abi = struct.unpack("<5I", ctypes.string_at(q, 20))
+    if abi != PLAN_ABI:
+        raise RuntimeError("Incompatible RA_r command plan ABI: %r" % (abi,))
+    # Both peers run on x86/x64. The producer stores a naturally aligned
+    # 32-bit cursor only after the payload copy, the consumer uses Interlocked.
+    match = ctypes.c_int32.from_address(q + 20).value
+    published = ctypes.c_int32.from_address(q + 24).value
+    consumed = ctypes.c_int32.from_address(q + 28).value
+    if not 0 <= consumed <= published <= consumed + PLAN_BANKS:
+        raise RuntimeError("Invalid command plan counters")
+    return match, published, consumed
+
+
+def plan_address(q, ticket):
+    return q + PLAN_HEADER.size + (ticket - 1) % PLAN_BANKS * PLAN_STRIDE
+
+
+def plan_header(q, ticket):
+    return PLAN_BANK.unpack(ctypes.string_at(plan_address(q, ticket), PLAN_BANK.size))
+
+
+class CommandPlan:
+    """Prepare one decision in private memory. The only publication is commit()."""
+    def __init__(self, p, q, *, count, match_id, frame, max_age, allow_held=False):
+        if not 1 <= count <= PLAN_CAPACITY:
+            raise ValueError("One decision requires 1..%d commands, got %d" % (PLAN_CAPACITY, count))
+        self.p, self.q = p, q
+        self.header = load(p)
+        self.match_id, self.frame = match_id, frame
+        self.max_age, self.allow_held = max_age, allow_held
+        self.capacity = count
+        self.payload = bytearray()
+        self.published = False
+        match, written, consumed = plan_state(q)
+        if written - consumed == PLAN_BANKS:
+            raise BufferError("Both command plan banks are busy")
+        if written >= 0x7fffffff:
+            raise OverflowError("Command plan ticket overflow")
+        self.ticket = written + 1
+        self.bank = written % PLAN_BANKS
+        self.start = 0
+        if written:
+            prev, _, size, _, first, *_ = plan_header(q, written)
+            if prev == written and 1 <= size <= PLAN_CAPACITY and first >= 1:
+                self.start = first + size - 1
+        if not 0 <= self.start <= 0x7fffffff - count:
+            raise OverflowError("Command sequence overflow")
+        self.header["cmd_write"] = self.start
+
+    def valid(self):
+        ctrl = load(self.p)
+        match, written, consumed = plan_state(self.q)
+        return (ctrl["magic"] == MAGIC and ctrl["version"] == VERSION
+                and ctrl["in_match"] and (not ctrl["paused"] or self.allow_held)
+                and ctrl["paused"] == self.header["paused"]
+                and match == self.match_id == ctrl["match_id"] == self.header["match_id"]
+                and self.ticket == written + 1 and written - consumed < PLAN_BANKS
+                and 0 <= ctrl["current_frame"] - self.frame <= self.max_age)
+
+    def commit(self, deadline=None):
+        if self.published or len(self.payload) != self.capacity * SLOT_SIZE:
+            raise RuntimeError("Command plan has already been published or is incomplete")
+        if not self.valid():
+            return False
+        packet = PLAN_BANK.pack(self.ticket, self.match_id, self.capacity, self.frame,
+                                self.start + 1, -1, 0, 0) + self.payload
+        ctypes.memmove(plan_address(self.q, self.ticket), packet, len(packet))
+        if not self.valid() or (deadline is not None and time.monotonic() >= deadline):
+            return False
+        ctypes.c_int32.from_address(self.q + 24).value = self.ticket
+        self.published = True
+        return True
+
+
+def read_plan(q, ticket, match_id, count, first_seq):
+    """Return a private, complete receipt snapshot or None while the DLL owns it."""
+    match, written, consumed = plan_state(q)
+    if match != match_id or ticket <= written - PLAN_BANKS or ticket > written:
+        raise RuntimeError("Command plan replaced or match changed before receipt")
+    if consumed < ticket:
+        return None
+    address = plan_address(q, ticket)
+    raw = ctypes.string_at(address, PLAN_BANK.size + count * SLOT_SIZE)
+    got, identity, size, source, first, issued, error, completed = PLAN_BANK.unpack_from(raw)
+    if error:
+        raise RuntimeError("Native command plan %d rejected, error %d" % (ticket, error))
+    if (got, identity, size, first, completed) != (ticket, match_id, count, first_seq, ticket):
+        raise RuntimeError("Command plan receipt identity mismatch")
+    if issued < source:
+        raise RuntimeError("Invalid command plan frame")
+    rows = []
+    for i in range(count):
+        row = _slot_from_tuple(struct.unpack_from(SLOT_FMT, raw, PLAN_BANK.size + i * SLOT_SIZE))
+        if row["seq"] != first + i or not row["status"]:
+            raise RuntimeError("Command plan receipt missing or out of order at slot %d" % i)
+        row.update(issued_frame=issued, source_frame=source)
+        rows.append(row)
+    if plan_state(q)[0] != match or plan_header(q, ticket)[0] != ticket:
+        raise RuntimeError("Command plan changed during receipt read")
+    return rows
+
+
+class CommandBatch:
+    """Stage a wave in unused v5 slots. Only the writer lease holder may publish."""
+    def __init__(self, p):
+        self.p = p
+        self.header = load(p)
+        self.start = self.header["cmd_write"]
+        self.capacity = SLOTS - (self.start - self.header["cmd_done"])
+        self.published = False
+        if not 0 <= self.capacity <= SLOTS:
+            raise RuntimeError("Invalid command ring counters")
+
+    def commit(self):
+        current = load(self.p)
+        if self.published or current["cmd_write"] != self.start or any(
+                current[key] != self.header[key] for key in ("magic", "version", "match_id", "in_match", "paused")):
+            raise RuntimeError("Command ring changed before publication")
+        # The game sees the previous write index until every slot is populated.
+        ctypes.c_int32.from_address(self.p + 4 * FLDS.index("cmd_write")).value = self.header["cmd_write"]
+        self.published = True
+
+
 def send(p, cmd, unit=0, target=0, cell=(0, 0), type_name="", house=-1, req="", wait=0.0,
-         opcode=0, mission=None, raw_p1=None, raw_p2=None) -> dict:
+         opcode=0, mission=None, raw_p1=None, raw_p2=None, batch=None) -> dict:
     """下一条命令（库入口）。返回 {status, status_text, fault, fault_text, pre_state, ...,
     error, done_frame, latency_ms}。
 
     cmd: move/attack/stop/deploy/produce/place/canplace/canbuild/mission/raw（raw 时要给 opcode）
     mission: 名字（'Guard'/'area_guard'）或 0..31 下标
     """
-    d = load(p)
+    if batch is not None and (batch.p != p or batch.published or wait):
+        raise ValueError("Invalid command batch")
+    d = load(p) if batch is None else batch.header
     if d["magic"] != MAGIC:
         return {"error": "ctrl block not initialised"}
     if d["version"] != VERSION:
@@ -374,10 +526,14 @@ def send(p, cmd, unit=0, target=0, cell=(0, 0), type_name="", house=-1, req="", 
             return {"error": "swcharge 需要 type_name（超武名）"}
         p2 = house
         type_id = type_name
-    elif cmd == "raw":
+    elif cmd in ("raw", "assign_group", "select_group", "select_same", "waypoint_move"):
         # raw：允许直接给 p1/p2（排查/演练全部 opcode 与错误码用，例如 mission 下标越界 → -32）
         p1 = int(raw_p1) if raw_p1 is not None else 0
         p2 = int(raw_p2) if raw_p2 is not None else 0
+    elif cmd == "selected_move":
+        p1, p2 = cell
+    elif cmd == "selected_attack":
+        p1 = target
     elif cmd == "mission":
         mi = mission_index(mission) if mission is not None else -1
         if mi < 0:
@@ -387,18 +543,30 @@ def send(p, cmd, unit=0, target=0, cell=(0, 0), type_name="", house=-1, req="", 
         p2 = target if target else 0        # p2 = 目标实体 id（0 = 无目标）
         type_id = MISSIONS[mi]
 
+    plan = isinstance(batch, CommandPlan)
+    if batch is not None and d["cmd_write"] - batch.start >= batch.capacity:
+        raise BufferError("Command batch exceeds available slots")
     seq = d["cmd_write"] + 1
-    idx = d["cmd_write"] % SLOTS
+    idx = d["cmd_write"] - batch.start if plan else d["cmd_write"] % SLOTS
     legacy5 = [seq, op, unit, p1, p2]
     lo, hi = req_key(req) if req else (0, 0)
     slot = {"seq": seq, "opcode": op, "entity_id": unit, "p1": p1, "p2": p2,
             "req_lo": lo, "req_hi": hi, "type_hash": signed32(fnv1a(type_name)) if type_name else 0,
             "type_id": type_id}
     t0 = time.perf_counter()
-    write_slot(p, idx, legacy5, slot)
-    ctypes.memmove(p + 8 + 4 * (FLDS.index("cmd_write") - 2), struct.pack("<l", seq), 4)
+    if plan:
+        batch.payload.extend(pack_slot(slot))
+    else:
+        write_slot(p, idx, legacy5, slot)
     result = {"queued": cmd, "opcode": op, "unit": unit, "p1": p1, "p2": p2,
               "slot": idx, "seq": seq, "req": req or None, "cmd_write": seq}
+    if batch is not None:
+        if plan:
+            result.update(plan_ticket=batch.ticket, plan_bank=batch.bank,
+                          plan_match=batch.match_id, plan_count=batch.capacity)
+        d["cmd_write"] = seq
+        return result
+    ctypes.memmove(p + 8 + 4 * (FLDS.index("cmd_write") - 2), struct.pack("<l", seq), 4)
     if wait > 0:
         deadline = time.perf_counter() + wait
         st = 0

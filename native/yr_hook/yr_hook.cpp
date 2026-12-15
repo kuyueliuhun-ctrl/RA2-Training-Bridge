@@ -13,9 +13,13 @@
 #define SYR_VER 2
 // 注意：不要定义 WIN32_LEAN_AND_MEAN —— YRpp 依赖 <windows.h> 提供的 byte 类型（rpcndr.h）。
 #include <windows.h>
+#include <algorithm>
+#include <stddef.h>
 #include <stdio.h>
 #include <string.h>
 #include <stdarg.h>
+#include <unordered_map>
+#include <unordered_set>
 #include "Syringe.h"
 #include "patches.generated.h"
 
@@ -36,20 +40,27 @@
 #include <MPGameModeClass.h>
 #include <WWMouseClass.h>
 #include <MapClass.h>
+#include <DisplayClass.h>
 #include <TacticalClass.h>
+#include <PlanningTokenClass.h>
 #include <FactoryClass.h>
 #include <BuildingTypeClass.h>
 #include <BuildingClass.h>
 #include <UnitTypeClass.h>
 #include <InfantryTypeClass.h>
 #include <AircraftTypeClass.h>
+#include <AircraftClass.h>
+#include <BulletClass.h>
 #include <UnitClass.h>
 #include <InfantryClass.h>
+#include <WeaponTypeClass.h>
 #include <CellClass.h>
 #include <OverlayTypeClass.h>
 #include <TerrainClass.h>       // 内含 TerrainTypeClass.h（树/岩石等地表物）
 #include <FactoryClass.h>       // 生产队列（v7；已在别处包含，这里显式声明依赖）
 #include <SuperClass.h>         // v7：支援技能（就绪/剩余充能帧）
+#include <TActionClass.h>
+#include <TriggerTypeClass.h>
 #include <Memory.h>
 
 // ---- 窗口控制：启动阶段隐藏、进局显示（只按本进程 PID 找窗口，不依赖窗口标题）------------
@@ -576,7 +587,7 @@ struct CtrlSlot
     // post_state：-1 = 不适用（非 deploy） / 0 = 没有产生部署产物 / 1 = 已确认产生部署产物 /
     //             2 = 已受理但当前帧还看不到产物（部署动画/延迟，训练侧应继续观测）
     long post_state;
-    long post_entity_id;   // post_state=1 时：新建筑实体 id（0 = 没找到 / 不适用）
+    long post_entity_id;   // post_state 1 = 部署产物，3 = 升级所在的原建筑（0 = 不适用）
     char type_id[64];      // 显示名（Type->Name，与 obs 类型目录同口径）
     char type_ini_name[24]; // INI 段名（Type->ID，如 "GAPOWR"）
     char error[64];        // DLL 回填：错误文本（空 = 接受）
@@ -625,10 +636,17 @@ static const long kPre_Yes     = 1;    // 前置判定：可以（引擎 1 = Bui
 static const long kPre_Temp    = -1;   // 前置判定：暂不可以（引擎 -1 = TemporarilyUnbuildable）
 static const long kPre_Unknown = 9;    // 未知（如全表查询尚未扫到该类型）
 // v5（R11）：deploy 后置状态
-static const long kPost_None    = -1;   // 不适用（非 deploy）
+static const long kPost_None    = -1;   // 无专门的后置状态
 static const long kPost_No      = 0;    // 没有产生部署产物
 static const long kPost_Yes     = 1;    // 已确认产生部署产物（post_entity_id 给出新建筑 id）
 static const long kPost_Pending = 2;    // 已受理，但当前帧还看不到产物（部署动画/延迟）
+static const long kPost_UpgradeAttached = 3; // 升级已安装，post_entity_id 是原建筑。
+static const long kPost_PowerChargeConsumed = 4; // 支援技能已消耗充能。
+static const long kPost_ProductionQueued = 5;   // 游戏工厂的等待队列确认追加了一件。
+static constexpr long kPost_GroupAssigned = 6;
+static constexpr long kPost_NativeSelected = 7;
+static constexpr long kPost_SelectedOrderIssued = 8;
+static constexpr long kPost_WaypointQueued = 9;
 char g_ctrlName[128] = {0};
 
 unsigned int Fnv1a(char const* s)
@@ -643,6 +661,8 @@ unsigned int Fnv1a(char const* s)
     }
     return h;
 }
+
+#include "command_plan.inc"
 
 void EnsureCtrl()
 {
@@ -674,6 +694,7 @@ void EnsureCtrl()
         g_ctrl->magic = kCtrlMagic;
         g_ctrl->version = 5;   // v5：v4 + post_state/post_entity_id（R11 deploy 后置状态）
     }
+    EnsureCommandPlans(h);
     LogFmt("ctrl: shared memory '%s' ready (v5, sizeof=%u, slot=%u, legacy_off=%u, slots_off=%u, paused=%ld steps=%ld)",
            g_ctrlName, (unsigned)sizeof(CtrlBlock), (unsigned)sizeof(CtrlSlot),
            (unsigned)((char*)g_ctrl->legacy - (char*)g_ctrl), (unsigned)((char*)g_ctrl->slots - (char*)g_ctrl),
@@ -682,15 +703,48 @@ void EnsureCtrl()
 
 // ---- 观测快照（帧边界写入；seqlock：seq 奇=写入中，偶=稳定）-------------------------
 // ---- 观测段容量（v5）------------------------------------------------------------------
-// v5 相比 v3/v4：类型目录 512 -> 2048 且**带名称**与类型级属性；实体表上限可配（默认 4096，
-// 编译期上限 16384）；实体新增 relation/alive/controllable/visible/veterancy/passengers/cap_flags。
+// v5 相比 v3/v4：类型目录 512 -> 2048 且**带名称**与类型级属性；实体表上限可配，默认使用完整段容量。
+// 实体新增 relation/alive/controllable/visible/veterancy/passengers/cap_flags。
 // 写入策略：只写「实际数量」那部分（entity_count 条），读侧按 count 截断 —— 每帧写量正比于场上实体数。
 static const long kObsTypeCap   = 2048;
 static const long kObsEntityCap = 16384;
-static int  g_obsMaxEntities    = 4096;      // ObsMaxEntities（clamp 200..kObsEntityCap）
+static int  g_obsMaxEntities    = kObsEntityCap;  // 可通过 ObsMaxEntities 调低（200..kObsEntityCap）
 static const long kObsTypeFlag_Engineer   = 1;   // 步兵：工程师
 static const long kObsTypeFlag_Deployable = 2;   // 有 DeploysInto（可展开/落地）
 static const long kObsTypeFlag_Transport  = 4;   // 可载员（type->Passengers > 0）
+static constexpr long kObsEntityRepairKnown = 1 << 8; // This own building publishes the wrench state.
+static constexpr long kObsEntityRepairActive = 1 << 9;
+static constexpr long kObsVehicleCanRepair = 1 << 10; // On vehicles only; aircraft use their own bit layout.
+static bool IsRepairDrone(TechnoClass const& actor, TechnoTypeClass const* type)
+{
+    if (!type || actor.WhatAmI() != AbstractType::Unit || _stricmp(type->ID, "SDRN") != 0)
+        return false;
+    auto const* weapon = actor.GetWeapon(0);
+    return weapon && weapon->WeaponType && weapon->WeaponType->Damage < 0;
+}
+// Optional v18 fields. Earlier v18 hooks never set AircraftKnown/ AirfieldAreaObserved.
+static constexpr long kObsAircraftKnown = 1 << 10;
+static constexpr long kObsAircraftAirborne = 1 << 11;
+static constexpr long kObsAircraftReturning = 1 << 12;
+static constexpr long kObsAirfieldAreaObserved = 1 << 13;
+static constexpr int kObsControlGroupShift = 3;
+static constexpr long kObsControlSelected = 1 << 7;
+static constexpr long kObsControlSelectionKnown = 1 << 14;
+static constexpr long kObsControlOnScreen = 1 << 15;
+static constexpr int kObsAircraftAmmoShift = 16;
+static constexpr long kObsAircraftAmmoMax = 0x7FFF;
+static constexpr int kObsAirfieldRadius = 5; // Squared Euclidean in native CellStruct coordinates.
+// Shared by type and production flags. Zero means the publisher did not report a lane.
+enum class ProductionLane : long {
+    Unknown = 0, Construction = 1, Defense = 2, Barracks = 3,
+    WarFactory = 4, Airfield = 5, Shipyard = 6,
+};
+static constexpr int kObsProductionLaneShift = 8;
+
+static long EncodeProductionLane(ProductionLane lane)
+{
+    return static_cast<long>(lane) << kObsProductionLaneShift;
+}
 
 // 类型目录条目（训练侧用 hash 指代类型，v5 起同时带名称/视距/载员等类型级属性）
 // v9（需求 R6「类型名完整性」）：name 24 -> 48，并补两个字段，使每个类型**完整可指代**：
@@ -777,18 +831,28 @@ struct ObsEntity
     long is_primary;
 };
 
+static bool ReadPluginRoute(long id, unsigned int uniqueId, long points[3][2],
+                            long& count, long& next);
+
 // ---- 生产队列 / 支援技能（v7）----------------------------------------------------------
 // 生产：把 FactoryClass 的当前产物 + 进度 + 队列长度摊出来（训练侧不用去猜侧栏状态）。
 // 支援技能：逐房列出 SuperClass（类型 hash + 就绪 + 剩余充能帧），配合 ctrl 的 SW 触发即可闭环。
 static const long kObsProdCap  = 256;
 static const long kObsSuperCap = 128;
-static const long kObsProdFlag_Suspended = 1;   // 已完工待放（IsSuspended）
+static const long kObsProdFlag_Suspended = 1;   // IsSuspended（可暂停于完工前）
 static const long kObsProdFlag_Mine      = 2;   // 该房是本机玩家
+static const long kObsProdFlag_Ready     = 4;   // 已完工待放的建筑
+static const long kObsProdFlag_ReadyKnown = 8;  // 旧 DLL 仅发布 IsSuspended
+static const long kObsProdFlag_FundsHold = 16;  // Factory AI could not pay the next installment
+static const long kObsProdFlag_FundsHoldKnown = 32;
+static const long kObsProdFlag_NativeUnitQueue = 64;
+static constexpr unsigned kObsProdQueueCapacityShift = 16;
 static const long kObsSuperFlag_Present   = 1;
 static const long kObsSuperFlag_Suspended = 2;
 static const long kObsSuperFlag_OneTime   = 4;
 static const long kObsSuperFlag_Powered   = 8;
 static int g_obsProduction = 1;   // ObsProduction
+static bool g_obsPlacementCandidates = true;
 static int g_obsProdDebug  = 0;   // ObsProdDebug（1 = 每 300 帧打一行生产来源诊断）
 
 struct ObsProdEntry
@@ -936,10 +1000,78 @@ static long volatile g_scenPending = 0;  // 已进入 StartScenario，等场景�
 static long g_scenKey       = 0;         // 当前场景键（0 = 无场景）
 static long g_matchBegin    = 0;         // 本进程已提交的局数
 
+// v15 常规观测中的本机玩家可建造表。和类型目录、经济、实体、生产队列共用主 seq。
+// opcode 8 的独立诊断段维持原布局，训练不需要为这张表发命令。
+struct ObsBuildAvailability
+{
+    long state;          // 0 = 未就绪，1 = 已判定（可造项为 0 也是有效结果）
+    long frame;          // 引擎执行 CanBuild 的帧，允许复用未变化时的结果
+    long match_id;
+    long house;
+    long catalog_count;
+    long catalog_stamp;
+    long generation;     // 每次重新评估 +1
+    long reserved;
+    unsigned char mask[kObsTypeCap]; // 与 types 同下标，kBuild_*
+};
+
+static constexpr int kObsPlacementTypeCap = 8;
+static constexpr int kObsPlacementCellCap = 128;
+static constexpr long kObsPlacementSampled = 1;
+static constexpr long kObsPlacementReady = 2;
+static constexpr long kObsPlacementComplete = 4;
+
+struct ObsPlacementType
+{
+    long ini_id;
+    long type_hash;
+    long frame;   // 本批结果中最早的检查帧，-1 = 尚未发布
+    long count;
+    long flags;
+    short cells[kObsPlacementCellCap][2]; // [x, y]，原生格坐标
+};
+static_assert(sizeof(ObsPlacementType) == 532);
+
+struct ObsPlacementAvailability
+{
+    long state;   // 0 = 未就绪，1 = 已枚举生产对象（无对象时 count == 0）
+    long frame;
+    long match_id;
+    long house;
+    long count;
+    long reserved;
+    ObsPlacementType types[kObsPlacementTypeCap];
+};
+static_assert(sizeof(ObsPlacementAvailability) == 4280);
+
+#include "obs_cell_legality.inc"
+#include "obs_cell_passability.inc"
+
+struct ObsPlacementMask
+{
+    long ini_id, type_hash, frame, flags, count;
+    unsigned char bitmap[kObsCellLegalityBytes]; // Row major, low bit first.
+};
+static_assert(sizeof(ObsPlacementMask) == 32788);
+
+struct ObsPlacementMasks
+{
+    long state, match_id, house, frame, count;
+    long origin_x, origin_y, width, height;
+    ObsPlacementMask types[kObsPlacementTypeCap];
+};
+static_assert(offsetof(ObsPlacementMasks, types) == 36);
+static_assert(sizeof(ObsPlacementMasks) == 262340);
+
+static constexpr int kObsLossHistory = 64;
+struct ObsLossEvent {
+    long frame, unique_id, type_hash, kind;  // 1=miner destroyed, 2=building destroyed, 3=transferred
+};
+
 struct ObsBlock
 {
     unsigned int magic;          // 'RArO'
-    unsigned int version;        // 2
+    unsigned int version;        // kObsVersion
     volatile long seq;           // 序号（奇=写入中 / 偶=可读）
     volatile long frame;         // 帧号（帧边界）
     volatile long match_id;
@@ -1080,15 +1212,15 @@ struct ObsBlock
     volatile long ore_seq;        // 独立 seqlock（奇=写入中/偶=可读）
     volatile long ore_frame;      // 最近一批写入时的引擎帧号
     volatile long ore_match_id;   // 局身份（换局即作废）
-    volatile long ore_width;      // 格阵宽（= MapRect.Width）
+    volatile long ore_width;      // 格阵宽（MapCoordBounds 闭区间）
     volatile long ore_height;     // 格阵高
-    volatile long ore_origin_x;   // 格阵原点（MapRect.X）
-    volatile long ore_origin_y;   // 格阵原点（MapRect.Y）
+    volatile long ore_origin_x;   // 格阵原点（MapCoordBounds.Left）
+    volatile long ore_origin_y;   // 格阵原点（MapCoordBounds.Top）
     volatile long ore_cells;      // 已写格数（= width*height，超容量则截断）
     volatile long ore_truncated;  // 1 = 地图超 kObsOreMax，只写了前 ore_cells 格
     volatile long ore_total;      // 全图矿价值合计（训练侧可直接当资源量）
     volatile long ore_riched;     // 有矿的格数
-    volatile long ore_reserved[5];// 对齐/预留（读侧按 16xlong 头解析）
+    volatile long ore_reserved[5];// [0] 完成的轮数，[1] 上次完成帧（尚未完成时为 -1）
     // 逐格：u16 价值（0 = 无矿）。为什么是 u16：单格矿价值实测在千级，u16 足够；
     // 训练侧主要用它判断哪片矿多 / 是否挖空，量级够用。
     unsigned short ore_cell_value[kObsOreMax];
@@ -1108,12 +1240,163 @@ struct ObsBlock
     volatile long sb_tab_counts[4];  // 各页 cameo 数
     volatile long sb_reserved[4];
     long sb_cameo[kObsSidebarMax][4];   // [abs_type, idx, tab, cameo]
+    ObsBuildAvailability current_build; // v15，接在 v14 最后一个字节之后
+    ObsPlacementAvailability current_placement; // v15，生产中建筑与防御设施的原生可放格
+    ObsCellLegality current_cell_legality; // v15，地图静态合法格
+    long production_paid; // v16: own active products still in limbo; -1 if unavailable
+    long production_ready_paid; // subset of production_paid that is complete but not delivered
+    long exploration_state, exploration_frame, exploration_match_id; // v17: playable cells revealed to the local player
+    long exploration_cells, exploration_total;
+    // v19: own assets only. Totals survive skipped snapshots; the ring preserves recent evidence.
+    long losses_state, losses_match_id, losses_miner, losses_building, losses_transferred;
+    ObsLossEvent losses[kObsLossHistory];
+    ObsCellPassability current_cell_passability; // v20: static native ground / water movement masks
+    // v21: cumulative unexplored playable cells, laid out like current_cell_legality.mask.
+    unsigned char unexplored_mask[kObsCellLegalityBytes];
+    ObsPlacementMasks current_placement_masks; // v22: complete ready ordinary products.
+    unsigned char exploration_playable_mask[kObsCellLegalityBytes]; // v23: static area counted by exploration.
+    // v24 append-only movement intent extension. Kept after the v23 tail so all
+    // existing entity and section offsets remain valid for legacy readers.
+    long route_state, route_frame, route_match_id, route_count, route_capacity;
+    struct ObsRouteIntent {
+        long entity_id, unique_id;
+        long native_goal_kind; // 0 none, 1 cell, 2 safe object cell, 3 object unavailable/unsafe
+        long native_goal_x, native_goal_y, native_goal_valid;
+        long native_goal_target_id; // matched observable Techno entity, otherwise 0
+        long route_count, route_next;
+        long route_points[3][2];
+    } route_intents[kObsEntityCap];
+    // v26: the engine's future navigation queue, independent of plugin routes.
+    long nav_queue_state, nav_queue_frame, nav_queue_match_id, nav_queue_count, nav_queue_capacity;
+    struct ObsNativeTarget {
+        long kind, x, y, valid, target_id;
+    };
+    struct ObsNativeQueue {
+        long entity_id, unique_id, state, count, token_count, truncated;
+        ObsNativeTarget tokens[16];
+    } nav_queues[kObsEntityCap];
+    // v27: unconsumed native planning events. The active event is Destination.
+    long planning_route_state, planning_route_frame, planning_route_match_id;
+    long planning_route_count, planning_route_capacity;
+    ObsNativeQueue planning_routes[kObsEntityCap];
 };
+static_assert(offsetof(ObsBlock, current_build) == 4039152);
+static_assert(offsetof(ObsBlock, current_placement) == 4041232);
+static_assert(offsetof(ObsBlock, current_cell_legality) == 4045512);
+static_assert(offsetof(ObsBlock, production_paid) == 4078312);
+static_assert(offsetof(ObsBlock, exploration_state) == 4078320);
+static_assert(offsetof(ObsBlock, losses_state) == 4078340);
+static_assert(offsetof(ObsBlock, current_cell_passability) == 4079384);
+static_assert(offsetof(ObsBlock, unexplored_mask) == 4144944);
+static_assert(offsetof(ObsBlock, current_placement_masks) == 4177712);
+static_assert(offsetof(ObsBlock, exploration_playable_mask) == 4440052);
+static_assert(offsetof(ObsBlock, route_state) == 4472820);
+static_assert(offsetof(ObsBlock, nav_queue_state) == 4472820 + 20 + kObsEntityCap * 60);
+static_assert(sizeof(ObsBlock::ObsNativeQueue) == 344);
+static_assert(offsetof(ObsBlock, planning_route_state) == 11091996);
+static_assert(sizeof(ObsBlock) == 16728112);
+// The instance launcher also looks for the literal layout marker in the DLL.
+#define RA_R_OBS_VERSION 27
+#define RA_R_STRINGIFY_IMPL(value) #value
+#define RA_R_STRINGIFY(value) RA_R_STRINGIFY_IMPL(value)
+static const unsigned int kObsVersion = RA_R_OBS_VERSION;
 static const unsigned int kObsMagic = 0x4F724152u;  // "RArO"
 ObsBlock* g_obs = nullptr;
 
 // 观测口径开关（EnsureObs 需要它决定写入的版本号，所以定义放在这里）
 static int g_obsFilter = 0;   // 1 = 只给"本机玩家可见"信息；0 = 全知（调试）
+static bool g_obsRespectShroud = false;
+// Custom single-player training maps can opt into the same placement range
+// as skirmish. The preview bitmap and the place command share this check.
+static bool g_enforceBaseAdjacency = false;
+
+static bool ObservationCellExplored(CellClass const* cell)
+{
+    // DiscoveredByCurrentPlayer can be true even for the other MCV at frame 5
+    // with FogOfWar disabled. The shipping engine's Unshroud and
+    // IsLocationShrouded set/test Mapped (0x08) at CellClass::AltFlags (+0x12C).
+    return cell && (static_cast<unsigned int>(cell->AltFlags)
+                    & static_cast<unsigned int>(AltCellFlags::Mapped)) != 0;
+}
+
+static bool UsesPlacementShroud()
+{
+    // The local GUI won't offer placement in the black shroud. Apply the same
+    // rule to the control bridge in skirmish even if debug observations are unfiltered.
+    return g_obsRespectShroud || SessionClass::IsSkirmish();
+}
+
+static bool PlacementFoundationExplored(MapClass const& map, CellStruct origin, CellStruct const* foundation)
+{
+    auto const explored = [&map](int x, int y) {
+        return x >= 0 && y >= 0 && x < kObsCellLegalitySide && y < kObsCellLegalitySide
+            && ObservationCellExplored(map.TryGetCellAt(CellStruct{static_cast<short>(x), static_cast<short>(y)}));
+    };
+    if (!foundation)
+        return explored(origin.X, origin.Y);
+    // Native placement iterates the type's sentinel-terminated foundation.
+    // Keep its exact offsets instead of guessing a rectangle: gates are
+    // directional and modded foundations may have holes.
+    for (int i = 0; i < kObsCellLegalitySide * kObsCellLegalitySide; ++i) {
+        auto const& offset = foundation[i];
+        if (offset.X == 0x7FFF && offset.Y == 0x7FFF)
+            return i != 0 || explored(origin.X, origin.Y);
+        if (!explored(static_cast<int>(origin.X) + offset.X, static_cast<int>(origin.Y) + offset.Y))
+            return false;
+    }
+    return false;
+}
+
+static bool PlacementShroudAllows(BuildingTypeClass& type, HouseClass const& house, CellStruct origin)
+{
+    auto* const foundation = const_cast<CellStruct*>(type.GetFoundationData(true));
+    // Display's native placement check exempts terrain conversions and the map editor.
+    // Keep the bridge's footprint guard for those cases and for houses other than the local player.
+    bool const mapEditMode = *reinterpret_cast<unsigned char const*>(0xA8ED6Bu) != 0;
+    if (!SessionClass::IsSkirmish() || &house != HouseClass::CurrentPlayer || type.ToTile || mapEditMode)
+        return PlacementFoundationExplored(MapClass::Instance, origin, foundation);
+    if (!foundation || (foundation[0].X == 0x7FFF && foundation[0].Y == 0x7FFF))
+        return false;
+    // Display updates the shroud verdict of the placement cursor with this predicate.
+    using NativeCheck = bool(__thiscall*)(DisplayClass*, ObjectTypeClass*, int, CellStruct*, CellStruct*);
+    auto const nativeCheck = reinterpret_cast<NativeCheck>(0x4A9070u);
+    return nativeCheck(&DisplayClass::Instance, &type, house.ArrayIndex, foundation, &origin);
+}
+
+static bool CanPlaceOrdinaryBuilding(BuildingTypeClass& type, HouseClass& house, CellStruct cell)
+{
+    if (!type.CanPlaceHere(&cell, &house))
+        return false;
+    if (!SessionClass::IsSkirmish() && !g_enforceBaseAdjacency)
+        return true;
+    // The skirmish UI also checks base adjacency after the footprint check.
+    auto* const foundation = const_cast<CellStruct*>(type.GetFoundationData(true));
+    return foundation && DisplayClass::Instance.PassesProximityCheck(&type, house.ArrayIndex, foundation, &cell);
+}
+
+static bool ObservationAirfieldAreaObserved(CoordStruct const& coords)
+{
+    auto const center = CellClass::Coord2Cell(coords);
+    auto const& map = MapClass::Instance;
+    auto const* scenario = ScenarioClass::Instance;
+    bool const thinFog = scenario && scenario->SpecialFlags.FogOfWar;
+    bool sampled = false;
+    for (int dy = -kObsAirfieldRadius; dy <= kObsAirfieldRadius; ++dy) {
+        for (int dx = -kObsAirfieldRadius; dx <= kObsAirfieldRadius; ++dx) {
+            if (dx * dx + dy * dy > kObsAirfieldRadius * kObsAirfieldRadius)
+                continue;
+            CellStruct const pos{static_cast<short>(center.X + dx), static_cast<short>(center.Y + dy)};
+            if (!map.IsWithinUsableArea(pos, false))
+                continue;
+            auto* const cell = map.TryGetCellAt(pos);
+            if (!ObservationCellExplored(cell) || (thinFog && cell->IsFogged()))
+                return false;
+            sampled = true;
+        }
+    }
+    return sampled;
+}
+#include "obs_exploration.inc"
 // Obs（v9 / 需求 R5）：1 = 建并写主观测段（默认）；0 = **不建主段**，只写极小存活段。
 // 用途：省内存（主段 2.7 MB）与每帧写量；也是"主段失效时仍能判断游戏是否在推进"的实际用法。
 static int g_obsEnabled = 1;
@@ -1148,18 +1431,24 @@ void EnsureObs()
         return;
     }
     g_obs = reinterpret_cast<ObsBlock*>(p);
-    if (g_obs->magic != kObsMagic || g_obs->version != 14) {
+    if (g_obs->magic != kObsMagic || g_obs->version != kObsVersion) {
         // version 也要查：同名的旧块（v10 及更早）布局不同，必须整块重置——否则读侧会按新偏移误读旧数据
         memset(g_obs, 0, sizeof(ObsBlock));
         g_obs->magic = kObsMagic;
-        g_obs->version = 14;         // v14：v13 + is_primary（建筑主要建筑）
+        g_obs->version = kObsVersion;
     }
     g_obs->obs_filter = g_obsFilter ? 1 : 0;
     g_obs->max_entities = kObsEntityCap;
-    LogFmt("obs: shared memory '%s' ready (layout v14, sizeof=%u, typeEntry=%u, typeCap=%ld, entityCap=%ld, maxEntities=%d, terrCap=%ld, prodCap=%ld, superCap=%ld, placeCap=%ld, buildCap=%ld, oreCap=%ld)",
+    LogFmt("obs: aircraft-reward-telemetry v2");
+    LogFmt("obs: asset-loss-reward-telemetry v1");
+    LogFmt("obs: placement-shroud-guard v1");
+    LogFmt("obs: shared memory '%s' ready (layout v" RA_R_STRINGIFY(RA_R_OBS_VERSION) ", sizeof=%u, typeEntry=%u, typeCap=%ld, entityCap=%ld, maxEntities=%d, terrCap=%ld, prodCap=%ld, superCap=%ld, placeCap=%ld, buildCap=%ld, oreCap=%ld)",
            name, (unsigned)sizeof(ObsBlock), (unsigned)sizeof(ObsTypeEntry), kObsTypeCap, kObsEntityCap,
            g_obsMaxEntities, kObsTerrMax, kObsProdCap, kObsSuperCap, kObsPlaceMax, kObsBuildMax, kObsOreMax);
 }
+#undef RA_R_STRINGIFY
+#undef RA_R_STRINGIFY_IMPL
+#undef RA_R_OBS_VERSION
 
 // ---- 实体身份表（指针 -> 局内稳定 id）------------------------------------------------
 // v5：512 项线性表 -> 开放寻址哈希 + id 反向索引。原来每登记/查询一次都是 O(n)，
@@ -1264,6 +1553,13 @@ static int g_skipRender = 0;
 // 战役模式速度强制：-1 = 关；0..6 = 每帧把 GameOptionsClass::Instance.GameSpeed(0xA8EB60) 钉在这个档。
 // 背景：战役任务开局会把速度写成固定档（玩家传的 GameSpeed 传参不生效），所以用每帧强制覆盖来夺回控制权。
 static int g_forceGameSpeed = -1;
+// Wall-clock pacing of completed simulation ticks, independent of rendering.
+static int g_maxSimulationFps = 0;
+static HANDLE g_simulationTimer = nullptr;
+static long long g_simulationFrequency = 0;
+static long long g_simulationPeriod = 0;
+static long long g_simulationReleasedAt = 0;
+static long g_simulationMatch = 0;
 static int g_dumpScenario = 0;      // 1 = 开局打印任务信息（简报文本 + 非零全局/局部变量）
 static int g_dumpTerrain  = 0;      // 1 = 开局打印地形/覆盖物/地表物直方图（P3 地形通道前置探测）；2 = 另打印逐格样本
 
@@ -1298,6 +1594,9 @@ static int g_skipLoadingScreen = 1;  // 1 = 不绘制"遭遇战载入画面"（L
 static int g_muteBeforeMatch = 1;    // 1 = 进局前静音：VocClass::VoicesEnabled=0 且 ThemeClass::ScoresPresen=0，进局恢复
 static int g_muteAll = 0;            // 1 = 全程静音（含对局内）：两个总开关一直为 0，且挡住 ThemeClass 播/排队
 static const char* g_configFile = "SPAWN.INI";  // 实际生效的配置文件名（日志用）
+static bool g_humanDemo = false;
+static bool g_tankRoundReset = false;
+static bool g_campaignRewardTelemetry = false;
 static int g_hideUntilMatch = 1;     // 1 = 进局前隐藏游戏窗口（载入画面/地图预览一概看不见），进局立即显示
 static bool g_windowShown = false;   // 进局后只显示一次
 static bool g_windowHidden = false;  // 启动阶段隐藏一次后置位（日志只打一次）
@@ -1327,6 +1626,66 @@ static long long QpcNow()
     LARGE_INTEGER t;
     QueryPerformanceCounter(&t);
     return t.QuadPart;
+}
+
+static void ConfigureSimulationPacer(int maxFps)
+{
+    if (maxFps != 0 && (maxFps < 15 || maxFps > 1000)) {
+        LogFmt("simulation pacing: ignoring MaxSimulationFps=%d (expected 0 or 15..1000)", maxFps);
+        maxFps = 0;
+    }
+    if (maxFps == g_maxSimulationFps)
+        return;
+    if (g_simulationTimer) {
+        CloseHandle(g_simulationTimer);
+        g_simulationTimer = nullptr;
+    }
+    g_maxSimulationFps = 0;
+    g_simulationReleasedAt = 0;
+    LARGE_INTEGER freq{};
+    if (!maxFps || !QueryPerformanceFrequency(&freq) || freq.QuadPart <= 0)
+        return;
+    g_maxSimulationFps = maxFps;
+    g_simulationFrequency = freq.QuadPart;
+    g_simulationPeriod = (g_simulationFrequency + maxFps - 1) / maxFps;
+
+    // The high-resolution flag needs modern Windows; fall back to the classic timer.
+    constexpr DWORD kHighResolutionTimer = 0x2;
+    g_simulationTimer = CreateWaitableTimerExW(nullptr, nullptr, kHighResolutionTimer,
+                                              TIMER_MODIFY_STATE | SYNCHRONIZE);
+    if (!g_simulationTimer)
+        g_simulationTimer = CreateWaitableTimerW(nullptr, FALSE, nullptr);
+}
+
+static void PaceCompletedSimulationFrame(bool frameAdvanced)
+{
+    if (!g_maxSimulationFps)
+        return;
+    if (!g_ctrl || !g_ctrl->inMatch || g_ctrl->paused || !SessionClass::IsSingleplayer()) {
+        g_simulationReleasedAt = 0;
+        return;
+    }
+    if (!frameAdvanced)
+        return;  // Several exits share this hook. Pace only a new engine frame.
+
+    long long now = QpcNow();
+    if (g_simulationReleasedAt && g_simulationMatch == g_ctrl->matchId) {
+        const long long ticks = g_simulationReleasedAt + g_simulationPeriod - now;
+        if (ticks > 0) {
+            const DWORD ms = static_cast<DWORD>((ticks * 1000 + g_simulationFrequency - 1)
+                                               / g_simulationFrequency);
+            LARGE_INTEGER due{};
+            due.QuadPart = -(ticks * 10000000 + g_simulationFrequency - 1) / g_simulationFrequency;
+            if (!g_simulationTimer || !SetWaitableTimer(g_simulationTimer, &due, 0, nullptr, nullptr, FALSE)
+                || WaitForSingleObject(g_simulationTimer, ms + 50) == WAIT_FAILED) {
+                Sleep(ms);
+            }
+            now = QpcNow();
+        }
+    }
+    // Do not run a burst to catch up after a slow frame or a pause.
+    g_simulationReleasedAt = now;
+    g_simulationMatch = g_ctrl->matchId;
 }
 
 static double QpcUs(long long a, long long b)
@@ -1574,7 +1933,7 @@ static void LiveForce(long reason, char const* why)
 // 目的：实测「MO/Ares 的超级武器非法条件」在运行时落在哪一层（迷雾格 / 干扰区）。
 // 证据链（反编译见 docs/illegal-actions.md、docs/actions.md）：
 //   * SuperClass 字段：Type=+0x28、Owner=+0x2C、IsCharged=+0x6F、OnHold=+0x70；
-//     CanFire(0x6CC360) 直接读 +0x6F；ClickFire(0x6CB920, __thiscall(this,isPlayer,cell)) -> Launch(0x6CC390)；
+//     CanFire(0x6CC360) 直接读 +0x6F；ClickFire(0x6CB920, isPlayer, const CellStruct&) -> Launch(0x6CC390)；
 //     cell 是 4 字节打包 CellStruct（X 低 16 位、Y 高 16 位，见 Launch 反编译的 CONCAT22）。
 //   * SuperWeaponTypeClass+0xB4 = Action（0x6CB920 与 Ares!FUN_10033eb0 都按它分派）。
 //   * 迷雾：格子指针数组 = *(void***)0x87F924（指令 8B 15 24 F9 87 00 / 8B 04 82），
@@ -1642,6 +2001,17 @@ static long SwFindSupers(void* me, void** out, long maxOut)
     return found;
 }
 
+static SuperClass* FindLiveSupportPower(HouseClass const& owner, uintptr_t address,
+                                        unsigned long uniqueId, SuperWeaponTypeClass const* type)
+{
+    for (auto* candidate : owner.Supers) {
+        if (candidate && reinterpret_cast<uintptr_t>(candidate) == address && candidate->UniqueID == uniqueId
+            && candidate->Type == type && candidate->Owner == &owner)
+            return candidate;
+    }
+    return nullptr;
+}
+
 static void SwFireTestTick()
 {
     if (!g_swFireTest || g_swFireTestDone) return;
@@ -1683,7 +2053,7 @@ static void SwFireTestTick()
         int action = type ? *reinterpret_cast<int*>(type + 0xB4) : -1;
         int charged = sw[0x6F] ? 1 : 0;
         int onHold = sw[0x70] ? 1 : 0;
-        char canfire = reinterpret_cast<char(__thiscall*)(void*)>(0x6CC360u)(sw);
+        char const canfire = static_cast<SuperClass*>(supers[i])->CanFire();
         LogFmt("swtest: sw[%ld] ptr=%p type=%p action=%d charged=%d onhold=%d canfire=%d",
                i, supers[i], type, action, charged, onHold, (int)canfire);
     }
@@ -1756,19 +2126,27 @@ static void SwFireTestTick()
     {
         for (long i = 0; i < n; ++i)
         {
-            unsigned char* sw = reinterpret_cast<unsigned char*>(supers[i]);
-            char canfire = reinterpret_cast<char(__thiscall*)(void*)>(0x6CC360u)(sw);
-            if (!sw[0x6F] || !canfire) continue;
+            auto* sw = static_cast<SuperClass*>(supers[i]);
+            if (!sw->IsReady || !sw->CanFire()) continue;
+            auto const address = reinterpret_cast<uintptr_t>(sw);
+            auto const uniqueId = sw->UniqueID;
+            auto const* type = sw->Type;
+            auto const ownerId = me->UniqueID;
             const int cells[2][2] = { { shX, shY }, { visX, visY } };
             for (int k = 0; k < 2; ++k)
             {
-                int packed = (cells[k][0] & 0xFFFF) | ((cells[k][1] & 0xFFFF) << 16);
-                int charged_before = sw[0x6F] ? 1 : 0;
-                int r = reinterpret_cast<int(__thiscall*)(void*, int, int)>(0x6CB920u)(sw, 1, packed);
-                int charged_after = sw[0x6F] ? 1 : 0;
+                CellStruct const cell{static_cast<short>(cells[k][0]), static_cast<short>(cells[k][1])};
+                int const charged_before = sw->IsReady ? 1 : 0;
+                char const result = sw->ClickFire(true, cell);
+                auto* const current = HouseClass::CurrentPlayer;
+                sw = current && current == me && current->UniqueID == ownerId
+                    ? FindLiveSupportPower(*current, address, uniqueId, type) : nullptr;
+                int const charged_after = sw ? int(sw->IsReady) : -1;
                 LogFmt("swtest: sw[%ld] ClickFire(player,cell %d,%d shrouded=%d) -> %d  charged %d->%d",
-                       i, cells[k][0], cells[k][1], SwShroudBit(cells[k][0], cells[k][1]), r,
+                       i, cells[k][0], cells[k][1], SwShroudBit(cells[k][0], cells[k][1]), (int)result,
                        charged_before, charged_after);
+                if (!sw || !sw->IsPresent || !sw->IsReady)
+                    break;
             }
             break;   // 只测第一个可开火的超武，避免连续副作用
         }
@@ -1788,7 +2166,7 @@ static void SwFireTestTick()
 // 目的：拿到引擎真实调用时的参数形态，之后我们照同样的形态调用，而不是自己拼装工厂。
 // 做法：入口 5 字节改成 jmp 到 thunk；thunk 先记录 ecx/[esp+4]/[esp+8]，
 //       再原样执行被覆盖的两条指令（8B 44 24 08 / 53）并跳回 0x43B745。
-static volatile long g_autoUnlimbo = 0;
+static BuildingClass* g_autoUnlimbo = nullptr;
 static volatile long g_setFactoryHits = 0;
 static volatile long g_suspendCalls = 0;
 static volatile long g_setObjectCalls = 0;
@@ -2334,7 +2712,10 @@ static void WriteTerrain(bool force)
         CellStruct cs{ (short)(r.X + (i % w)), (short)(r.Y + (i / w)) };
         CellClass* const pC = MapClass::Instance.TryGetCellAt(cs);
         unsigned int packed = 0;
-        if (pC) {
+        if (g_obsRespectShroud && !ObservationCellExplored(pC)) {
+            // Preserve the unknown marker, not hidden overlay, occupants or land.
+            packed = kCellShrouded;
+        } else if (pC) {
             packed |= ((unsigned int)pC->LandType) & kCellLandMask;
             int const oi = pC->OverlayTypeIndex;
             if (oi >= 0 && oi < (int)kObsTerrDictCap) {
@@ -2438,12 +2819,89 @@ static void WriteTerrain(bool force)
 static long ProdKindOf(AbstractType what)
 {
     switch (what) {
-    case AbstractType::Building: return 1;
-    case AbstractType::Unit:     return 2;
-    case AbstractType::Infantry: return 3;
-    case AbstractType::Aircraft: return 4;
+    case AbstractType::Building:
+    case AbstractType::BuildingType: return 1;
+    case AbstractType::Unit:
+    case AbstractType::UnitType: return 2;
+    case AbstractType::Infantry:
+    case AbstractType::InfantryType: return 3;
+    case AbstractType::Aircraft:
+    case AbstractType::AircraftType: return 4;
     default: return 0;
     }
+}
+
+static ProductionLane ProductionLaneOf(TechnoTypeClass const* type)
+{
+    if (!type)
+        return ProductionLane::Unknown;
+    switch (type->WhatAmI()) {
+    case AbstractType::BuildingType:
+        return static_cast<BuildingTypeClass const*>(type)->BuildCat == BuildCat::Combat
+            ? ProductionLane::Defense : ProductionLane::Construction;
+    case AbstractType::UnitType:
+        return type->Naval ? ProductionLane::Shipyard : ProductionLane::WarFactory;
+    case AbstractType::InfantryType: return ProductionLane::Barracks;
+    case AbstractType::AircraftType: return ProductionLane::Airfield;
+    default: return ProductionLane::Unknown;
+    }
+}
+
+static FactoryClass* UnitProductionFactory(HouseClass const& house, ProductionLane lane)
+{
+    switch (lane) {
+    case ProductionLane::Barracks: return house.Primary_ForInfantry;
+    case ProductionLane::WarFactory: return house.Primary_ForVehicles;
+    case ProductionLane::Airfield: return house.Primary_ForAircraft;
+    case ProductionLane::Shipyard: return house.Primary_ForShips;
+    default: return nullptr;
+    }
+}
+
+static int UnitProductionQueueCapacity()
+{
+    auto const* rules = RulesClass::Instance;
+    // The engine compares this to QueuedObjects.Count, excluding the active product.
+    return rules ? (std::clamp)(rules->MaximumQueuedObjects, 0, 0x7fff) : 0;
+}
+
+static_assert(offsetof(HouseClass, AirportDocks) == 0x2d4);
+static_assert(offsetof(HouseClass, ActiveAircraftTypes) == 0x558c);
+static_assert(offsetof(RulesClass, PadAircraft) == 0xb58);
+
+static long long FreeAircraftOrderDocks(HouseClass const& house)
+{
+    auto const* rules = RulesClass::Instance;
+    if (!rules)
+        return 0;
+
+    // House's native production-limit check counts present aircraft plus
+    // the factory's active product and waiting entries for every PadAircraft type.
+    long long freeDocks = house.AirportDocks;
+    auto const* factory = house.Primary_ForAircraft;
+    for (auto const* aircraft : rules->PadAircraft) {
+        if (!aircraft)
+            continue;
+        freeDocks -= house.CountOwnedAndPresent(aircraft);
+        if (factory)
+            freeDocks -= factory->CountTotal(aircraft);
+    }
+    return freeDocks;
+}
+
+static bool RequiresAircraftOrderDock(TechnoTypeClass const* type)
+{
+    return type->WhatAmI() == AbstractType::AircraftType
+        && static_cast<AircraftTypeClass const*>(type)->AirportBound;
+}
+
+static BuildingClass* FactoryPlacementProduct(FactoryClass const* factory, HouseClass const* house)
+{
+    auto* const object = factory ? factory->Object : nullptr;
+    if (!object || object->WhatAmI() != AbstractType::Building || object->Owner != house || !object->InLimbo)
+        return nullptr;
+    auto* const building = static_cast<BuildingClass*>(object);
+    return building->ActuallyPlacedOnMap ? nullptr : building;
 }
 
 // 自建工厂登记表：ctrl produce 拿到的 FactoryClass 指针（引擎后续会不会清 building->Factory 不可靠，
@@ -2474,19 +2932,27 @@ static void RegisterOwnFactory(FactoryClass* pF, long house, long typeHash, long
 
 static void WriteProdSupers()
 {
-    if (!g_obs || !g_obsProduction || !g_obs->in_match)
+    if (!g_obs)
+        return;
+    g_obs->production_paid = -1;
+    g_obs->production_ready_paid = -1;
+    if (!g_obsProduction || !g_obs->in_match)
         return;
     HouseClass* const me = HouseClass::CurrentPlayer;
     long const meIdx = me ? (long)me->ArrayIndex : -1;
     long pn = 0;
+    long long paid = 0, readyPaid = 0;
+    bool paidValid = meIdx >= 0;
+    TechnoClass* paidObjects[kObsProdCap];
+    long paidObjectsCount = 0;
     static FactoryClass* seen[kObsProdCap];
     for (long k = 0; k < kObsProdCap; ++k)
         seen[k] = nullptr;
 
     // 生产来源：① 逐房建筑上的 Factory（含 ctrl produce 自建的）② 逐房 Primary_For*（引擎自己认的
     // 生产主工厂）。两来源按指针去重；FactoryClass::Array 在实测里不含活工厂（Count 恒 0），不用它。
-    auto addFactory = [&](FactoryClass* pF, HouseClass* pHouse) {
-        if (!pF || !pHouse || pn >= kObsProdCap)
+    auto addFactory = [&](FactoryClass* pF, HouseClass* pHouse, ProductionLane lane = ProductionLane::Unknown) {
+        if (!pF || !pHouse || pn >= kObsProdCap || (g_obsRespectShroud && pHouse != me))
             return;
         for (long k = 0; k < pn; ++k)
             if (seen[k] == pF)
@@ -2512,12 +2978,43 @@ static void WriteProdSupers()
         e.house = (long)pHouse->ArrayIndex;
         e.kind = kind;
         e.type_hash = pType ? (long)Fnv1a(pType->Name) : 0;
-        e.progress_x1000 = pObj ? (long)((double)pF->GetProgress() * 1000.0 / 54.0) : 0;
+        int const progress = pObj ? pF->GetProgress() : 0;
+        e.progress_x1000 = (long)((double)progress * 1000.0 / 54.0);
         e.queued = qn;
-        long f = 0;
+        auto const productLane = ProductionLaneOf(pType);
+        auto const reportedLane = lane == ProductionLane::Unknown ? productLane : lane;
+        long f = kObsProdFlag_ReadyKnown | kObsProdFlag_FundsHoldKnown | EncodeProductionLane(reportedLane);
         if (pF->IsSuspended)   f |= kObsProdFlag_Suspended;
         if (e.house == meIdx)  f |= kObsProdFlag_Mine;
+        if (pObj && pF->OnHold && progress < 54) f |= kObsProdFlag_FundsHold;
+        if (progress >= 54 && FactoryPlacementProduct(pF, pHouse)) f |= kObsProdFlag_Ready;
+        if (pHouse == me && reportedLane == productLane && UnitProductionFactory(*pHouse, reportedLane) == pF) {
+            int const waitingCapacity = UnitProductionQueueCapacity();
+            if (waitingCapacity > 0) {
+                f |= kObsProdFlag_NativeUnitQueue;
+                f |= static_cast<long>(static_cast<unsigned>(waitingCapacity) << kObsProdQueueCapacityShift);
+            }
+        }
         e.flags = f;
+        if (pObj && pObj->Owner == me && pObj->InLimbo) {
+            // DemandProduction stores the initial charged cost in TechnoClass::Value.
+            // Factory AI subtracts each actual payment from Balance, which starts at Value.
+            // Queued types have no Object; a placed/delivered Object is already a live asset.
+            bool duplicateProduct = false;
+            for (long i = 0; i < paidObjectsCount; ++i)
+                duplicateProduct |= paidObjects[i] == pObj;
+            if (!duplicateProduct) {
+                paidObjects[paidObjectsCount++] = pObj;
+                if (pF->Balance < 0 || pObj->Value < pF->Balance) {
+                    paidValid = false;
+                } else {
+                    long const payment = pObj->Value - pF->Balance;
+                    paid += payment;
+                    if (pF->IsDone())
+                        readyPaid += payment;
+                }
+            }
+        }
         ++pn;
     };
 
@@ -2525,16 +3022,16 @@ static void WriteProdSupers()
         HouseClass* const pHouse = HouseClass::Array.GetItem(h);
         if (!pHouse)
             continue;
+        addFactory(pHouse->Primary_ForBuildings, pHouse, ProductionLane::Construction);
+        addFactory(pHouse->Primary_ForVehicles,  pHouse, ProductionLane::WarFactory);
+        addFactory(pHouse->Primary_ForInfantry,  pHouse, ProductionLane::Barracks);
+        addFactory(pHouse->Primary_ForAircraft,  pHouse, ProductionLane::Airfield);
+        addFactory(pHouse->Primary_ForShips,     pHouse, ProductionLane::Shipyard);
+        addFactory(pHouse->Primary_ForDefenses,  pHouse, ProductionLane::Defense);
         for (auto const& pBld : pHouse->Buildings) {
             if (pBld)
                 addFactory(pBld->Factory, pHouse);
         }
-        addFactory(pHouse->Primary_ForBuildings, pHouse);
-        addFactory(pHouse->Primary_ForVehicles,  pHouse);
-        addFactory(pHouse->Primary_ForInfantry,  pHouse);
-        addFactory(pHouse->Primary_ForAircraft,  pHouse);
-        addFactory(pHouse->Primary_ForShips,     pHouse);
-        addFactory(pHouse->Primary_ForDefenses,  pHouse);
     }
     // 来源③：我们自建的工厂（指针自己留着，不依赖 building->Factory 是否被引擎保留）
     for (int i = 0; i < kOwnFactoryCap; ++i) {
@@ -2570,6 +3067,10 @@ static void WriteProdSupers()
     }
     g_obs->prod_count = pn;
     g_obs->prod_cap = kObsProdCap;
+    if (paidValid && pn < kObsProdCap && paid <= LONG_MAX) {
+        g_obs->production_paid = static_cast<long>(paid);
+        g_obs->production_ready_paid = static_cast<long>(readyPaid);
+    }
     long sn = 0;
     // 枚举顺序：本机玩家优先，再其它房。MO 上实测 house 0 一家就有 ≥128 条超武（正好吃满上限），
     // 顺序枚举会把"我们自己的超武"整段挤出表外——训练侧最关心的恰恰是那部分。
@@ -2578,7 +3079,7 @@ static void WriteProdSupers()
     if (meIdx >= 0 && meIdx < HouseClass::Array.Count && on < 32)
         order[on++] = (int)meIdx;
     for (int h = 0; h < HouseClass::Array.Count && on < 32; ++h) {
-        if (h != meIdx)
+        if (h != meIdx && !g_obsRespectShroud)
             order[on++] = h;
     }
     for (int oi = 0; oi < on && sn < kObsSuperCap; ++oi) {
@@ -2635,8 +3136,8 @@ static void WriteProdSupers()
 
 // ---- 建筑放置查询（v8）-----------------------------------------------------------------
 // 需求：训练侧要"这格能不能放这个建筑"的**原生裁定**，而不是让模型自己猜（地基/地形/邻近/占位…）。
-// 做法：逐格调用引擎自己的 BuildingTypeClass::CanPlaceHere(0x464AC0)——与 `place` 命令、侧栏放置
-//       幽灵用的是同一个函数——把 1 B/格的结果写进 obs 的 place 段。
+// 做法：对可见地基逐格调用引擎自己的 BuildingTypeClass::CanPlaceHere(0x464AC0)；
+//       与 place 命令采用同样的黑幕检查，把 1 B/格的结果写进 obs 的 place 段。
 // 为什么不是一次算完：满图 512×512 = 262,144 格，逐格调用一帧做完会掉帧；这里**增量扫描**：
 //       每帧评估 PlaceScanPerFrame 格，place_state 1=扫描中 / 2=完成；换局换图立即作废。
 struct PlaceQuery
@@ -2772,11 +3273,15 @@ static void PlaceTick()
         return;
     }
     long const batch = (g_placePerFrame > 0) ? g_placePerFrame : 4096;
+    auto const& map = MapClass::Instance;
+    bool const respectShroud = UsesPlacementShroud();
     g_obs->place_seq += 1;                  // 奇：本批写入中
     for (long k = 0; k < batch && g_place.scanned < g_place.total; ++k) {
         long const i = g_place.scanned;
         CellStruct cs{ (short)(g_place.ox + (i % g_place.w)), (short)(g_place.oy + (i / g_place.w)) };
-        bool const can = g_place.type->CanPlaceHere(&cs, g_place.house);
+        bool const can = map.CoordinatesLegal(cs)
+            && (!respectShroud || PlacementShroudAllows(*g_place.type, *g_place.house, cs))
+            && CanPlaceOrdinaryBuilding(*g_place.type, *g_place.house, cs);
         g_obs->place_mask[i] = can ? 1 : 0;
         if (can)
             ++g_place.ok;
@@ -2838,6 +3343,7 @@ static long             g_catHash[kObsTypeCap] = {0};
 static long             g_catKind[kObsTypeCap] = {0};
 static long             g_catIniId[kObsTypeCap] = {0};   // v9（R6）：类别内下标（INI 列表次序）
 static long             g_catStamp = 0;          // 目录版本（每次重建 +1）
+static bool             g_catBuildTypesTruncated = false;
 
 static char const* BuildReasonText(long r)
 {
@@ -2895,6 +3401,13 @@ static long BuildPreState(long maskLevel)
     }
 }
 
+static long BuildVerdictMask(int verdict)
+{
+    if (verdict > 0) return kBuild_Can;
+    if (verdict == 0) return kBuild_Cannot;
+    return kBuild_Temp;
+}
+
 static long BuildEvalIndex(HouseClass* pHouse, long i, long* reasonOut)
 {
     *reasonOut = kBuildReason_None;
@@ -2906,10 +3419,628 @@ static long BuildEvalIndex(HouseClass* pHouse, long i, long* reasonOut)
         return kBuild_Unknown;
     }
     int const verdict = (int)pHouse->CanBuild(pType, false, true);   // allowIfInProduction = true（侧栏口径）
+    if (verdict > 0 && RequiresAircraftOrderDock(pType) && FreeAircraftOrderDocks(*pHouse) <= 0) {
+        *reasonOut = kBuildReason_LimitTemp;
+        return kBuild_Temp;
+    }
     *reasonOut = BuildReasonOf(pHouse, pType, verdict);
-    if (verdict > 0) return kBuild_Can;
-    if (verdict == 0) return kBuild_Cannot;
-    return kBuild_Temp;
+    return BuildVerdictMask(verdict);
+}
+
+// Only invalidation uses this signature. Every eligibility value comes from CanBuild.
+// Progress ticks, movement and cash deductions do not force another catalog pass.
+static unsigned BuildAvailabilitySignature(HouseClass const& house, long long freeAircraftDocks)
+{
+    unsigned signature = 2166136261u;
+    auto add = [&](unsigned value) { signature = (signature ^ value) * 16777619u; };
+    auto addPointer = [&](void const* value) { add(static_cast<unsigned>(reinterpret_cast<uintptr_t>(value))); };
+    auto addCounts = [&](CounterClass const& counts) {
+        add(counts.Capacity);
+        if (counts.Items) {
+            for (int i = 0; i < counts.Capacity; ++i)
+                add(counts.Items[i]);
+        }
+    };
+    addPointer(house.Type);
+    add(house.TechLevel);
+    add(house.SideIndex);
+    add(house.IsHumanPlayer);
+    add(house.IsInPlayerControl);
+    add(house.RecheckTechTree);
+    add(house.HasBeenSpied);
+    add(house.Side0TechInfiltrated);
+    add(house.Side1TechInfiltrated);
+    add(house.Side2TechInfiltrated);
+    add(house.BarracksInfiltrated);
+    add(house.WarFactoryInfiltrated);
+    add(house.BuildingAltOwner);
+    add(house.UnitAltOwner);
+    add(house.InfantryAltOwner);
+    add(house.AircraftAltOwner);
+    add(house.PowerOutput >= house.PowerDrain);
+    add(freeAircraftDocks > 0);
+    // Prerequisites, positive BuildLimit (owned) and negative BuildLimit (ever produced).
+    addCounts(house.ActiveBuildingTypes);
+    addCounts(house.ActiveUnitTypes);
+    addCounts(house.ActiveInfantryTypes);
+    addCounts(house.ActiveAircraftTypes);
+    addCounts(house.OwnedBuildingTypes);
+    addCounts(house.OwnedUnitTypes);
+    addCounts(house.OwnedInfantryTypes);
+    addCounts(house.OwnedAircraftTypes);
+    addCounts(house.FactoryProducedBuildingTypes);
+    addCounts(house.FactoryProducedUnitTypes);
+    addCounts(house.FactoryProducedInfantryTypes);
+    addCounts(house.FactoryProducedAircraftTypes);
+    for (auto const* building : house.Buildings) {
+        if (!building)
+            continue;
+        add(building->UniqueID);
+        addPointer(building->Type);
+        addPointer(building->InitialOwner);
+        addPointer(building->SecretProduction);
+        for (auto const* upgrade : building->Upgrades)
+            addPointer(upgrade);
+        add(building->InLimbo);
+        add(building->ActuallyPlacedOnMap);
+        add(building->HasPower);
+        add(building->BeingWarpedOut);
+        add(building->Deactivated);
+    }
+    for (auto const* factory : FactoryClass::Array) {
+        if (!factory || factory->Owner != &house)
+            continue;
+        add(factory->UniqueID);
+        addPointer(factory->Object);
+        add(factory->Production.Value >= 54);
+        add(factory->QueuedObjects.Count);
+        for (auto const* type : factory->QueuedObjects)
+            addPointer(type);
+    }
+    return signature;
+}
+
+static void PublishBuildAvailability(HouseClass const* house)
+{
+    // A bounded refresh also covers mod-specific prerequisites absent from stock YRpp fields.
+    constexpr long refreshFrames = 15;
+    static HouseClass const* lastHouse = nullptr;
+    static unsigned lastSignature = 0;
+    static long lastTimingFrame = 0;
+    static long timingSamples = 0;
+    static double timingTotalUs = 0.0;
+    static double timingMaxUs = 0.0;
+
+    auto& current = g_obs->current_build;
+    long const frame = g_obs->frame;
+    long const match = g_obs->match_id;
+    long const catalogCount = g_obs->type_count;
+    if (!g_obs->in_match || !house || !house->Type || house->Defeated
+        || !g_catStamp || catalogCount <= 0 || g_catBuildTypesTruncated) {
+        if (current.state)
+            memset(current.mask, 0, sizeof(current.mask));
+        current.state = 0;
+        current.frame = frame;
+        current.match_id = match;
+        current.house = house ? house->ArrayIndex : -1;
+        current.catalog_count = 0;
+        current.catalog_stamp = 0;
+        lastHouse = nullptr;
+        return;
+    }
+
+    bool const newContext = !current.state || house != lastHouse || current.house != house->ArrayIndex
+        || current.match_id != match || current.catalog_stamp != g_catStamp
+        || current.catalog_count != catalogCount || frame < current.frame;
+    long long const freeAircraftDocks = FreeAircraftOrderDocks(*house);
+    unsigned const signature = BuildAvailabilitySignature(*house, freeAircraftDocks);
+    if (!newContext && signature == lastSignature && frame - current.frame < refreshFrames)
+        return;
+
+    auto const started = QpcNow();
+    unsigned char evaluated[kObsTypeCap]{};
+    long buildable = 0;
+    for (long i = 0; i < catalogCount; ++i) {
+        if (auto const* type = g_catType[i]) {
+            int verdict = static_cast<int>(house->CanBuild(type, false, true));
+            if (verdict > 0 && freeAircraftDocks <= 0 && RequiresAircraftOrderDock(type))
+                verdict = -1;
+            evaluated[i] = static_cast<unsigned char>(BuildVerdictMask(verdict));
+            buildable += evaluated[i] == kBuild_Can;
+        }
+    }
+    double const elapsedUs = QpcUs(started, QpcNow());
+    if (newContext) {
+        timingSamples = 0;
+        timingTotalUs = 0.0;
+        timingMaxUs = 0.0;
+    }
+    ++timingSamples;
+    timingTotalUs += elapsedUs;
+    if (elapsedUs > timingMaxUs)
+        timingMaxUs = elapsedUs;
+    bool const changed = newContext || memcmp(current.mask, evaluated, catalogCount) != 0;
+    memcpy(current.mask, evaluated, sizeof(current.mask));
+    current.frame = frame;
+    current.match_id = match;
+    current.house = house->ArrayIndex;
+    current.catalog_count = catalogCount;
+    current.catalog_stamp = g_catStamp;
+    ++current.generation;
+    current.state = 1;
+    lastHouse = house;
+    lastSignature = signature;
+    if (changed || frame - lastTimingFrame >= 300) {
+        lastTimingFrame = frame;
+        LogFmt("obs-build: frame=%ld match=%ld house=%ld gen=%ld catalog=%ld buildable=%ld scan_us=%.1f mean_us=%.1f max_us=%.1f scans=%ld",
+               frame, match, current.house, current.generation, catalogCount, buildable, elapsedUs,
+               timingTotalUs / timingSamples, timingMaxUs, timingSamples);
+    }
+}
+
+// Placement queries follow actual products in the local building and defense factories.
+// Search near owned buildings first, then advance through the map while a product is ready.
+struct PlacementRegion
+{
+    int left, top, width, height;
+};
+
+struct PlacementSearch
+{
+    BuildingTypeClass const* type;
+    ObsPlacementType result;
+    ObsPlacementMask fullMask;
+    unsigned long readyProductId;
+    PlacementRegion region;
+    int nextAnchor, nextLocalCell, nextMapCell, nextReplacement;
+    bool finished, capacityLimited;
+    unsigned char visited[kObsCellLegalityBytes];
+
+    void Restart()
+    {
+        region = {};
+        nextAnchor = nextLocalCell = nextMapCell = 0;
+        finished = false;
+        capacityLimited = false;
+        memset(visited, 0, sizeof(visited));
+    }
+
+    bool Visit(CellStruct cell)
+    {
+        int const index = cell.Y * kObsCellLegalitySide + cell.X;
+        unsigned char const mask = static_cast<unsigned char>(1u << (index & 7));
+        bool const isNew = !(visited[index >> 3] & mask);
+        visited[index >> 3] |= mask;
+        return isNew;
+    }
+};
+
+static bool PlacementAnchor(BuildingClass const* building, HouseClass const* house)
+{
+    return building && building->Owner == house && building->Type
+        && building->IsAlive && !building->InLimbo && building->IsOnMap;
+}
+
+static bool IsBuildingUpgrade(BuildingTypeClass const& type)
+{
+    return type.PowersUpBuilding[0] != '\0';
+}
+
+static bool CanInstallBuildingUpgrade(BuildingClass* host, BuildingTypeClass const& upgrade,
+                                      HouseClass const& owner)
+{
+    // BuildingClass::CanUpgrade in gamemd 1.001. It checks owner, type and remaining slots.
+    using CanUpgrade = bool(__thiscall*)(BuildingClass*, BuildingTypeClass const*, HouseClass const*);
+    return reinterpret_cast<CanUpgrade>(0x452670u)(host, &upgrade, &owner);
+}
+
+static BuildingClass* UpgradeHostAt(CellStruct cell, MapClass const& map, HouseClass const& owner)
+{
+    if (!map.CoordinatesLegal(cell))
+        return nullptr;
+    auto const* mapCell = map.TryGetCellAt(cell);
+    // Matches the cell object selection in the engine's upgrade Unlimbo path (0x44087F).
+    auto* object = mapCell ? mapCell->GetSomeObject(CoordStruct{}, false) : nullptr;
+    if (!object || object->WhatAmI() != AbstractType::Building)
+        return nullptr;
+    auto* host = static_cast<BuildingClass*>(object);
+    return PlacementAnchor(host, &owner) ? host : nullptr;
+}
+
+static int InstalledUpgradeCount(BuildingClass const& host, BuildingTypeClass const& upgrade)
+{
+    int count = 0;
+    for (auto const* installed : host.Upgrades)
+        count += installed == &upgrade;
+    return count;
+}
+
+static FactoryClass* ReacquirePlacementFactory(HouseClass const& owner, uintptr_t address,
+                                               unsigned long uniqueId)
+{
+    auto matches = [=](FactoryClass const* candidate) {
+        return candidate && reinterpret_cast<uintptr_t>(candidate) == address && candidate->UniqueID == uniqueId;
+    };
+    if (matches(owner.Primary_ForBuildings))
+        return owner.Primary_ForBuildings;
+    if (matches(owner.Primary_ForDefenses))
+        return owner.Primary_ForDefenses;
+    for (auto const* building : owner.Buildings) {
+        if (building && building->Owner == &owner && matches(building->Factory))
+            return building->Factory;
+    }
+    return nullptr;
+}
+
+static void RefreshUpgradePlacement(PlacementSearch& search, HouseClass const& owner,
+                                    MapClass const& map, long frame, bool ready)
+{
+    ObsPlacementType sample{};
+    sample.ini_id = search.result.ini_id;
+    sample.type_hash = search.result.type_hash;
+    sample.frame = frame;
+    sample.flags = kObsPlacementSampled | kObsPlacementComplete | (ready ? kObsPlacementReady : 0);
+    bool const respectShroud = UsesPlacementShroud();
+    CellStruct aliases[kObsPlacementCellCap]{};
+    int aliasCount = 0;
+    auto append = [&](CellStruct cell) {
+        if (sample.count == kObsPlacementCellCap) {
+            sample.flags &= ~kObsPlacementComplete;
+            return false;
+        }
+        sample.cells[sample.count][0] = cell.X;
+        sample.cells[sample.count][1] = cell.Y;
+        ++sample.count;
+        return true;
+    };
+    for (auto* host : owner.Buildings) {
+        if (!PlacementAnchor(host, &owner) || !CanInstallBuildingUpgrade(host, *search.type, owner))
+            continue;
+        auto const center = CellClass::Coord2Cell(host->GetCoords());
+        auto const origin = CellClass::Coord2Cell(host->Location);
+        if (respectShroud && !PlacementShroudAllows(*host->Type, owner, origin))
+            continue;
+        bool const atCenter = UpgradeHostAt(center, map, owner) == host;
+        bool const distinctOrigin = center.X != origin.X || center.Y != origin.Y;
+        bool const atOrigin = distinctOrigin && UpgradeHostAt(origin, map, owner) == host;
+        if (atCenter || atOrigin) {
+            if (!append(atCenter ? center : origin))
+                break;
+            if (atCenter && atOrigin)
+                aliases[aliasCount++] = origin; // at most one alias per retained canonical cell
+            continue;
+        }
+        // A custom foundation can leave the visual center empty or have another object on it.
+        int const width = std::max<int>(1, host->Type->GetFoundationWidth());
+        int const height = std::max<int>(1, host->Type->GetFoundationHeight(false));
+        int const left = center.X - width / 2, top = center.Y - height / 2;
+        bool found = false;
+        for (int y = 0; y < height && !found; ++y) {
+            for (int x = 0; x < width && !found; ++x) {
+                CellStruct const cell{static_cast<short>(left + x), static_cast<short>(top + y)};
+                if (UpgradeHostAt(cell, map, owner) == host) {
+                    append(cell);
+                    found = true;
+                }
+            }
+        }
+        if (!(sample.flags & kObsPlacementComplete))
+            break;
+    }
+    // Give each eligible host a candidate before publishing extra locations for any host.
+    for (int i = 0; i < aliasCount; ++i) {
+        if (!append(aliases[i]))
+            break;
+    }
+    if (search.result.frame < 0 || (search.result.flags & kObsPlacementReady) != (sample.flags & kObsPlacementReady)
+        || search.result.count != sample.count) {
+        LogFmt("obs-upgrade-placement: frame=%ld type=%s ready=%d hosts=%ld",
+               frame, search.type->ID, ready ? 1 : 0, sample.count);
+    }
+    search.result = sample;
+}
+
+static PlacementRegion NearbyPlacementRegion(BuildingClass const& building,
+                                              BuildingTypeClass const& product,
+                                              LTRBStruct const& bounds)
+{
+    // The observation stores the building's visual center. Subtract half the foundation
+    // just as the rollout's placement candidates do, then allow for the target foundation.
+    CellStruct const center = CellClass::Coord2Cell(building.GetCoords());
+    int const width = std::max<int>(1, building.Type->GetFoundationWidth());
+    int const height = std::max<int>(1, building.Type->GetFoundationHeight(false));
+    int const targetWidth = std::max<int>(1, product.GetFoundationWidth());
+    int const targetHeight = std::max<int>(1, product.GetFoundationHeight(false));
+    int const margin = std::clamp(product.Adjacent, 2, 12) + 1;
+    int const x = center.X - width / 2, y = center.Y - height / 2;
+    int const left = std::max<int>(bounds.Left, x - targetWidth - margin);
+    int const top = std::max<int>(bounds.Top, y - targetHeight - margin);
+    int const right = std::min<int>(bounds.Right, x + width + margin);
+    int const bottom = std::min<int>(bounds.Bottom, y + height + margin);
+    if (right < left || bottom < top)
+        return {};
+    return {left, top, right - left + 1, bottom - top + 1};
+}
+
+static void RefreshPlacementSearch(PlacementSearch& search, HouseClass const& house,
+                                   MapClass const& map, const LTRBStruct& bounds,
+                                   long frame, bool ready, bool anchorsChanged, int workBudget)
+{
+    if (IsBuildingUpgrade(*search.type)) {
+        RefreshUpgradePlacement(search, house, map, frame, ready);
+        return;
+    }
+    constexpr long refreshFrames = 10;
+    constexpr long fullSampleRefreshFrames = 4;
+    constexpr int replacementsPerRefresh = 32;
+    bool const wasReady = (search.result.flags & kObsPlacementReady) != 0;
+    long const previousCount = search.result.count;
+    long const previousFrame = search.result.frame;
+    bool const full = previousCount == kObsPlacementCellCap;
+    long const minRefreshFrames = search.finished || (!ready && full) ? refreshFrames
+        : full ? fullSampleRefreshFrames : 1;
+    if (!anchorsChanged && wasReady == ready && previousFrame >= 0
+        && frame - previousFrame < minRefreshFrames)
+        return;
+    if (anchorsChanged || search.finished || wasReady != ready)
+        search.Restart();
+
+    ObsPlacementType sample{};
+    sample.ini_id = search.result.ini_id;
+    sample.type_hash = search.result.type_hash;
+    sample.frame = frame;
+    bool const respectShroud = UsesPlacementShroud();
+    auto& buildingType = *const_cast<BuildingTypeClass*>(search.type);
+    auto& owner = *const_cast<HouseClass*>(&house);
+    int replacements = 0;
+    auto storeIfLegal = [&](CellStruct cell) {
+        if (!map.CoordinatesLegal(cell) || (respectShroud && !PlacementShroudAllows(buildingType, owner, cell))
+            || !CanPlaceOrdinaryBuilding(buildingType, owner, cell))
+            return;
+        int index;
+        if (sample.count < kObsPlacementCellCap) {
+            index = sample.count++;
+        } else {
+            // Advance the search even when the wire format is full. Rotate part of the
+            // sample at a time so one batch cannot displace every existing candidate.
+            search.capacityLimited = true;
+            index = search.nextReplacement;
+            search.nextReplacement = (index + 1) % kObsPlacementCellCap;
+            ++replacements;
+        }
+        sample.cells[index][0] = cell.X;
+        sample.cells[index][1] = cell.Y;
+    };
+    // Each emitted entry has been checked in this engine frame, including reused locations.
+    for (int i = 0; i < previousCount; ++i) {
+        CellStruct const cell{search.result.cells[i][0], search.result.cells[i][1]};
+        search.Visit(cell);
+        storeIfLegal(cell);
+    }
+
+    int const mapWidth = bounds.Right - bounds.Left + 1;
+    int const mapHeight = bounds.Bottom - bounds.Top + 1;
+    for (int work = static_cast<int>(previousCount); work < workBudget
+         && (ready || sample.count < kObsPlacementCellCap)
+         && replacements < replacementsPerRefresh; ++work) {
+        CellStruct cell{};
+        if (search.nextLocalCell < search.region.width * search.region.height) {
+            int const n = search.nextLocalCell++;
+            cell.X = static_cast<short>(search.region.left + n % search.region.width);
+            cell.Y = static_cast<short>(search.region.top + n / search.region.width);
+        } else if (search.nextAnchor < house.Buildings.Count) {
+            auto const* building = house.Buildings.GetItem(search.nextAnchor++);
+            if (PlacementAnchor(building, &house)) {
+                search.region = NearbyPlacementRegion(*building, *search.type, bounds);
+                search.nextLocalCell = 0;
+            }
+            continue;
+        } else if (ready && search.nextMapCell < mapWidth * mapHeight) {
+            int const n = search.nextMapCell++;
+            cell.X = static_cast<short>(bounds.Left + n % mapWidth);
+            cell.Y = static_cast<short>(bounds.Top + n / mapWidth);
+        } else {
+            search.finished = true;
+            break;
+        }
+        if (search.Visit(cell))
+            storeIfLegal(cell);
+    }
+    bool const complete = search.finished && search.nextMapCell == mapWidth * mapHeight
+        && !search.capacityLimited;
+    sample.flags = kObsPlacementSampled | (ready ? kObsPlacementReady : 0)
+        | (complete ? kObsPlacementComplete : 0);
+    search.result = sample;
+    if (previousFrame < 0 || wasReady != ready || (!previousCount && sample.count)) {
+        LogFmt("obs-placement: frame=%ld type=%s ready=%d cells=%ld complete=%d",
+               frame, search.type->ID, ready ? 1 : 0, sample.count, complete ? 1 : 0);
+    }
+}
+
+static void RefreshPlacementMask(PlacementSearch& search, HouseClass const& house,
+                                 ObsCellLegality const& legal, long frame, unsigned long readyProductId,
+                                 bool anchorsChanged)
+{
+    constexpr long refreshFrames = 10;
+    auto& result = search.fullMask;
+    bool const first = !result.flags || search.readyProductId != readyProductId;
+    if (!first && !anchorsChanged && frame - result.frame < refreshFrames)
+        return;
+    auto const started = QpcNow();
+    result.ini_id = search.result.ini_id;
+    result.type_hash = search.result.type_hash;
+    result.frame = frame;
+    result.flags = kObsPlacementSampled | kObsPlacementReady | kObsPlacementComplete;
+    result.count = 0;
+    memset(result.bitmap, 0, sizeof(result.bitmap));
+    search.readyProductId = readyProductId;
+
+    auto& buildingType = *const_cast<BuildingTypeClass*>(search.type);
+    auto& owner = *const_cast<HouseClass*>(&house);
+    bool const respectShroud = UsesPlacementShroud();
+    long checked = 0;
+    for (long y = 0, index = 0; y < legal.height; ++y) {
+        for (long x = 0; x < legal.width; ++x, ++index) {
+            auto const bit = static_cast<unsigned char>(1u << (index & 7));
+            if (!(legal.mask[index >> 3] & bit))
+                continue;
+            CellStruct const cell{static_cast<short>(legal.origin_x + x),
+                                  static_cast<short>(legal.origin_y + y)};
+            if (respectShroud && !PlacementShroudAllows(buildingType, owner, cell))
+                continue;
+            ++checked;
+            if (CanPlaceOrdinaryBuilding(buildingType, owner, cell)) {
+                result.bitmap[index >> 3] |= bit;
+                ++result.count;
+            }
+        }
+    }
+    double const elapsedUs = QpcUs(started, QpcNow());
+    if (first || anchorsChanged || frame % 120 < refreshFrames || elapsedUs >= 20000.0)
+        LogFmt("obs-placement-mask: frame=%ld type=%s checked=%ld cells=%ld usec=%.0f",
+               frame, buildingType.ID, checked, result.count, elapsedUs);
+}
+
+static void PublishPlacementAvailability(HouseClass const* house)
+{
+    static PlacementSearch searches[kObsPlacementTypeCap]{};
+    static HouseClass const* lastHouse = nullptr;
+    static long lastCatalogStamp = 0;
+    static LTRBStruct lastBounds{};
+    static unsigned lastAnchorSignature = 0;
+    auto& out = g_obs->current_placement;
+    auto& masks = g_obs->current_placement_masks;
+    auto const& legal = g_obs->current_cell_legality;
+    auto const& map = MapClass::Instance;
+    auto const& bounds = map.MapCoordBounds;
+    long const frame = g_obs->frame, match = g_obs->match_id;
+    if (!g_obs->in_match || !house || house->Defeated || !g_obs->map_bounds_valid) {
+        out.state = out.count = 0;
+        masks.state = masks.count = 0;
+        lastHouse = nullptr;
+        return;
+    }
+
+    bool const contextChanged = !out.state || lastHouse != house || out.match_id != match
+        || lastCatalogStamp != g_catStamp || out.house != house->ArrayIndex || frame < out.frame
+        || lastBounds.Left != bounds.Left || lastBounds.Top != bounds.Top
+        || lastBounds.Right != bounds.Right || lastBounds.Bottom != bounds.Bottom;
+    if (!contextChanged && out.frame == frame)
+        return;
+    if (contextChanged) {
+        for (auto& search : searches)
+            search.type = nullptr;
+        lastHouse = house;
+        lastBounds = bounds;
+        lastCatalogStamp = g_catStamp;
+    }
+
+    struct Product { BuildingTypeClass const* type; bool ready; unsigned long readyId; };
+    Product products[kObsPlacementTypeCap]{};
+    int productCount = 0;
+    auto addFactory = [&](FactoryClass const* factory) {
+        auto const* building = FactoryPlacementProduct(factory, house);
+        if (!building || !building->Type)
+            return;
+        bool const ready = factory->GetProgress() >= 54;
+        for (int i = 0; i < productCount; ++i) {
+            if (products[i].type == building->Type) {
+                if (ready && !products[i].ready)
+                    products[i].readyId = building->UniqueID;
+                products[i].ready |= ready;
+                return;
+            }
+        }
+        if (productCount < kObsPlacementTypeCap)
+            products[productCount++] = {building->Type, ready, ready ? building->UniqueID : 0};
+    };
+
+    addFactory(house->Primary_ForBuildings);
+    addFactory(house->Primary_ForDefenses);
+    unsigned anchorSignature = 2166136261u;
+    auto add = [&](unsigned value) { anchorSignature = (anchorSignature ^ value) * 16777619u; };
+    for (auto const* building : house->Buildings) {
+        if (building && building->Owner == house)
+            addFactory(building->Factory);
+        if (PlacementAnchor(building, house)) {
+            add(building->UniqueID);
+            add(static_cast<unsigned>(reinterpret_cast<uintptr_t>(building->Type)));
+            add(static_cast<unsigned>(building->Location.X / 256));
+            add(static_cast<unsigned>(building->Location.Y / 256));
+        }
+    }
+    bool const anchorsChanged = contextChanged || anchorSignature != lastAnchorSignature;
+    lastAnchorSignature = anchorSignature;
+    bool const geometryReady = legal.state == 1 && legal.match_id == match;
+    masks.state = geometryReady ? 1 : 0;
+    masks.frame = frame;
+    masks.match_id = match;
+    masks.house = house->ArrayIndex;
+    masks.count = 0;
+    masks.origin_x = legal.origin_x;
+    masks.origin_y = legal.origin_y;
+    masks.width = legal.width;
+    masks.height = legal.height;
+
+    for (auto& search : searches) {
+        bool active = false;
+        for (int i = 0; i < productCount; ++i)
+            active |= search.type == products[i].type;
+        if (!active)
+            search.type = nullptr;
+    }
+    for (int i = 0; i < productCount; ++i) {
+        auto const& product = products[i];
+        PlacementSearch* search = nullptr;
+        PlacementSearch* empty = nullptr;
+        for (auto& slot : searches) {
+            if (slot.type == product.type)
+                search = &slot;
+            else if (!slot.type && !empty)
+                empty = &slot;
+        }
+        if (!search) {
+            search = empty; // products contains at most as many distinct types as searches
+            search->type = product.type;
+            search->result = {};
+            search->result.ini_id = product.type->ArrayIndex;
+            search->result.type_hash = static_cast<long>(Fnv1a(product.type->Name));
+            search->result.frame = -1;
+            search->fullMask.flags = 0;
+            search->nextReplacement = 0;
+            search->Restart();
+        }
+        // Bound total work in every simulation frame, even with multiple active factories.
+        int const budget = std::min(512, 2048 / productCount);
+        RefreshPlacementSearch(*search, *house, map, bounds, frame, product.ready, anchorsChanged, budget);
+        out.types[i] = search->result;
+        if (geometryReady && product.ready && !IsBuildingUpgrade(*product.type)) {
+            RefreshPlacementMask(*search, *house, legal, frame, product.readyId, anchorsChanged);
+            masks.types[masks.count++] = search->fullMask;
+        } else {
+            search->fullMask.flags = 0;
+        }
+    }
+    out.frame = frame;
+    out.match_id = match;
+    out.house = house->ArrayIndex;
+    out.count = productCount;
+    out.state = 1;
+}
+
+static bool NativeScreenSelectionAvailable()
+{
+    return TacticalClass::Instance && !g_headless && !g_skipRender && !g_noWindow;
+}
+
+static bool NativeControlGroupsAvailable()
+{
+    return SessionClass::Instance.GameMode == GameMode::Skirmish;
+}
+
+static bool IsNativeMobileType(AbstractType kind)
+{
+    return kind == AbstractType::Unit || kind == AbstractType::Infantry || kind == AbstractType::Aircraft;
 }
 
 static void BuildReset(char const* why)
@@ -3150,6 +4281,7 @@ static void BeginMatch(char const* why)
     g_ctrl->matchId = (long)(m & 0x7FFFFFFF);
     g_ctrl->seed = Game::Seed;
     g_ctrl->startFrame = frame;
+    ResetCommandPlans(g_ctrl->matchId);
     g_ctrl->inMatch = 1;
     // 新局开始：命令环与幂等环清零（共享内存跨进程存活，旧命令绝不能在新局里重放）
     g_ctrl->cmd_write = 0;
@@ -3178,6 +4310,12 @@ static void BeginMatch(char const* why)
            g_matchBegin, why, frame, g_ctrl->matchId, g_ctrl->seed,
            sc ? sc->FileName : "", sc ? sc->UniqueID : 0,
            sc ? sc->Width : 0, sc ? sc->Height : 0, HouseClass::Array.Count);
+    if (SessionClass::IsSkirmish()) {
+        static_assert(offsetof(SessionClass, Config) == 0x18);
+        static_assert(offsetof(GameModeOptionsClass, SWAllowed) == 0x13);
+        LogFmt("match: skirmish options SWAllowed=%d",
+               static_cast<int>(SessionClass::Instance.Config.SWAllowed));
+    }
     FlushLog();
 }
 
@@ -3269,9 +4407,290 @@ static void FrameBehavior()
     }
 }
 
+static bool IsPrimaryProductionBuilding(const BuildingClass* building)
+{
+    if (building->IsPrimaryFactory)
+        return true;
+    const HouseClass* const owner = building->Owner;
+    const FactoryClass* const factory = building->Factory;
+    return owner && factory
+        && (owner->Primary_ForBuildings == factory || owner->Primary_ForDefenses == factory
+            || owner->Primary_ForInfantry == factory || owner->Primary_ForVehicles == factory
+            || owner->Primary_ForAircraft == factory || owner->Primary_ForShips == factory);
+}
+
+static bool IsBuildingConversionPending(UnitClass const& unit)
+{
+    return unit.Type && unit.Type->DeploysInto
+        && (unit.IsDeploying || unit.Deploying
+            || unit.CurrentMission == Mission::Unload || unit.QueuedMission == Mission::Unload);
+}
+
+// Only a move started by a deploy command is part of a building conversion.
+struct BuildingDeployRelocation {
+    long matchId;
+    unsigned long uniqueId;
+    CellStruct cell;
+    long startFrame;
+};
+static std::unordered_map<long, BuildingDeployRelocation> g_buildingDeployRelocations;
+static constexpr long kBuildingDeployRelocationFrames = 225;
+
+static bool HasBuildingDeployRelocation(UnitClass const& unit, long entityId)
+{
+    if (!g_ctrl || g_buildingDeployRelocations.empty())
+        return false;
+    auto const it = g_buildingDeployRelocations.find(entityId);
+    return it != g_buildingDeployRelocations.end() && it->second.matchId == g_ctrl->matchId
+        && it->second.uniqueId == unit.UniqueID;
+}
+
+struct OwnAssetLife {
+    TechnoTypeClass const* type;
+    long typeHash;
+    bool building;
+    bool selling;
+};
+static std::unordered_map<unsigned long, OwnAssetLife> g_observedOwnAssets;
+static std::unordered_set<unsigned long> g_confirmedOwnDeaths;
+static long g_lossCounts[3]{};
+static ObsLossEvent g_lossHistory[kObsLossHistory]{};
+
+static void RecordOwnAssetLoss(unsigned long uid, long typeHash, long kind)
+{
+    const long index = g_lossCounts[0] + g_lossCounts[1] + g_lossCounts[2];
+    const long frame = *reinterpret_cast<volatile long*>(0xA8ED84u);
+    g_lossHistory[index % kObsLossHistory] = {frame, (long)uid, typeHash, kind};
+    ++g_lossCounts[kind - 1];
+}
+
+static void ObserveOwnAssetLife(TechnoClass& entity, HouseClass const* own, HouseClass const* player)
+{
+    const AbstractType kind = entity.WhatAmI();
+    if (kind != AbstractType::Building && kind != AbstractType::Unit)
+        return;
+    const unsigned long uid = entity.UniqueID;
+    if (g_confirmedOwnDeaths.find(uid) != g_confirmedOwnDeaths.end())
+        return;
+    auto it = g_observedOwnAssets.find(uid);
+    if (own != player && it == g_observedOwnAssets.end())
+        return;
+    auto* const type = static_cast<TechnoTypeClass const*>(entity.GetType());
+    const bool alive = entity.IsAlive && entity.Health > 0;
+    const bool selling = kind == AbstractType::Building && entity.GetCurrentMission() == Mission::Selling;
+    if (it != g_observedOwnAssets.end()) {
+        const OwnAssetLife prior = it->second;
+        if (type != prior.type || own != player || !alive) {
+            if (type == prior.type && own && own != player && prior.building)
+                RecordOwnAssetLoss(uid, prior.typeHash, 3);
+            else if (type == prior.type && own == player && !alive && !prior.selling && !selling) {
+                g_confirmedOwnDeaths.insert(uid);
+                RecordOwnAssetLoss(uid, prior.typeHash, prior.building ? 2 : 1);
+            }
+            g_observedOwnAssets.erase(it);
+        } else {
+            it->second.selling = selling;
+            return;
+        }
+    }
+    // Undelivered factory objects are in limbo too; they have never been controlled.
+    // After registering a live local asset, its subsequent dead state is valid even in limbo.
+    if (own == player && type && uid > 0 && alive && !entity.InLimbo
+        && (kind == AbstractType::Building || type->ResourceGatherer || static_cast<UnitTypeClass const*>(type)->Harvester)) {
+        g_observedOwnAssets.emplace(uid, OwnAssetLife{type, (long)Fnv1a(type->Name), kind == AbstractType::Building, selling});
+    }
+}
+
+static void ObserveRegisteredDestruction(TechnoClass* victim)
+{
+    if (!g_obs || !g_ctrl || !g_ctrl->inMatch || !g_obs->losses_state || g_obs->losses_match_id != g_ctrl->matchId)
+        return;
+    HouseClass* const me = HouseClass::CurrentPlayer;
+    if (!victim || !me)
+        return;
+    HouseClass* const owner = victim->Owner;
+    if (owner != me) {
+        // A captured building can be destroyed before the next observation.
+        // Compare its known previous ownership while the native pointer is valid.
+        ObserveOwnAssetLife(*victim, owner, me);
+        return;
+    }
+    const AbstractType kind = victim->WhatAmI();
+    if (kind != AbstractType::Building && kind != AbstractType::Unit)
+        return;
+    const unsigned long uid = victim->UniqueID;
+    if (!uid || g_confirmedOwnDeaths.find(uid) != g_confirmedOwnDeaths.end())
+        return;
+    const auto it = g_observedOwnAssets.find(uid);
+    auto* const type = static_cast<TechnoTypeClass const*>(victim->GetType());
+    if (!type || (it == g_observedOwnAssets.end() && victim->InLimbo)
+        || (kind == AbstractType::Unit && !type->ResourceGatherer && !static_cast<UnitTypeClass const*>(type)->Harvester)
+        || (kind == AbstractType::Building && (victim->GetCurrentMission() == Mission::Selling
+            || (it != g_observedOwnAssets.end() && it->second.selling))))
+        return;
+    g_confirmedOwnDeaths.insert(uid);
+    if (it != g_observedOwnAssets.end())
+        g_observedOwnAssets.erase(it);
+    RecordOwnAssetLoss(uid, (long)Fnv1a(type->Name), kind == AbstractType::Building ? 2 : 1);
+}
+
+#include "campaign_destructions.inc"
+
+static bool ReadNativeCellDestination(AbstractClass const* destination, CellStruct& goal)
+{
+    // Map cells are owned by MapClass::Cells and need not occur in
+    // AbstractClass::Array. Resolve their pointer identity before dereferencing.
+    static std::unordered_map<AbstractClass const*, int> cellIndices;
+    static CellClass** previousItems = nullptr;
+    static int previousCapacity = 0;
+    static long previousMatch = -1;
+    auto const& cells = MapClass::Instance.Cells;
+    long const matchId = g_ctrl ? g_ctrl->matchId : 0;
+    if (previousMatch != matchId || previousItems != cells.Items
+        || previousCapacity != cells.Capacity) {
+        cellIndices.clear();
+        previousMatch = matchId;
+        previousItems = cells.Items;
+        previousCapacity = cells.Capacity;
+        int const count = std::min(cells.Capacity, MapClass::MaxCells);
+        if (cells.Items) {
+            for (int i = 0; i < count; ++i) {
+                if (cells[i])
+                    cellIndices.emplace(cells[i], i);
+            }
+        }
+    }
+    auto const found = cellIndices.find(destination);
+    if (found == cellIndices.end())
+        return false;
+    int const index = found->second;
+    CellStruct const cell{static_cast<short>(index & 511), static_cast<short>(index >> 9)};
+    if (!MapClass::Instance.CoordinatesLegal(cell)
+        || MapClass::Instance.TryGetCellAt(cell) != destination)
+        return false;
+    goal = cell;
+    return true;
+}
+
+static ObsBlock::ObsNativeTarget ReadNativeNavigationTarget(AbstractClass const* target, int entityCount)
+{
+    ObsBlock::ObsNativeTarget result{target ? 3 : 0, -1, -1, 0, 0};
+    if (!target)
+        return result;
+    CellStruct cell{};
+    if (ReadNativeCellDestination(target, cell)) {
+        result = {1, cell.X, cell.Y, 1, 0};
+        return result;
+    }
+    // Pointer identity against this frame's visible entity table requires no
+    // dereference or virtual call on an opaque or stale navigation target.
+    for (int i = 0; i < entityCount; ++i) {
+        auto const& candidate = g_obs->entities[i];
+        if (!candidate.visible || candidate.id <= 0 || EntityPtrFor(candidate.id) != target)
+            continue;
+        cell = CellClass::Coord2Cell(CoordStruct{candidate.x, candidate.y, candidate.z});
+        auto* const checked = MapClass::Instance.TryGetCellAt(cell);
+        bool const fogged = ScenarioClass::Instance && ScenarioClass::Instance->SpecialFlags.FogOfWar
+            && checked && checked->IsFogged();
+        bool const hidden = (g_obsRespectShroud || SessionClass::IsSkirmish())
+            && (!checked || !ObservationCellExplored(checked) || fogged);
+        if (MapClass::Instance.CoordinatesLegal(cell) && checked && !hidden)
+            result = {2, cell.X, cell.Y, 1, candidate.id};
+        break;
+    }
+    return result;
+}
+
+static ObsBlock::ObsNativeTarget ReadPlanningDestination(TargetClass const& target, int entityCount)
+{
+    ObsBlock::ObsNativeTarget opaque{3, -1, -1, 0, 0};
+    if (target.m_RTTI == static_cast<unsigned char>(AbstractType::Cell)) {
+        int const x = target.m_ID % 1000;
+        int const y = target.m_ID / 1000;
+        if (x < 0 || x >= 512 || y < 0 || y >= 512)
+            return opaque;
+        CellStruct const cell{static_cast<short>(x), static_cast<short>(y)};
+        if (MapClass::Instance.CoordinatesLegal(cell) && MapClass::Instance.TryGetCellAt(cell))
+            return {1, x, y, 1, 0};
+        return opaque;
+    }
+    for (int i = 0; i < entityCount; ++i) {
+        auto const& candidate = g_obs->entities[i];
+        if (!candidate.visible || candidate.id <= 0)
+            continue;
+        auto* const object = static_cast<AbstractClass*>(EntityPtrFor(candidate.id));
+        if (!object)
+            continue;
+        TargetClass const checked(object);
+        if (checked.m_ID == target.m_ID && checked.m_RTTI == target.m_RTTI)
+            return ReadNativeNavigationTarget(object, entityCount);
+    }
+    return opaque;
+}
+
+static ObsBlock::ObsNativeTarget ReadPlanningNode(PlanningNodeClass const* node,
+                                                FootClass const& owner, int entityCount)
+{
+    ObsBlock::ObsNativeTarget opaque{3, -1, -1, 0, 0};
+    if (!node || IsBadReadPtr(node, sizeof(*node)))
+        return opaque;
+    auto const& members = node->PlanningMembers;
+    if (members.Count < 0 || members.Capacity < members.Count || members.Count > kObsEntityCap
+        || (members.Count && (!members.Items
+            || IsBadReadPtr(members.Items, members.Count * sizeof(PlanningMemberClass*)))))
+        return opaque;
+    for (int i = 0; i < members.Count; ++i) {
+        auto const* member = members.Items[i];
+        if (!member || IsBadReadPtr(member, sizeof(*member)) || member->Owner != &owner)
+            continue;
+        auto const* event = reinterpret_cast<EventClass const*>(member->Packet);
+        if (!event || IsBadReadPtr(event, sizeof(*event)) || !owner.Owner
+            || event->HouseIndex != owner.Owner->ArrayIndex || event->Type != EventType::MegaMission)
+            return opaque;
+        auto const& order = event->MegaMission;
+        TargetClass const actor(const_cast<FootClass*>(&owner));
+        if (!order.IsPlanningEvent || actor.m_ID != order.Whom.m_ID || actor.m_RTTI != order.Whom.m_RTTI)
+            return opaque;
+        Mission const mission = static_cast<Mission>(order.Mission);
+        // Preserve unsupported orders as opaque tokens so later geometry cannot
+        // skip an attack, guard, or another order that changes route execution.
+        if (mission != Mission::Move && mission != Mission::QMove
+            && mission != Mission::AttackMove && mission != Mission::Patrol)
+            return opaque;
+        return ReadPlanningDestination(order.Destination, entityCount);
+    }
+    return opaque;
+}
+
+static void WritePlanningRoute(ObsBlock::ObsNativeQueue& output, FootClass const& owner,
+                               int entityCount)
+{
+    output.state = output.count = output.token_count = output.truncated = 0;
+    auto const* token = owner.PlanningToken;
+    if (!token) {
+        output.state = 1;
+        return;
+    }
+    if (IsBadReadPtr(token, sizeof(*token)) || token->OwnerUnit != &owner)
+        return;
+    auto const& nodes = token->PlanningNodes;
+    if (nodes.Count < 0 || nodes.Capacity < nodes.Count)
+        return;
+    int const tokenCount = std::min(nodes.Count, 16);
+    if (tokenCount && (!nodes.Items || IsBadReadPtr(nodes.Items, tokenCount * sizeof(PlanningNodeClass*))))
+        return;
+    output.state = 1;
+    output.count = nodes.Count;
+    output.token_count = tokenCount;
+    output.truncated = nodes.Count > tokenCount;
+    for (int i = 0; i < tokenCount; ++i)
+        output.tokens[i] = ReadPlanningNode(nodes.Items[i], owner, entityCount);
+}
+
 void WriteObs()
 {
     FrameBehavior();                         // 先跑与观测无关的每帧行为（Obs=0 时也要跑）
+    EnsureCampaignDestructionStream();
     if (!g_obs) {
         // 主段不可用（Obs=0 只写存活旁路 / 共享内存建立失败）：R2 —— 明确写下"为什么主段没在动"
         LiveTick(false, nullptr);
@@ -3285,6 +4704,14 @@ void WriteObs()
     g_obs->seed = Game::Seed;
     g_obs->in_match = g_ctrl ? g_ctrl->inMatch : 0;
     HouseClass* me = HouseClass::CurrentPlayer;
+    if (g_obs->losses_match_id != g_obs->match_id) {
+        g_observedOwnAssets.clear();
+        g_confirmedOwnDeaths.clear();
+        memset(g_lossCounts, 0, sizeof(g_lossCounts));
+        g_obs->losses_match_id = g_obs->match_id;
+        g_obs->losses_miner = g_obs->losses_building = g_obs->losses_transferred = 0;
+    }
+    g_obs->losses_state = me && g_obs->in_match && g_obs->match_id ? 1 : 0;
     if (me) {
         g_obs->player_index = me->ArrayIndex;
         g_obs->money = me->Balance;
@@ -3296,8 +4723,35 @@ void WriteObs()
         g_obs->owned_aircraft = me->OwnedAircraft;
         g_obs->owned_navy = me->OwnedNavy;
         g_obs->defeated = me->Defeated ? 1 : 0;
+    } else {
+        g_obs->player_index = -1;
     }
     g_obs->houses = HouseClass::Array.Count;
+
+    // Record the difficulty assigned by the engine before the training client
+    // can release the startup hold. Passive map houses are not opponents.
+    static long difficultyLoggedMatch = 0;
+    if (g_obs->in_match && g_obs->match_id > 0 && g_obs->frame > 0 && me
+        && g_obs->match_id != difficultyLoggedMatch
+        && SessionClass::Instance.GameMode == GameMode::Skirmish) {
+        int opponents = 0;
+        int difficulty = -1;
+        for (int i = 0; i < g_obs->houses; ++i) {
+            HouseClass const* house = HouseClass::Array.GetItem(i);
+            if (!house || house == me || !house->Type || house->IsNeutral()
+                || house->IsObserver() || house->IsControlledByHuman())
+                continue;
+            ++opponents;
+            difficulty = static_cast<int>(house->GetAIDifficultyIndex());
+        }
+        if (opponents > 0) {
+            difficultyLoggedMatch = g_obs->match_id;
+            LogFmt("match-ai: id=%lu pid=%lu count=%d difficulty=%d",
+                   static_cast<unsigned long>(difficultyLoggedMatch), GetCurrentProcessId(),
+                   opponents, opponents == 1 ? difficulty : -1);
+            FlushLog();
+        }
+    }
 
     // v11（R13）：断电累计。按“引擎帧”累计，训练侧两次决策各取一次再相减即可，
     // 不再依赖“采样恰好落在断电帧”这种碰运气口径。相等不算断电（和 Phobos 的 !HasPower 同口径）。
@@ -3401,11 +4855,29 @@ void WriteObs()
     g_obs->obs_house_count = hn;
 
     // 实体表：帧边界重建（局身份变化时清空，保证旧 id 失效）
-    if (g_obs->match_id != g_entMatchId) {
+    bool const newMatch = g_obs->match_id != g_entMatchId;
+    if (newMatch) {
         ResetEntityTable();
         g_entMatchId = g_obs->match_id;
+    }
+    // Mods can load or replace a type array independently of the match ID.
+    static void const* lastCatalogArrays[5]{};
+    static int lastCatalogCounts[5]{};
+    void const* const catalogArrays[5] = {
+        BuildingTypeClass::Array.Items, UnitTypeClass::Array.Items, InfantryTypeClass::Array.Items,
+        AircraftTypeClass::Array.Items, SuperWeaponTypeClass::Array.Items,
+    };
+    int const catalogCounts[5] = {
+        BuildingTypeClass::Array.Count, UnitTypeClass::Array.Count, InfantryTypeClass::Array.Count,
+        AircraftTypeClass::Array.Count, SuperWeaponTypeClass::Array.Count,
+    };
+    if (newMatch || memcmp(lastCatalogArrays, catalogArrays, sizeof(catalogArrays)) != 0
+        || memcmp(lastCatalogCounts, catalogCounts, sizeof(catalogCounts)) != 0) {
+        memcpy(lastCatalogArrays, catalogArrays, sizeof(catalogArrays));
+        memcpy(lastCatalogCounts, catalogCounts, sizeof(catalogCounts));
         // 类型目录（catalog）：每局一次，同时把 hash<->名称 写进日志供训练侧对照
         int tn = 0;
+        g_catBuildTypesTruncated = false;
         LogFmt("catalog: begin");
         memset(g_catType, 0, sizeof(g_catType));
         memset(g_catHash, 0, sizeof(g_catHash));
@@ -3414,8 +4886,12 @@ void WriteObs()
         auto addTypes = [&](auto& arr, long kind) {
             for (int i = 0; i < arr.Count; ++i) {
                 auto* pT = arr.GetItem(i);
-                if (!pT || tn >= kObsTypeCap)
+                if (!pT)
                     continue;
+                if (tn >= kObsTypeCap) {
+                    g_catBuildTypesTruncated = true;
+                    break;
+                }
                 ObsTypeEntry& te = g_obs->types[tn];
                 long const h = (long)Fnv1a(pT->Name);
                 te.hash = h;
@@ -3423,7 +4899,7 @@ void WriteObs()
                 te.sight = (long)pT->Sight;
                 te.ammo = (long)pT->Ammo;
                 te.passengers = (long)pT->Passengers;
-                long flags = 0;
+                long flags = EncodeProductionLane(ProductionLaneOf(pT));
                 if (pT->DeploysInto) flags |= kObsTypeFlag_Deployable;
                 if (pT->Passengers > 0) flags |= kObsTypeFlag_Transport;
                 // v13：类型级部署标志与实体 can_deploy 同源。只有 Unit/Infantry 有专用标志；
@@ -3489,14 +4965,45 @@ void WriteObs()
         WriteCatalogFile();
     }
     // 实体表：帧边界重建（只写前 n 条；读侧按 entity_count 截断）
+    g_obs->route_state = 1;
+    g_obs->route_frame = g_obs->frame;
+    g_obs->route_match_id = g_obs->match_id;
+    g_obs->route_count = 0;
+    g_obs->route_capacity = kObsEntityCap;
+    g_obs->nav_queue_state = 1;
+    g_obs->nav_queue_frame = g_obs->frame;
+    g_obs->nav_queue_match_id = g_obs->match_id;
+    g_obs->nav_queue_count = 0;
+    g_obs->nav_queue_capacity = kObsEntityCap;
+    g_obs->planning_route_state = 1;
+    g_obs->planning_route_frame = g_obs->frame;
+    g_obs->planning_route_match_id = g_obs->match_id;
+    g_obs->planning_route_count = 0;
+    g_obs->planning_route_capacity = kObsEntityCap;
+    static std::unordered_set<ObjectClass const*> onScreen;
+    onScreen.clear();
+    bool const publishSelection = me && NativeControlGroupsAvailable();
+    if (publishSelection && NativeScreenSelectionAvailable()) {
+        int const count = std::clamp(TacticalClass::Instance->SelectableCount, 0, 500);
+        for (int i = 0; i < count; ++i)
+            onScreen.insert(Unsorted::TacticalSelectables[i].Object);
+    }
     int n = 0;
     auto& arr = TechnoClass::Array;
-    for (int i = 0; i < arr.Count && n < g_obsMaxEntities; ++i) {
+    for (int i = 0; i < arr.Count; ++i) {
         TechnoClass* pT = arr.GetItem(i);
-        if (!pT || pT->InLimbo)
+        if (!pT)
             continue;
-        // 玩家可见口径：非本机玩家的实体只在"已发现"时上报（隐藏单位、未探明区域不泄露）
-        if (g_obsFilter && pT->Owner != HouseClass::CurrentPlayer && !pT->DiscoveredByCurrentPlayer)
+        HouseClass* const own = pT->Owner;
+        if (g_obs->losses_state)
+            ObserveOwnAssetLife(*pT, own, me);
+        if (n >= g_obsMaxEntities || pT->InLimbo)
+            continue;
+        if (g_obsFilter && own != me && !pT->DiscoveredByCurrentPlayer)
+            continue;
+        CoordStruct crd = pT->GetCoords();
+        if (g_obsRespectShroud && own != me
+            && !ObservationCellExplored(MapClass::Instance.TryGetCellAt(CellClass::Coord2Cell(crd))))
             continue;
         ObsEntity& e = g_obs->entities[n];
         e.id = EntityIdFor(pT);
@@ -3506,14 +5013,14 @@ void WriteObs()
         // 类型标识用类型名哈希（不依赖内部索引表，重开/换版本都稳定可读）
         TechnoTypeClass* const pType = static_cast<TechnoTypeClass*>(pT->GetType());   // 技术单位：类型必为 TechnoTypeClass 派生
         e.type_index = pType ? (long)Fnv1a(pType->Name) : -1;
-        HouseClass* const own = pT->Owner;
         e.house = own ? (long)own->ArrayIndex : -1;
-        CoordStruct crd = pT->GetCoords();
         e.x = crd.X; e.y = crd.Y; e.z = crd.Z;
         e.health = pT->Health;
         e.mission = (long)pT->GetCurrentMission();   // v5：Mission 枚举（原来是 0 占位）
         e.is_building = (pT->WhatAmI() == AbstractType::Building) ? 1 : 0;
-        e.target_id = pT->Target ? EntityIdFor(pT->Target) : 0;
+        // The model does not consume target_id. A stale mission target may be
+        // outside explored cells, so leave this raw diagnostic out of shroud mode.
+        e.target_id = !g_obsRespectShroud && pT->Target ? EntityIdFor(pT->Target) : 0;
         if (e.target_id)
             g_entSeenFrame[e.target_id] = g_obs->frame;
         // ---- v5 追加字段 ----
@@ -3587,6 +5094,44 @@ void WriteObs()
                 cap |= kObsTypeFlag_Engineer;
         }
         if (canDeploy) cap |= kObsTypeFlag_Deployable;
+        if (own && own == me && alive && IsRepairDrone(*pT, pType))
+            cap |= kObsVehicleCanRepair;
+        if (own && own == me && e.whatami == (long)AbstractType::Building) {
+            cap |= kObsEntityRepairKnown;
+            auto const* building = static_cast<BuildingClass*>(pT);
+            if (building->IsBeingRepaired)
+                cap |= kObsEntityRepairActive;
+            if (alive && g_obsRespectShroud && building->Type
+                && building->Type->Factory == AbstractType::AircraftType
+                && ObservationAirfieldAreaObserved(crd))
+                cap |= kObsAirfieldAreaObserved;
+        }
+        if (own && own == me && alive && e.whatami == (long)AbstractType::Aircraft) {
+            auto const* aircraft = static_cast<AircraftClass*>(pT);
+            // Ammo=-1 is unlimited in the engine, and an ammo-less airframe cannot reload.
+            if (aircraft->Type && aircraft->Type->AirportBound && aircraft->Type->Ammo > 0
+                && aircraft->Ammo >= 0 && aircraft->Ammo <= kObsAircraftAmmoMax) {
+                cap |= kObsAircraftKnown | (aircraft->Ammo << kObsAircraftAmmoShift);
+                if (aircraft->IsInAir()) {
+                    cap |= kObsAircraftAirborne;
+                    // The internal IsReturningFromAttackRun can remain set while parked
+                    // and during an outbound Move. Match the destination actually used
+                    // by the flight landing path, or a dedicated Return mission.
+                    if ((aircraft->DockNowHeadingTo && aircraft->Destination == aircraft->DockNowHeadingTo)
+                        || e.mission == (long)Mission::Return)
+                        cap |= kObsAircraftReturning;
+                }
+            }
+        }
+        if (publishSelection && own == me && alive && IsNativeMobileType(pT->WhatAmI())) {
+            cap |= kObsControlSelectionKnown;
+            if (pT->Group >= 0 && pT->Group <= 9)
+                cap |= (pT->Group + 1L) << kObsControlGroupShift;
+            if (pT->IsSelected)
+                cap |= kObsControlSelected;
+            if (onScreen.contains(pT))
+                cap |= kObsControlOnScreen;
+        }
         e.cap_flags = cap;
 
         // v13：部署状态。Infantry 用虚函数 IsDeployed；Unit 用 Deployed/Deploying/Undeploying；
@@ -3599,7 +5144,8 @@ void WriteObs()
         case AbstractType::Unit: {
             UnitClass* const pU = static_cast<UnitClass*>(pT);
             deployed = pU->Deployed ? 1 : 0;
-            deploying = pU->Deploying ? 1 : 0;
+            deploying = pU->Deploying || IsBuildingConversionPending(*pU)
+                || HasBuildingDeployRelocation(*pU, e.id);
             undeploying = pU->Undeploying ? 1 : 0;
             break;
         }
@@ -3612,17 +5158,8 @@ void WriteObs()
         }
         if (pT->WhatAmI() != AbstractType::Building && static_cast<FootClass*>(pT)->IsDeploying)
             deploying = 1;
-        long isPrimary = 0;
-        if (pT->WhatAmI() == AbstractType::Building) {
-            BuildingClass* const pB = reinterpret_cast<BuildingClass*>(pT);
-            HouseClass* const own = pB->Owner;
-            FactoryClass* const f = pB->Factory;
-            if (own && f
-                && (own->Primary_ForBuildings == f || own->Primary_ForDefenses == f
-                    || own->Primary_ForInfantry == f || own->Primary_ForVehicles == f
-                    || own->Primary_ForAircraft == f || own->Primary_ForShips == f))
-                isPrimary = 1;
-        }
+        long const isPrimary = pT->WhatAmI() == AbstractType::Building
+            && IsPrimaryProductionBuilding(static_cast<const BuildingClass*>(pT));
         long deployState = 0;
         if (undeploying)
             deployState = 3;
@@ -3666,10 +5203,103 @@ void WriteObs()
         // v11（R10/R12）：引擎身份代次 + 类型满血量。身份键 = (id, unique_id)。
         e.unique_id = (long)reinterpret_cast<AbstractClass*>(pT)->UniqueID;
         e.max_health = (pType && pType->Strength > 0) ? (long)pType->Strength : -1;
+        // Movement intent is published in the append-only v24 table below.
+        // Keeping it keyed by (id, UniqueID) prevents a reused entity slot from
+        // inheriting a former unit's destination or plugin route.
+        if (e.controllable && !e.is_building && pT->WhatAmI() != AbstractType::Building) {
+            ObsBlock::ObsRouteIntent& intent = g_obs->route_intents[g_obs->route_count];
+            intent.entity_id = e.id;
+            intent.unique_id = e.unique_id;
+            intent.native_goal_kind = 0;
+            intent.native_goal_x = -1;
+            intent.native_goal_y = -1;
+            intent.native_goal_valid = 0;
+            intent.native_goal_target_id = 0;
+            intent.route_count = 0;
+            intent.route_next = 0;
+            for (int j = 0; j < 3; ++j) {
+                intent.route_points[j][0] = -1;
+                intent.route_points[j][1] = -1;
+            }
+            auto* const foot = static_cast<FootClass*>(pT);
+            AbstractClass* const destination = foot->Destination;
+            if (destination) {
+                CellStruct goal{};
+                if (ReadNativeCellDestination(destination, goal)) {
+                    // A controllable unit's ordered cell is its own known intent,
+                    // including when scouting an unexplored or fogged cell. No cell
+                    // contents are exposed here. Object goals remain visibility-gated.
+                    intent.native_goal_kind = 1;
+                    intent.native_goal_x = goal.X;
+                    intent.native_goal_y = goal.Y;
+                    intent.native_goal_valid = 1;
+                } else {
+                    // Resolve object identity only after the full visible entity table exists.
+                    intent.native_goal_kind = 3;
+                }
+            }
+            long routePoints[3][2]{};
+            long routeCount = 0;
+            long routeNext = 0;
+            if (ReadPluginRoute(e.id, static_cast<unsigned int>(e.unique_id),
+                                routePoints, routeCount, routeNext)) {
+                intent.route_count = routeCount;
+                intent.route_next = routeNext;
+                memcpy(intent.route_points, routePoints, sizeof(intent.route_points));
+            }
+            ++g_obs->route_count;
+        }
         ++n;
     }
     g_obs->entity_count = n;
+    if (g_obs->losses_miner != g_lossCounts[0] || g_obs->losses_building != g_lossCounts[1]
+        || g_obs->losses_transferred != g_lossCounts[2]) {
+        g_obs->losses_miner = g_lossCounts[0];
+        g_obs->losses_building = g_lossCounts[1];
+        g_obs->losses_transferred = g_lossCounts[2];
+        memcpy(g_obs->losses, g_lossHistory, sizeof(g_lossHistory));
+    }
+    // At the cap, we cannot prove the absence of a hostile near any airfield.
+    if (n >= g_obsMaxEntities) {
+        for (int i = 0; i < n; ++i)
+            g_obs->entities[i].cap_flags &= ~kObsAirfieldAreaObserved;
+    }
 
+    // Resolve intentions against the completed, visibility-filtered entity table.
+    for (long ri = 0; ri < g_obs->route_count; ++ri) {
+        auto& intent = g_obs->route_intents[ri];
+        auto* const owner = static_cast<FootClass*>(EntityPtrFor(intent.entity_id));
+        if (!owner || owner->UniqueID != static_cast<unsigned int>(intent.unique_id))
+            continue;
+        auto const goal = ReadNativeNavigationTarget(owner->Destination, n);
+        intent.native_goal_kind = goal.kind;
+        intent.native_goal_x = goal.x;
+        intent.native_goal_y = goal.y;
+        intent.native_goal_valid = goal.valid;
+        intent.native_goal_target_id = goal.target_id;
+
+        auto& planning = g_obs->planning_routes[g_obs->planning_route_count++];
+        planning.entity_id = intent.entity_id;
+        planning.unique_id = intent.unique_id;
+        WritePlanningRoute(planning, *owner, n);
+
+        auto& output = g_obs->nav_queues[g_obs->nav_queue_count++];
+        output.entity_id = intent.entity_id;
+        output.unique_id = intent.unique_id;
+        output.state = output.count = output.token_count = output.truncated = 0;
+        auto const& queue = owner->NavQueue;
+        if (queue.Count < 0 || queue.Capacity < queue.Count)
+            continue;
+        int const tokenCount = std::min(queue.Count, 16);
+        if (tokenCount && (!queue.Items || IsBadReadPtr(queue.Items, tokenCount * sizeof(AbstractClass*))))
+            continue;
+        output.state = 1;
+        output.count = queue.Count;
+        output.token_count = tokenCount;
+        output.truncated = queue.Count > tokenCount;
+        for (int i = 0; i < tokenCount; ++i)
+            output.tokens[i] = ReadNativeNavigationTarget(queue.Items[i], n);
+    }
     // v11（R10）：把两帧内没再出现的 id 作废。只在实体表写入后扫（O(g_nextEntityId)），
     // 不会在命令路径上做线性扫描；EntityPtrFor 另有 seen 检查兜底。
     for (long id = 1; id < g_nextEntityId; ++id) {
@@ -3965,6 +5595,18 @@ void WriteObs()
     }
 
     WriteProdSupers();                       // v7：生产队列 + 支援技能（在主 seqlock 窗口内写，读侧一致）
+    PublishBuildAvailability(me);            // v15：本机玩家可建造表随常规观测推送
+    UpdateObsCellLegality(g_obs->current_cell_legality, MapClass::Instance,
+                          g_obs->frame, g_obs->match_id, g_obs->in_match != 0);
+    if (g_obsPlacementCandidates)
+        PublishPlacementAvailability(me);
+    else {
+        g_obs->current_placement = {};
+        g_obs->current_placement_masks.state = g_obs->current_placement_masks.count = 0;
+    }
+    UpdateObsCellPassability(g_obs->current_cell_passability, MapClass::Instance,
+                             g_obs->frame, g_obs->match_id, g_obs->in_match != 0);
+    UpdateObsExploration(*g_obs, MapClass::Instance, me);
     PlaceTick();                             // v8：放置查询增量扫描（每帧一批）
     BuildTick();                             // v9：建造可用性查询增量扫描（每帧一批；需求 R1）
     OreTick();                               // v10：矿格储量增量扫描（需求 R8）
@@ -3981,7 +5623,7 @@ static long g_oreMatch = -1;        // 当前 ore 段对应的 match_id
 static long g_oreIdx   = 0;         // 增量游标（格阵行优先下标）
 static bool g_oreFull  = false;     // 本轮是否已做过全量
 // OrePeriod（v10，R8）：扫完一遍后隔多少帧重扫一遍。矿会被挖走，只靠换局重扫跟不上；
-// 5110 格按 4096 格/帧算只要 2 帧，周期重扫很便宜。0 = 只在换局时扫（旧行为）。
+// 0 = 只在换局时扫。每次完整扫描按 OrePerFrame 分批进行。
 static long g_orePeriod = 300;
 static long g_oreDoneFrame = -1;    // 上一遍扫完时的帧（用于判断是否该重扫）
 static long g_orePass = 0;          // 扫描轮次（写入 ore_reserved0，读侧可据此判新旧）
@@ -3999,69 +5641,69 @@ static void OreTick()
     if (!g_obs)
         return;
     MapClass& map = MapClass::Instance;
-    RectangleStruct const& r = map.MapRect;
-    long const w = r.Width, h = r.Height;
-    long const mid = g_ctrl ? g_ctrl->matchId : 0;
-    long const frame = g_ctrl ? g_ctrl->currentFrame : 0;
+    LTRBStruct const& bounds = map.MapCoordBounds;
+    long const mid = g_obs->match_id;
+    long const frame = g_obs->frame;
+    bool const valid = g_obs->in_match && mid && bounds.Left >= 0 && bounds.Top >= 0
+        && bounds.Right >= bounds.Left && bounds.Bottom >= bounds.Top
+        && bounds.Right < kObsCellLegalitySide && bounds.Bottom < kObsCellLegalitySide;
+    long const x0 = valid ? bounds.Left : 0;
+    long const y0 = valid ? bounds.Top : 0;
+    long const w = valid ? bounds.Right - bounds.Left + 1 : 0;
+    long const h = valid ? bounds.Bottom - bounds.Top + 1 : 0;
+    long const cells = w * h;
+    long const total = cells < kObsOreMax ? cells : kObsOreMax;
 
-    // 地图/局变化 ⇒ 重新开始全量扫
-    if (mid != g_oreMatch || w != g_obs->ore_width || h != g_obs->ore_height) {
+    bool const newGrid = mid != g_oreMatch || w != g_obs->ore_width || h != g_obs->ore_height
+        || x0 != g_obs->ore_origin_x || y0 != g_obs->ore_origin_y;
+    bool const rescan = g_oreFull && g_orePeriod > 0 && g_oreDoneFrame >= 0
+        && (frame - g_oreDoneFrame) >= g_orePeriod;
+    if (!newGrid && (!total || (g_oreFull && !rescan)))
+        return;
+
+    g_obs->ore_seq += 1;   // 地图头、格阵和完成标志统一在独立 seqlock 内发布。
+    if (newGrid) {
         g_oreMatch = mid;
-        g_oreIdx = 0;
-        g_oreFull = false;
+        g_orePass = 0;
         g_obs->ore_width = w;
         g_obs->ore_height = h;
-        g_obs->ore_origin_x = r.X;
-        g_obs->ore_origin_y = r.Y;
-        long const cells = (w > 0 && h > 0) ? w * h : 0;
-        g_obs->ore_cells = (cells > kObsOreMax) ? kObsOreMax : cells;
-        g_obs->ore_truncated = (cells > kObsOreMax) ? 1 : 0;
+        g_obs->ore_origin_x = x0;
+        g_obs->ore_origin_y = y0;
+        g_obs->ore_cells = total;
+        g_obs->ore_truncated = cells > total ? 1 : 0;
         g_obs->ore_match_id = mid;
-        g_obs->ore_total = 0;
-        g_obs->ore_riched = 0;
-        LogFmt("ore: new scan %ldx%ld cells=%ld match=%ld truncated=%ld",
-               w, h, g_obs->ore_cells, mid, g_obs->ore_truncated);
-    }
-
-    // v10（R8）：周期重扫 —— 矿会被挖走，只靠换局重扫跟不上。扫完一遍后隔 OrePeriod 帧再来一遍。
-    if (g_oreFull && g_orePeriod > 0 && g_oreDoneFrame >= 0
-        && (frame - g_oreDoneFrame) >= g_orePeriod) {
-        g_oreIdx = 0;
-        g_oreFull = false;
-        g_oreDoneFrame = -1;
-        g_obs->ore_total = 0;      // 新一轮重新累计（否则会一直加上去）
-        g_obs->ore_riched = 0;
+        g_obs->ore_reserved[0] = 0;
+        g_obs->ore_reserved[1] = -1;
+        memset(g_obs->ore_cell_value, 0, total * sizeof(g_obs->ore_cell_value[0]));
+        LogFmt("ore: new scan origin=(%ld,%ld) %ldx%ld cells=%ld match=%ld truncated=%ld",
+               x0, y0, w, h, total, mid, g_obs->ore_truncated);
+    } else if (rescan) {
         LogFmt("ore: periodic rescan (every %ld frames, pass=%ld)", g_orePeriod, g_orePass + 1);
     }
 
-    long const total = g_obs->ore_cells;
-    if (total <= 0)
-        return;
+    if (newGrid || rescan) {
+        g_oreIdx = 0;
+        g_oreFull = false;
+        g_oreDoneFrame = -1;
+        g_obs->ore_frame = -1;
+        // 周期重扫从较晚帧开始。保留上次完成帧，读侧可用帧号不同识别部分扫描。
+        g_obs->ore_total = 0;
+        g_obs->ore_riched = 0;
+    }
 
-    // 增量：每帧评估 g_orePerFrame 格（全量那一轮同样分批，避免单帧卡顿）
-    long const batch = g_orePerFrame;
-    long const from = g_oreIdx;
-    long const to = (from + batch < total) ? (from + batch) : total;
-    if (from >= total) {
-        // 已扫完：之后只在换局时重扫（矿会被挖走，但那是低频变化；
-        // 需要实时矿量时训练侧可按周期重发 canplace 式的查询，见文档）
-        if (!g_oreFull) {
-            g_oreFull = true;
-            LogFmt("ore: scan done cells=%ld riched=%ld total_value=%ld took_frame=%ld",
-                   total, g_obs->ore_riched, g_obs->ore_total, frame);
-        }
+    if (!total) {
+        g_obs->ore_seq += 1;
         return;
     }
 
-    g_obs->ore_seq += 1;                 // 变奇：写入中
+    long const from = g_oreIdx;
+    long const to = (from + g_orePerFrame < total) ? from + g_orePerFrame : total;
     long riched = 0, totalVal = 0;
     for (long i = from; i < to; ++i) {
-        long const x = r.X + (i % w);
-        long const y = r.Y + (i / w);
-        CellStruct cs{ (short)x, (short)y };
-        CellClass* const pC = map.GetCellAt(cs);
+        CellStruct const cell{static_cast<short>(x0 + i % w), static_cast<short>(y0 + i / w)};
+        CellClass const* const pC = map.CoordinatesLegal(cell) ? map.TryGetCellAt(cell) : nullptr;
         int val = 0;
-        if (pC) {
+        if (pC && (!g_obsRespectShroud || ObservationCellExplored(pC))) {
             int const tib = reinterpret_cast<int(__thiscall*)(void const*)>(0x485010u)(pC);
             if (tib >= 0) {
                 val = reinterpret_cast<int(__thiscall*)(void const*)>(0x485020u)(pC);
@@ -4075,19 +5717,17 @@ static void OreTick()
     g_obs->ore_riched += riched;
     g_obs->ore_total += totalVal;
     g_obs->ore_frame = frame;
-    g_obs->ore_seq += 1;                 // 变偶：可读
     g_oreIdx = to;
-    if (!g_oreFull && g_oreIdx >= total) {
+    if (g_oreIdx == total) {
         g_oreFull = true;
         g_oreDoneFrame = frame;
         ++g_orePass;
-        // 用预留字段暴露轮次与完成帧（不改布局）：reserved0 = pass，reserved1 = done_frame。
-        // 读侧可比对 pass 判断是不是新的一轮；pass 变大而 ore_total 还是 0 说明新轮刚开始。
         g_obs->ore_reserved[0] = g_orePass;
         g_obs->ore_reserved[1] = g_oreDoneFrame;
         LogFmt("ore: scan done pass=%ld cells=%ld riched=%ld total_value=%ld",
                g_orePass, total, g_obs->ore_riched, g_obs->ore_total);
     }
+    g_obs->ore_seq += 1;   // 变偶：可读。
 }
 // ---- 类型查找（按名称 hash，覆盖建筑/载具/步兵/空军）----------------------------------
 // 由侧栏 cameo 的 (ItemType, ItemIndex) 反查类型对象。
@@ -4222,6 +5862,34 @@ bool StillInGame(TechnoClass* p)
     return false;
 }
 
+static bool IsFriendlyTarget(TechnoClass const* actor, TechnoClass const* target)
+{
+    return actor->Owner && target->Owner
+        && (actor->Owner == target->Owner || actor->Owner->IsAlliedWith(target->Owner));
+}
+
+// The command executes at frame start. Publish the conversion in the current
+// entity row before the receipt can be read, even if frame end is still pending.
+static void PublishAcceptedBuildingConversion(UnitClass* unit, long entityId, long uniqueId)
+{
+    if (!g_obs || !g_obs->in_match || g_obs->match_id != g_ctrl->matchId || !StillInGame(unit)
+        || (long)unit->UniqueID != uniqueId || !unit->IsAlive || unit->InLimbo
+        || unit->Health <= 0 || unit->Undeploying || !(IsBuildingConversionPending(*unit)
+            || HasBuildingDeployRelocation(*unit, entityId)))
+        return;
+    for (long i = 0; i < g_obs->entity_count; ++i) {
+        auto& entity = g_obs->entities[i];
+        if (entity.id == entityId && entity.unique_id == uniqueId && entity.deploy_kind == 1) {
+            if (entity.deploy_state != 1) {
+                ++g_obs->seq;
+                entity.deploy_state = 1;
+                ++g_obs->seq;
+            }
+            return;
+        }
+    }
+}
+
 // ---- 命令状态码 / 错误文本 / 幂等环（ctrl v3）------------------------------------------
 // 对外统一口径：1 = 接受，负值 = 错误码。内部历史 err 编码 → 对外 status 的映射集中在这里。
 static long StatusFromErr(long err)
@@ -4240,7 +5908,7 @@ static long StatusFromErr(long err)
     case 10: return -24;  // 排产被拒（资金/前置/上限）
     case 11: return -25;  // 工厂对象分配失败
     case 12: return -26;  // 没有等待落地的建筑
-    case 13: return -27;  // 目标附近找不到可落地格
+    case 13: return -27;  // 请求格未能落地
     case 14: return -29;  // 放置查询被配置关闭（PlaceScan=0）
     case 15: return -28;  // 类型不是建筑（放置判定只对建筑有意义）
     case 16: return -30;  // 放置扫描启动失败（地图尺寸/共享内存）
@@ -4252,6 +5920,7 @@ static long StatusFromErr(long err)
     case 22: return -37;  // 超武未充能/被挂起（swfire）
     case 23: return -38;  // 非本机玩家房不允许开火（swfire）
     case 25: return -40;  // 命令执行者非己方单位（2026-12-01：修复幽灵 actor）
+    case 26: return -41;  // 建筑地基上仍有未探索格
     default: return -5;
     }
 }
@@ -4273,7 +5942,7 @@ static long FaultFromStatus(long status)
     case -22: return kFault_Request;   // 房不存在
     case -23: return kFault_Engine;    // 没有能生产该类型的建筑
     case -24: return kFault_Engine;    // 排产被拒（资金/前置/上限）
-    case -25: return kFault_Engine;    // 工厂对象分配失败
+    case -25: return kFault_Engine;    // 引擎未接受生产请求
     case -26: return kFault_Engine;    // 没有等待落地的建筑
     case -27: return kFault_Engine;    // 目标附近找不到可落地格
     case -28: return kFault_Request;   // 类型不是建筑（模型给错了类型）
@@ -4288,6 +5957,7 @@ static long FaultFromStatus(long status)
     case -37: return kFault_Engine;    // 超武未充能/被挂起/引擎拒绝
     case -38: return kFault_Request;   // 非本机玩家房不允许开火（模型给错了房号）
     case -40: return kFault_Request;   // 命令目标非己方单位（模型选错了 actor）
+    case -41: return kFault_Request;   // 建筑地基上仍有未探索格
     default:  return kFault_Engine;
     }
 }
@@ -4332,7 +6002,7 @@ static char const* ErrorText(long status)
     case -22: return "house not found";
     case -23: return "no factory building for this type";
     case -24: return "production request rejected";
-    case -25: return "factory allocation failed";
+    case -25: return "engine did not accept the production request";
     case -26: return "no building awaiting placement";
     case -27: return "no valid cell near target";
     case -28: return "type is not a building";
@@ -4347,6 +6017,7 @@ static char const* ErrorText(long status)
     case -37: return "superweapon not charged or suspended";
     case -38: return "foreign house cannot fire superweapon";
     case -40: return "command target is not an owned unit";
+    case -41: return "building foundation contains an unexplored cell";
     default:  return "unknown";
     }
 }
@@ -4360,7 +6031,7 @@ static void SlotSetResult(CtrlSlot& s, long status, long frame,
     s.done_frame = frame;
     s.pre_state = preState;
     s.pre_reason = preReason;
-    s.post_state = postState;          // v5（R11）：非 deploy 恒 -1
+    s.post_state = postState;
     s.post_entity_id = postEntityId;
     s.fault = FaultOf(status, preState);
     lstrcpynA(s.error, ErrorText(status), (int)sizeof(s.error));
@@ -4375,7 +6046,7 @@ static long g_idemFrame[kIdemSize] = {0};
 static long g_idemFault[kIdemSize] = {0};      // v4：重复投递时连归属/前置答案一起回放
 static long g_idemPre[kIdemSize] = {0};
 static long g_idemPreReason[kIdemSize] = {0};
-static long g_idemPost[kIdemSize] = {0};      // v5：deploy 后置状态一起回放
+static long g_idemPost[kIdemSize] = {0};      // 后置状态一起回放
 static long g_idemPostEnt[kIdemSize] = {0};
 static int  g_idemCount = 0;
 static int  g_idemNext = 0;
@@ -4404,99 +6075,98 @@ static void IdemRecord(long lo, long hi, long status, long frame,
 
 static void IdemReset() { g_idemCount = 0; g_idemNext = 0; }
 
-// v5（R11）：deploy 后置状态辅助。
-// 只认“同房 + 同 DeploysInto 类型”的建筑；位置限定在展开前单位格附近 2 格内，
-// 避免把同一张图上早已存在的同名建筑误判成这次 deploy 的产物。
-static int CountDeployedBuildings(HouseClass* pOwner, BuildingTypeClass* pInto)
+// 找可供基地车开过去展开的格；只有真正到达该格才重试原生转换。
+static CellClass* FindDeployRelocation(UnitClass* pU, BuildingTypeClass* pInto, const CellStruct& origin)
 {
-    if (!pOwner || !pInto)
-        return 0;
-    int n = 0;
-    for (int i = 0; i < TechnoClass::Array.Count; ++i) {
-        TechnoClass* p = TechnoClass::Array.GetItem(i);
-        if (!p || p->WhatAmI() != AbstractType::Building || p->Owner != pOwner)
-            continue;
-        if (p->GetTechnoType() == pInto)
-            ++n;
-    }
-    return n;
-}
-
-static TechnoClass* FindDeployedBuilding(HouseClass* pOwner, BuildingTypeClass* pInto, CellStruct const& nearCell)
-{
-    if (!pOwner || !pInto)
-        return nullptr;
-    for (int i = 0; i < TechnoClass::Array.Count; ++i) {
-        TechnoClass* p = TechnoClass::Array.GetItem(i);
-        if (!p || p->WhatAmI() != AbstractType::Building || p->Owner != pOwner)
-            continue;
-        if (p->GetTechnoType() != pInto)
-            continue;
-        CellStruct const c = p->GetMapCoords();
-        int const dx = (int)c.X - (int)nearCell.X;
-        int const dy = (int)c.Y - (int)nearCell.Y;
-        if (dx >= -2 && dx <= 2 && dy >= -2 && dy <= 2)
-            return p;
+    MapClass& map = MapClass::Instance;
+    bool const offset = pInto->GetFoundationWidth() > 2 || pInto->GetFoundationHeight(false) > 2;
+    auto canPlace = [&](CellStruct cell) {
+        if (offset) {
+            --cell.X;
+            --cell.Y;
+        }
+        return map.IsWithinUsableArea(cell, false) && pInto->CanPlaceHere(&cell, pU->Owner);
+    };
+    if (canPlace(origin))
+        return nullptr; // 不是可通过挪车解决的地基拒绝
+    for (int radius = 1; radius <= 6; ++radius) {
+        for (int dy = -radius; dy <= radius; ++dy) {
+            for (int dx = -radius; dx <= radius; ++dx) {
+                if (dx != -radius && dx != radius && dy != -radius && dy != radius)
+                    continue;
+                CellStruct const cell{ (short)(origin.X + dx), (short)(origin.Y + dy) };
+                if (map.IsWithinUsableArea(cell, false) && canPlace(cell)) {
+                    if (CellClass* const pCell = map.TryGetCellAt(cell))
+                        return pCell;
+                }
+            }
+        }
     }
     return nullptr;
 }
 
-// 建筑“部署”= 切换主要建筑。战役里很多建筑运行期没有 FactoryClass（以生产时才懒建），
-// 直接 TogglePrimaryFactory 会失败；这里按 produce 路径补建并登记，之后引擎的 Toggle 才能选主。
-static FactoryClass* EnsureBuildingFactory(BuildingClass* pB)
+static void AdvanceBuildingDeployRelocations()
 {
-    if (!pB)
-        return nullptr;
-    if (pB->Factory)
-        return pB->Factory;
-    if (!pB->Type || pB->Type->Factory == AbstractType::None)
-        return nullptr;
-    void* const mem = reinterpret_cast<void*(__cdecl*)(size_t)>(0x7C8E17u)(0x74u);
-    if (!mem)
-        return nullptr;
-    FactoryClass* const pF = reinterpret_cast<FactoryClass*>(mem);
-    reinterpret_cast<void(__thiscall*)(void*)>(0x4C98B0u)(pF);
-    if (FactoryClass::Array.FindItemIndex(pF) < 0)
-        FactoryClass::Array.AddItem(pF);
-    pF->Owner = pB->Owner;
-    pB->Factory = pF;
-    if (pB->Owner && pB->Owner->FactoryPlants.FindItemIndex(pB) < 0)
-        pB->Owner->FactoryPlants.AddItem(pB);
-    LogFmt("deploy: building factory created %s=%08X owner=%d",
-           pB->Type ? pB->Type->ID : "?", (unsigned)(uintptr_t)pF,
-           pB->Owner ? pB->Owner->ArrayIndex : -1);
-    FlushLog();
-    return pF;
+    if (g_buildingDeployRelocations.empty())
+        return;
+    if (!g_ctrl->inMatch) {
+        g_buildingDeployRelocations.clear();
+        return;
+    }
+    if (PauseRefCount() > 0)
+        return;
+    long const frame = g_ctrl->currentFrame;
+    for (auto it = g_buildingDeployRelocations.begin(); it != g_buildingDeployRelocations.end();) {
+        auto const entityId = it->first;
+        auto const relocation = it->second;
+        auto* const pT = static_cast<TechnoClass*>(EntityPtrFor(entityId));
+        if (relocation.matchId != g_ctrl->matchId || !pT || !StillInGame(pT)
+            || pT->UniqueID != relocation.uniqueId || pT->WhatAmI() != AbstractType::Unit
+            || pT->Owner != HouseClass::CurrentPlayer || !pT->IsAlive || pT->InLimbo || pT->Health <= 0) {
+            it = g_buildingDeployRelocations.erase(it);
+            continue;
+        }
+        auto* const unit = static_cast<UnitClass*>(pT);
+        auto* const target = MapClass::Instance.TryGetCellAt(relocation.cell);
+        auto const cell = unit->GetMapCoords();
+        bool const atTarget = cell.X == relocation.cell.X && cell.Y == relocation.cell.Y;
+        // A player or the engine can change orders outside the model bridge.
+        bool const canceled = !target || !unit->Type || !unit->Type->DeploysInto || unit->Undeploying
+            || (unit->Destination && unit->Destination != target) || (!unit->Destination && !atTarget);
+        bool const expired = frame < relocation.startFrame
+            || frame - relocation.startFrame >= kBuildingDeployRelocationFrames;
+        if (canceled || expired || IsBuildingConversionPending(*unit)) {
+            LogFmt("deploy: unit ent=%ld relocation cleared reason=%s frame=%ld", entityId,
+                   canceled ? "canceled" : expired ? "expired" : "already-converting", frame);
+            FlushLog();
+            it = g_buildingDeployRelocations.erase(it);
+            continue;
+        }
+        if (!atTarget || (unit->Destination && unit->Locomotor && unit->Locomotor->Is_Moving_Now())) {
+            ++it;
+            continue;
+        }
+
+        // Clear first. A failed retry gives control back on the next observation,
+        // and a successful retry may immediately consume the vehicle.
+        it = g_buildingDeployRelocations.erase(it);
+        bool const started = unit->TryToDeploy();
+        if (started)
+            PublishAcceptedBuildingConversion(unit, entityId, (long)relocation.uniqueId);
+        LogFmt("deploy: unit ent=%ld relocation-arrival cell=%d,%d native=%d frame=%ld",
+               entityId, (int)relocation.cell.X, (int)relocation.cell.Y, started ? 1 : 0, frame);
+        FlushLog();
+    }
 }
 
-void ProcessCommands()
+#include "native_selection.inc"
+#include "tank_round_reset.inc"
+
+// Returns false only for a native waypoint awaiting engine confirmation.
+static bool ExecuteCommand(CtrlSlot& s, long opcode, long entId, long p1, long p2)
 {
-    if (!g_ctrl)
-        return;
-    {   // 诊断：首次进入与 cmd_write 变化时记一行（含 inMatch/paused 供排查）
-        static long lastWrite = -1;
-        static bool first = false;
-        if (!first || g_ctrl->cmd_write != lastWrite) {
-            first = true;
-            lastWrite = g_ctrl->cmd_write;
-            LogFmt("cmd: seen write=%ld done=%ld inMatch=%ld paused=%ld steps=%ld",
-                   g_ctrl->cmd_write, g_ctrl->cmd_done, g_ctrl->inMatch, g_ctrl->paused, g_ctrl->steps);
-            FlushLog();
-        }
-    }
-    if (!g_ctrl->inMatch)
-        return;
-    int guard = 0;
-    while (g_ctrl->cmd_done < g_ctrl->cmd_write && guard++ < 32) {
-        long const idx = g_ctrl->cmd_done % 16;
-        long const* lc = g_ctrl->legacy[idx];      // 兼容视图：基本字段的唯一真源
-        CtrlSlot& s = g_ctrl->slots[idx];          // 扩展视图：结果回填 + 幂等键
-        long const opcode = lc[1];
-        LogFmt("cmd: recv opcode=%ld ent=%ld", opcode, (long)lc[2]);
+        LogFmt("cmd: recv opcode=%ld ent=%ld", opcode, entId);
         FlushLog();
-        long const entId  = lc[2];
-        long const p1     = lc[3];
-        long const p2     = lc[4];
         long const frame  = g_ctrl->currentFrame;
         // 幂等：同 req 重复投递时回放上次结果，不重复执行
         // （req_lo/hi=(0,0) = 不做幂等 —— IdemFind(0,0) 恒 -1，训练侧多数命令走这条）
@@ -4506,12 +6176,28 @@ void ProcessCommands()
                           g_idemPre[dup], g_idemPreReason[dup],
                           g_idemPost[dup], g_idemPostEnt[dup]);
             ++g_ctrl->idempotent_hits;
-            g_ctrl->cmd_done++;
-            continue;
+            return true;
         }
         long err = 0;
         long postState = kPost_None;    // v5（R11）：仅 deploy 会改写
         long postEntityId = 0;
+        if (opcode == kTankRoundResetOpcode) {
+            long const status = TankRoundResetCommand(entId, p1, p2);
+            SlotSetResult(s, status, frame);
+            return true;
+        }
+        if (opcode >= 28 && opcode <= 33) {
+            long const status = ApplyNativeSelectionCommand(opcode, entId, p1, p2, postState, postEntityId);
+            if (status == kNativeRoutePending)
+                return false;
+            SlotSetResult(s, status, frame, kPre_None, 0, postState, status == 1 ? postEntityId : 0);
+            IdemRecord(s.req_lo, s.req_hi, s.status, frame, s.fault, s.pre_state, s.pre_reason,
+                       s.post_state, s.post_entity_id);
+            LogFmt("volknet-native-selection-v1: opcode=%ld frame=%ld status=%ld count=%ld",
+                   opcode, frame, status, postEntityId);
+            FlushLog();
+            return true;
+        }
         // canmove（opcode 25）：MapClass::CoordinatesLegal(CellStruct)，与 move 目标格校验同源。
         // 只查询、无副作用；p1/p2 = 目标格 x,y。返回 1 = legal，-4 = target cell invalid。
         // 训练侧用它过滤 move/hunt 候选，而不是拿 MapRect 当世界边界。
@@ -4523,8 +6209,7 @@ void ProcessCommands()
             LogFmt("canmove: x=%ld y=%ld legal=%d", (long)cell.X, (long)cell.Y, legal ? 1 : 0);
             SlotSetResult(s, legal ? 1 : -4, frame);
             IdemRecord(s.req_lo, s.req_hi, s.status, frame, s.fault, s.pre_state, s.pre_reason);
-            g_ctrl->cmd_done++;
-            continue;
+            return true;
         }
 
         // 查询类命令（canplace，opcode 7）：不依赖执行者实体，先处理。
@@ -4560,8 +6245,7 @@ void ProcessCommands()
             g_ctrl->cmd_err = (status < 0) ? status : 0;
             g_ctrl->last_fault = s.fault;
             IdemRecord(s.req_lo, s.req_hi, status, frame, s.fault, s.pre_state, s.pre_reason);
-            g_ctrl->cmd_done++;
-            continue;
+            return true;
         }
         // 查询类命令（canbuild，opcode 8，v9 / 需求 R1）："这个房能不能造这个类型"的**原生三态**。
         // p1 = 类型 hash（0 = 全表异步扫描），p2 = 房号（-1 = 本机玩家）。
@@ -4605,8 +6289,7 @@ void ProcessCommands()
             g_ctrl->cmd_err = (status < 0) ? status : 0;
             g_ctrl->last_fault = s.fault;
             IdemRecord(s.req_lo, s.req_hi, status, frame, s.fault, s.pre_state, s.pre_reason);
-            g_ctrl->cmd_done++;
-            continue;
+            return true;
         }
         // 无执行者实体的命令（produce）：先处理，避免被实体查找拦下
         if (opcode == 5) {
@@ -4755,8 +6438,7 @@ void ProcessCommands()
             g_ctrl->cmd_err = (status < 0) ? status : 0;
             g_ctrl->last_fault = s.fault;
             IdemRecord(s.req_lo, s.req_hi, status, frame, s.fault, s.pre_state, s.pre_reason);
-            g_ctrl->cmd_done++;
-            continue;
+            return true;
         }
         // 无执行者实体的命令（place）：把已生产完成、等待落地的建筑放到地图上
         // entity_id = 房号（-1 = 本机玩家），p1/p2 = 目标格坐标（失败时在附近环形搜索）
@@ -4988,8 +6670,7 @@ void ProcessCommands()
             FlushLog();
             SlotSetResult(s, err == 0 ? 1 : -err, frame);
             IdemRecord(s.req_lo, s.req_hi, s.status, frame, s.fault, s.pre_state, s.pre_reason);
-            g_ctrl->cmd_done++;
-            continue;
+            return true;
         }
 
         // sidebarprobe（opcode 26）：诊断侧栏“等待”用的只读探针。
@@ -5065,8 +6746,7 @@ void ProcessCommands()
                    total, susp, withObj, progressing, cameoTotal, cameoProgress, cameoFactory);
             SlotSetResult(s, 1, frame);
             IdemRecord(s.req_lo, s.req_hi, s.status, frame, s.fault, s.pre_state, s.pre_reason);
-            g_ctrl->cmd_done++;
-            continue;
+            return true;
         }
 
         // arescameo（opcode 27）：只读诊断，报告是否找到 Ares 的 TabCameos 向量。
@@ -5091,8 +6771,7 @@ void ProcessCommands()
             lstrcpynA(s.type_ini_name, dbg2, (int)sizeof(s.type_ini_name));
             SlotSetResult(s, 1, frame);
             IdemRecord(s.req_lo, s.req_hi, s.status, frame, s.fault, s.pre_state, s.pre_reason);
-            g_ctrl->cmd_done++;
-            continue;
+            return true;
         }
 
         // beginprod3（opcode 24）：直接调用引擎的 HouseClass::BeginProduction(0x4FA350)。
@@ -5101,8 +6780,9 @@ void ProcessCommands()
         //   ecx = HouseClass*, 4 个栈参数 (ret 0x10)
         //   a1 = AbstractType (6=Building, 7=BuildingType)
         //   a2 = 类型索引（TechnoTypeClass::GetArrayIndex）
-        //   a3 = 防御线标志（Building 工厂 / Defense 工厂）
-        //   a4 = 队列/附加标志（先传 0）
+        //   a3 = 防御线或海军标志（由该类型对应的原生工厂线路决定）
+        //   a4 = 来自队首的内部开工标志；外部下单传 0，忙碌的单位线才能追加等待队列。
+        // 桥接 entity_id=1 要求仅追加；若工厂状态在观测后变化，不能因此启动或恢复生产。
         // 与 beginprod2 的区别：不创建 FactoryClass、不手工 DemandProduction、不推进度。
         if (opcode == 24) {
             TechnoTypeClass* const pType = FindTypeByHash(p1);
@@ -5121,6 +6801,9 @@ void ProcessCommands()
                 LogFmt("beginprod3: rejected by CanBuild for %s (result=%d)",
                        pType->ID, (int)pOwner->CanBuild(pType, false, true));
                 err = 24;
+            } else if (RequiresAircraftOrderDock(pType) && FreeAircraftOrderDocks(*pOwner) <= 0) {
+                LogFmt("beginprod3: rejected by native aircraft dock capacity for %s", pType->ID);
+                err = 24;
             } else {
                 // 通用：BuildingType / UnitType / InfantryType / AircraftType 都走同一个
                 // HouseClass::BeginProduction 入口；absType 直接用 WhatAmI()。
@@ -5129,25 +6812,46 @@ void ProcessCommands()
                     abs != AbstractType::InfantryType && abs != AbstractType::AircraftType) {
                     err = 5;
                 } else {
-                    bool isDefense = false;
-                    if (abs == AbstractType::BuildingType) {
-                        BuildingTypeClass* const pBldType = static_cast<BuildingTypeClass*>(pType);
-                        isDefense = (pBldType->BuildCat == BuildCat::Combat);
-                    }
+                    auto const lane = ProductionLaneOf(pType);
+                    bool const secondaryLane = lane == ProductionLane::Defense || lane == ProductionLane::Shipyard;
+                    bool const appendOnly = entId == 1;
+                    auto const* factoryBefore = UnitProductionFactory(*pOwner, lane);
+                    auto const* activeBefore = factoryBefore ? factoryBefore->Object : nullptr;
+                    int const queuedBefore = factoryBefore ? factoryBefore->QueuedObjects.Count : 0;
+                    auto const factoryId = factoryBefore ? factoryBefore->UniqueID : 0;
+                    bool const canAppend = activeBefore && activeBefore->Owner == pOwner
+                        && ProductionLaneOf(static_cast<TechnoTypeClass const*>(activeBefore->GetType())) == lane
+                        && !factoryBefore->IsSuspended && !factoryBefore->OnHold
+                        && queuedBefore >= 0 && queuedBefore < UnitProductionQueueCapacity();
                     int const idx = pType->GetArrayIndex();
                     typedef int(__thiscall* BeginProductionFn)(HouseClass*, int, int, int, int);
                     BeginProductionFn const fn = reinterpret_cast<BeginProductionFn>(0x4FA350u);
-                    int const r = fn(pOwner, (int)abs, idx, isDefense ? 1 : 0, 0);
-                    LogFmt("beginprod3: type=%s abs=%d idx=%d defense=%d -> ret=%d",
-                           pType->ID, (int)abs, idx, isDefense ? 1 : 0, r);
-                    err = (r == 0) ? 0 : 25;
+                    int const r = appendOnly && !canAppend ? 3 : fn(pOwner, (int)abs, idx, secondaryLane ? 1 : 0, 0);
+                    auto const* factoryAfter = UnitProductionFactory(*pOwner, lane);
+                    if (r == 0 && activeBefore && factoryAfter && factoryAfter == factoryBefore
+                        && factoryAfter->UniqueID == factoryId && factoryAfter->Object == activeBefore
+                        && factoryAfter->QueuedObjects.Count == queuedBefore + 1
+                        && factoryAfter->QueuedObjects.GetItem(queuedBefore) == pType) {
+                        postState = kPost_ProductionQueued;
+                    }
+                    LogFmt("beginprod3: type=%s abs=%d idx=%d lane=%ld append_only=%d -> ret=%d queued=%d->%d post=%ld",
+                           pType->ID, (int)abs, idx, static_cast<long>(lane), appendOnly ? 1 : 0, r, queuedBefore,
+                           factoryAfter ? factoryAfter->QueuedObjects.Count : 0, postState);
+                    if (r != 0 && abs == AbstractType::BuildingType) {
+                        auto const* factory = lane == ProductionLane::Defense ? pOwner->Primary_ForDefenses : pOwner->Primary_ForBuildings;
+                        if (factory)
+                            LogFmt("beginprod3: rejected frame=%ld factory=%08X object=%08X queued=%d value=%d rate=%d suspended=%d",
+                                   frame, (unsigned)(uintptr_t)factory, (unsigned)(uintptr_t)factory->Object,
+                                   factory->QueuedObjects.Count, factory->Production.Value,
+                                   factory->Production.Rate, (int)factory->IsSuspended);
+                    }
+                    err = r != 0 || (appendOnly && postState != kPost_ProductionQueued) ? 25 : 0;
                 }
             }
             FlushLog();
-            SlotSetResult(s, err == 0 ? 1 : -err, frame);
-            IdemRecord(s.req_lo, s.req_hi, s.status, frame, s.fault, s.pre_state, s.pre_reason);
-            g_ctrl->cmd_done++;
-            continue;
+            SlotSetResult(s, err == 0 ? 1 : -err, frame, kPre_None, 0, postState);
+            IdemRecord(s.req_lo, s.req_hi, s.status, frame, s.fault, s.pre_state, s.pre_reason, s.post_state);
+            return true;
         }
 
 
@@ -5205,8 +6909,7 @@ void ProcessCommands()
             FlushLog();
             SlotSetResult(s, 1, frame);
             IdemRecord(s.req_lo, s.req_hi, s.status, frame, s.fault, s.pre_state, s.pre_reason);
-            g_ctrl->cmd_done++;
-            continue;
+            return true;
         }
         // repaint（opcode 13）：强制侧栏重绘 + 补齐 cameo 按钮。
         // 背景：截图显示侧栏 cameo 格子是**空的**（数据里有 cameo，画面上没有）。
@@ -5223,8 +6926,7 @@ void ProcessCommands()
             FlushLog();
             SlotSetResult(s, 1, frame);
             IdemRecord(s.req_lo, s.req_hi, s.status, frame, s.fault, s.pre_state, s.pre_reason);
-            g_ctrl->cmd_done++;
-            continue;
+            return true;
         }
 
         // clickcameo（opcode 12）：**复现「点侧栏 cameo」**——真正的原版入口。
@@ -5294,8 +6996,7 @@ void ProcessCommands()
             FlushLog();
             SlotSetResult(s, rv ? 1 : -1, frame);
             IdemRecord(s.req_lo, s.req_hi, s.status, frame, s.fault, s.pre_state, s.pre_reason);
-            g_ctrl->cmd_done++;
-            continue;
+            return true;
         }
         // beginprod（opcode 11，v11 / R1 正解）：**走引擎原生侧栏生产路径**。
         // 原版点侧栏 cameo 的本质，就是给 HouseClass 设 Producing*TypeIndex，之后引擎自己的
@@ -5375,15 +7076,14 @@ void ProcessCommands()
             }
             SlotSetResult(s, err == 0 ? 1 : -err, frame);
             IdemRecord(s.req_lo, s.req_hi, s.status, frame, s.fault, s.pre_state, s.pre_reason);
-            g_ctrl->cmd_done++;
-            continue;
+            return true;
         }
         // swfire（opcode 10，v9 / R3 的 support_power）：让某个房开一次支援技能。
         // 参数分工（槽只有 4 个数值位，正好够）：
         //   entity_id = 房号（-1 = 本机玩家）
         //   type_hash = 超武类型名 hash = Fnv1a(SuperWeaponTypeClass::Name)（obs 的 supers[] 里就是它）
         //   p1 / p2   = 目标格 x / y（引擎只收打包格，打包在下面做）
-        // 引擎入口（既有 swtest 已实证可调用）：SuperClass::ClickFire(this, isPlayer, packedCell) @0x6CB920，
+        // 引擎入口：SuperClass::ClickFire(isPlayer, const CellStruct&) @0x6CB920，
         //   packedCell = (Y << 16) | (X & 0xFFFF)（见 Launch 0x6CC390 的 CONCAT22）；内部按 Type+0xB4 的 Action 分派。
         // 拒绝码：3 房不存在、6 该房没有这个超武/未授予、7 未充能或被挂起、9 目标格无效。
         //
@@ -5418,8 +7118,7 @@ void ProcessCommands()
             SlotSetResult(s, st, frame);
             g_ctrl->last_status = st;
             g_ctrl->cmd_err = (st < 0) ? st : 0;
-            g_ctrl->cmd_done++;
-            continue;
+            return true;
         }
         if (opcode == 10 || opcode == 22) {
             bool const twoStage = (opcode == 22);
@@ -5461,8 +7160,6 @@ void ProcessCommands()
                 }
                 CellClass* const pCellSrc = MapClass::Instance.TryGetCellAt(csSrc);
                 CellClass* const pCellDst = MapClass::Instance.TryGetCellAt(csDst);
-                unsigned long const packed =
-                    ((unsigned long)(unsigned short)csDst.Y << 16) | (unsigned long)(unsigned short)csDst.X;
                 if (!pS) {
                     err = 21;               // 该房没有这个超武
                     LogFmt("swfire: house %ld has no super with hash %ld (supers=%d)",
@@ -5511,216 +7208,240 @@ void ProcessCommands()
                         if (!okSphere || !okWarp)
                             err = 22;
                     } else {
-                        LogFmt("swfire: %s house=%ld cell=(%d,%d) packed=0x%08X ready=%d",
+                        LogFmt("swfire: %s house=%ld cell=(%d,%d) ready=%d",
                                pS->Type->Name, (long)pOwner->ArrayIndex, (int)csDst.X, (int)csDst.Y,
-                               (unsigned)packed, pS->IsReady ? 1 : 0);
+                               pS->IsReady ? 1 : 0);
                         FlushLog();
-                        // 与历史 swtest 同源：CanFire(0x6CC360) 复核一次再开火（它直接读 Type/Action/充能）
-                        char const can = reinterpret_cast<char(__thiscall*)(void*)>(0x6CC360u)(pS);
+                        char const can = pS->CanFire();
                         if (!can) {
                             err = 22;
                             LogFmt("swfire: CanFire said no (0x6CC360) -> abort");
                             FlushLog();
                         } else {
-                            int const r = reinterpret_cast<int(__thiscall*)(void*, int, int)>(0x6CB920u)
-                                              (pS, 1, (int)packed);
-                            LogFmt("swfire: ClickFire -> %d (charged now %d)",
-                                   r, pS->IsReady ? 1 : 0);
-                            FlushLog();
-                            s.type_hash = (long)Fnv1a(pS->Type->Name);
+                            auto const* const type = pS->Type;
+                            auto const powerAddress = reinterpret_cast<uintptr_t>(pS);
+                            auto const powerId = pS->UniqueID;
+                            auto const ownerId = pOwner->UniqueID;
+                            bool const wasReady = pS->IsReady;
+                            bool const wasOneTime = pS->IsOneTime;
+                            s.type_hash = (long)Fnv1a(type->Name);
                             s.type_ini_id = -1;
-                            lstrcpynA(s.type_id, pS->Type->Name, (int)sizeof(s.type_id));
-                            lstrcpynA(s.type_ini_name, pS->Type->ID, (int)sizeof(s.type_ini_name));
-                            if (!r) {
+                            lstrcpynA(s.type_id, type->Name, (int)sizeof(s.type_id));
+                            lstrcpynA(s.type_ini_name, type->ID, (int)sizeof(s.type_ini_name));
+                            // Launch reads the cell through this reference in both the stock engine and Ares.
+                            char const r = pS->ClickFire(true, csDst);
+                            auto* const current = HouseClass::CurrentPlayer;
+                            bool const sameOwner = current && current == pOwner && current->UniqueID == ownerId;
+                            auto const* const after = sameOwner
+                                ? FindLiveSupportPower(*current, powerAddress, powerId, type) : nullptr;
+                            // Ares can return zero after launching. An immediate charge transition is direct evidence.
+                            bool const consumed = sameOwner && wasReady && (after
+                                ? !after->IsReady || (wasOneTime && !after->IsPresent) : wasOneTime);
+                            if (consumed)
+                                postState = kPost_PowerChargeConsumed;
+                            else if (!r)
                                 err = 22;
-                                preState = kPre_Yes;
-                            }
+                            LogFmt("swfire: ClickFire -> %d (charged now %d consumed=%d)",
+                                   (int)r, after ? int(after->IsReady) : -1, consumed ? 1 : 0);
+                            FlushLog();
                         }
                     }
                 }
             }
             long const st = StatusFromErr(err);
-            SlotSetResult(s, st, frame, preState, preReason);
+            SlotSetResult(s, st, frame, preState, preReason, postState, postEntityId);
             g_ctrl->last_status = st;
             g_ctrl->cmd_err = (st < 0) ? st : 0;
             g_ctrl->last_fault = s.fault;
-            IdemRecord(s.req_lo, s.req_hi, st, frame, s.fault, s.pre_state, s.pre_reason);
-            g_ctrl->cmd_done++;
-            continue;
+            IdemRecord(s.req_lo, s.req_hi, st, frame, s.fault, s.pre_state, s.pre_reason,
+                       s.post_state, s.post_entity_id);
+            return true;
         }
         if (opcode == 6) {
             HouseClass* pOwner = (entId >= 0 && entId < HouseClass::Array.Count)
                                      ? HouseClass::Array.GetItem((int)entId)
                                      : HouseClass::CurrentPlayer;
+            TechnoTypeClass* const pRequested = s.type_hash ? FindTypeByHash(s.type_hash) : nullptr;
             BuildingClass* pReady = nullptr;
             FactoryClass* pPlaceFactory = nullptr;
-            if (pOwner) {
-                // ① 本房工厂里"正在生产/已就绪"的建筑对象（原版排产后对象即刻创建、处于 limbo）
-                for (auto const& pF : FactoryClass::Array) {
-                    if (!pF || pF->Owner != pOwner || !pF->Object)
-                        continue;
-                    if (pF->Object->WhatAmI() != AbstractType::Building)
-                        continue;
-                    LogFmt("place-scan: factory %08X obj=%s limbo=%d prog=%d",
-                           (unsigned)(uintptr_t)pF, pF->Object->GetType() ? pF->Object->GetType()->Name : "?",
-                           pF->Object->InLimbo ? 1 : 0, pF->GetProgress());
-                    if (!pReady) {
-                        pReady = reinterpret_cast<BuildingClass*>(pF->Object);
-                        pPlaceFactory = pF;
-                    }
+            auto pickFactory = [&](FactoryClass* pFactory) {
+                if (pReady)
+                    return;
+                auto* const pBuilding = FactoryPlacementProduct(pFactory, pOwner);
+                if (!pBuilding || pBuilding->Type != pRequested || pFactory->GetProgress() < 54)
+                    return;
+                pReady = pBuilding;
+                pPlaceFactory = pFactory;
+            };
+            if (pOwner && pRequested && pRequested->WhatAmI() == AbstractType::BuildingType) {
+                // 与 WriteProdSupers 使用同一来源及 54 步完工口径；全局工厂数组不完整。
+                pickFactory(pOwner->Primary_ForBuildings);
+                pickFactory(pOwner->Primary_ForDefenses);
+                for (auto const& pB : pOwner->Buildings) {
+                    if (pB && pB->Owner == pOwner)
+                        pickFactory(pB->Factory);
+                    if (pReady)
+                        break;
                 }
-                // ② 该房建筑表里"尚未真正落地"的建筑
-                if (!pReady) {
-                    for (auto const& pB : pOwner->Buildings) {
-                        if (!pB || !pB->Type)
-                            continue;
-                        if (!pB->ActuallyPlacedOnMap) {
-                            LogFmt("place-scan: house-building %s actuallyPlaced=0 limbo=%d",
-                                   pB->Type->Name, pB->InLimbo ? 1 : 0);
-                            pReady = pB;
-                            break;
-                        }
-                    }
-                }
-                FlushLog();
-            }
-            // 诊断：标记 place 选中的是工厂产物还是房屋表兜底（回执 type_id/type_ini_id）。
-            if (pReady) {
-                s.type_ini_id = pPlaceFactory ? 111 : 222;
-                lstrcpynA(s.type_id, pPlaceFactory ? "PFactory" : "PHouse", (int)sizeof(s.type_id));
             }
             long preState = kPre_None, preReason = 0;
             if (!pOwner) {
                 err = 8;
+            } else if (!pRequested) {
+                err = 7;
+            } else if (pRequested->WhatAmI() != AbstractType::BuildingType) {
+                err = 15;
             } else if (!pReady) {
-                err = 12;                   // 没有等待放置的建筑
+                err = 12;                   // 该房没有此类型的已完工待放建筑
             } else {
-                // v4（R4）：先问引擎"请求的那一格能不能放"（与 place/canplace 同源：CanPlaceHere）。
-                // 答案进 pre_state：谓词说"能"而最终一格都没落地 → fault = 4（训练侧没算准）；
-                // 谓词说"不能"而模型照样下发 → fault = 1（模型选错：它自己的掩码就写着不许）。
-                short const qx = (short)p1, qy = (short)p2;
-                if (pReady->Type) {
-                    CellStruct qcs{ qx, qy };
-                    bool const ok = pReady->Type->CanPlaceHere(&qcs, pOwner);
-                    preState = ok ? kPre_Yes : kPre_No;
-                    preReason = ok ? 1 : 0;
-                    SlotSetType(s, pReady->Type);
+                CellStruct cs{ (short)p1, (short)p2 };
+                auto* const pBuildingType = pReady->Type;
+                SlotSetType(s, pBuildingType);
+                auto const& map = MapClass::Instance;
+                bool const upgrade = IsBuildingUpgrade(*pBuildingType);
+                bool const validCoords = cs.X == p1 && cs.Y == p2;
+                auto* const host = upgrade && validCoords ? UpgradeHostAt(cs, map, *pOwner) : nullptr;
+                bool const onMap = validCoords && map.CoordinatesLegal(cs);
+                bool const blockedByShroud = onMap && UsesPlacementShroud() && (upgrade
+                    ? host && !PlacementShroudAllows(*host->Type, *pOwner, CellClass::Coord2Cell(host->Location))
+                    : !PlacementShroudAllows(*pBuildingType, *pOwner, cs));
+                if (onMap && !upgrade && UsesPlacementShroud()) {
+                    bool const previous = PlacementFoundationExplored(map, cs, pBuildingType->GetFoundationData(true));
+                    if (previous == blockedByShroud)
+                        LogFmt("place-shroud-difference: frame=%ld type=%s cell=(%d,%d) gui=%d footprint=%d",
+                               frame, pBuildingType->ID, (int)cs.X, (int)cs.Y, !blockedByShroud, previous);
                 }
-                int placed = 0;
-                short const bx = qx, by = qy;
-                for (int r = 0; r <= 6 && !placed; ++r) {
-                    for (int dy = -r; dy <= r && !placed; ++dy) {
-                        for (int dx = -r; dx <= r && !placed; ++dx) {
-                            if (r > 0 && (dx < 0 ? -dx : dx) != r && (dy < 0 ? -dy : dy) != r)
-                                continue;
-                            CellStruct cs{ (short)(bx + dx), (short)(by + dy) };
-                            if (pReady->Type && !pReady->Type->CanPlaceHere(&cs, pOwner))
-                                continue;
-                            CoordStruct crd = CellClass::Cell2Coord(cs);
-                            // 直接 Place(false) 在自动路径下不会触发 Unlimbo（trace 显示 limbo 仍为 1），
-                            // 会卡在未落地状态；保留可用的 Unlimbo 路径，动画另想办法。
-                            // trace 显示自动路径的 Unlimbo 会在内部提前走 Place（0x44D690），
-                            // 而手动路径是 BeginMode(0/1) 后才由点击调用 Place（0x449ADA）。
-                            // IsReadyToCommence 的 true/false 都试过，无法改变这个提前分支；
-                            // 下一步改为在 Unlimbo 内部的 0x44D68A 处按调用来源跳过 Place。
-                            g_autoUnlimbo = 1;
-                            bool const unlimboOk = pReady->Unlimbo(crd, static_cast<DirType>(0));
-                            g_autoUnlimbo = 0;
-                            if (unlimboOk) {
-                                placed = 1;
-                                // 实验版：落地后显式重入 Construction，用于观察/验证 buildup；
-                                // 实测仍看不到动画且可能卡在建造中，已撤回。
-                                // pReady->BeginMode(BStateType::Construction);
-                                // 对照 trace 后暂时不手工 BeginMode：正常手动路径里
-                                // BeginMode(0/1) 发生在 Place 之前，而我们的 Unlimbo 内部
-                                // 先调了 Place；下一步应改为“设目标坐标后直接走 Place”，
-                                // 而不是在落地后强行补 Construction，否则会卡在未完工状态。
-                                // 落地后把工厂从"生产中"状态释放：原版会在侧栏流程里做这件事，
-                                // 不做的话完成时会被生产管理逻辑当成未登记产物清掉（钱也会退回来）。
-                                if (pPlaceFactory) {
-                                    // 原版在侧栏放置流程里会把工厂彻底释放；我们直接调 Unlimbo 绕过了那一段。
-                                    // 只把 Object 置空、IsSuspended 留 true（= 完工待放）会让侧栏继续画“等待”。
-                                    pPlaceFactory->Object = nullptr;
-                                    pPlaceFactory->IsSuspended = false;
-                                    pPlaceFactory->IsManual = false;
-                                    pPlaceFactory->OnHold = false;
-                                    pPlaceFactory->Production.Value = 0;
-                                    pPlaceFactory->Production.Rate = 0;
-                                    pPlaceFactory->Production.Step = 1;
-                                    pPlaceFactory->Production.HasChanged = false;
-                                    pPlaceFactory->Production.Timer.Stop();
-                                    // 侧栏视觉清理：按“工厂指针”或“建筑类型”命中 cameo。
-                                    // MO/Ares 下某些 cameo 的 CurrentFactory 为 0，只靠工厂指针会漏。
-                                    SidebarClass* const pSb = &SidebarClass::Instance;
-                                    int cleared = 0;
-                                    for (int t = 0; t < 4; ++t) {
-                                        StripClass& stc = pSb->Tabs[t];
-                                        int const cc = (stc.CameoCount > 0 && stc.CameoCount <= 75)
-                                                           ? stc.CameoCount : 0;
-                                        for (int ci = 0; ci < cc; ++ci) {
-                                            BuildType& bt = stc.Cameos[ci];
-                                            bool clear = (bt.CurrentFactory == pPlaceFactory);
-                                            if (!clear && bt.CurrentFactory) {
-                                                for (auto const& q : FactoryClass::Array) {
-                                                    if (q == bt.CurrentFactory) {
-                                                        clear = (q->Object == nullptr);
-                                                        break;
-                                                    }
-                                                }
-                                            }
-                                            if (!clear && !bt.CurrentFactory && pReady->Type
-                                                && bt.ItemType == AbstractType::BuildingType
-                                                && bt.ItemIndex == pReady->Type->ArrayIndex) {
-                                                clear = true;
-                                            }
-                                            if (clear) {
-                                                bt.CurrentFactory = nullptr;
-                                                bt.Progress.Value = 0;
-                                                bt.Progress.Rate = 0;
-                                                bt.Progress.HasChanged = false;
-                                                bt.Progress.Timer.Stop();
-                                                ++cleared;
-                                            }
-                                        }
-                                        if (cleared)
-                                            stc.NeedsRedraw = true;
-                                    }
-                                    LogFmt("place: factory idle obj=%08X susp=%d val=%d cameo_cleared=%d",
-                                           (unsigned)(uintptr_t)pPlaceFactory->Object,
-                                           (int)pPlaceFactory->IsSuspended,
-                                           (int)pPlaceFactory->Production.Value, cleared);
-                                    // 诊断回执：p1=清理已执行, p2=清理后的 IsSuspended,
-                                    // req_lo=Production.Value, req_hi=cameo 清理条数。
-                                    s.p1 = 1;
-                                    s.p2 = (long)pPlaceFactory->IsSuspended;
-                                    s.req_lo = (long)pPlaceFactory->Production.Value;
-                                    s.req_hi = (long)cleared;
-                                    s.type_ini_id = (long)pPlaceFactory->QueuedObjects.Count;
-                                    s.pre_state = (long)pPlaceFactory->Production.Rate;
-                                    s.pre_reason = (long)pPlaceFactory->Production.Step;
+                bool const legal = onMap && !blockedByShroud && (upgrade
+                    ? host && CanInstallBuildingUpgrade(host, *pBuildingType, *pOwner)
+                    : CanPlaceOrdinaryBuilding(*pBuildingType, *pOwner, cs));
+                preState = legal ? kPre_Yes : kPre_No;
+                preReason = legal ? 1 : 0;
+                if (!legal) {
+                    err = blockedByShroud ? 26 : 13;
+                } else {
+                    auto const productAddress = reinterpret_cast<uintptr_t>(pReady);
+                    auto const productUniqueId = pReady->UniqueID;
+                    auto const factoryAddress = reinterpret_cast<uintptr_t>(pPlaceFactory);
+                    auto const factoryUniqueId = pPlaceFactory->UniqueID;
+                    auto const hostAddress = reinterpret_cast<uintptr_t>(host);
+                    auto const hostUniqueId = host ? host->UniqueID : 0;
+                    int const installedBefore = host ? InstalledUpgradeCount(*host, *pBuildingType) : 0;
+                    CoordStruct const crd = CellClass::Cell2Coord(cs);
+                    // 普通建筑需要保持建造动画顺序。升级分支由引擎更新原建筑并销毁产物。
+                    g_autoUnlimbo = upgrade ? nullptr : pReady;
+                    bool const unlimboOk = pReady->Unlimbo(crd, static_cast<DirType>(0));
+                    g_autoUnlimbo = nullptr;
+                    if (!unlimboOk) {
+                        err = 13;
+                    } else {
+                        if (!upgrade) {
+                            // Unlimbo starts the buildup and queues Construction. On the command's
+                            // frame-tail path the normal mission update can wait until buildup has
+                            // almost finished, then restart it. Promote only that queued mission;
+                            // the engine still runs Mission_Construction and finalizes placement.
+                            // Walls can become overlays inside Unlimbo, so reacquire a live object.
+                            for (auto* live : BuildingClass::Array) {
+                                if (reinterpret_cast<uintptr_t>(live) != productAddress)
+                                    continue;
+                                if (live->UniqueID == productUniqueId && live->Owner == pOwner
+                                    && !live->InLimbo && !live->ActuallyPlacedOnMap
+                                    && live->BState == static_cast<int>(BStateType::Construction)
+                                    && live->CurrentMission == Mission::None
+                                    && live->QueuedMission == Mission::Construction) {
+                                    bool const promoted = live->NextMission();
+                                    LogFmt("place-mission: frame=%ld uid=%lu type=%s promoted=%d", frame,
+                                           (unsigned long)productUniqueId, pBuildingType->ID, promoted);
                                 }
-                                RequestSidebarRepaint();
-                                LogFmt("place: %s -> cell (%d,%d) coords=(%d,%d,%d)",
-                                       pReady->Type ? pReady->Type->Name : "?", (int)cs.X, (int)cs.Y, crd.X, crd.Y, crd.Z);
-                                FlushLog();
+                                break;
                             }
+                        }
+                        pPlaceFactory = ReacquirePlacementFactory(*pOwner, factoryAddress, factoryUniqueId);
+                        if (upgrade) {
+                            for (auto* liveHost : pOwner->Buildings) {
+                                if (reinterpret_cast<uintptr_t>(liveHost) != hostAddress
+                                    || !PlacementAnchor(liveHost, pOwner) || liveHost->UniqueID != hostUniqueId)
+                                    continue;
+                                int const installedAfter = InstalledUpgradeCount(*liveHost, *pBuildingType);
+                                if (installedAfter > installedBefore) {
+                                    postState = kPost_UpgradeAttached;
+                                    postEntityId = EntityIdFor(liveHost);
+                                    LogFmt("place-upgrade: %s host=%s id=%ld cell=(%d,%d) installed=%d->%d",
+                                           pBuildingType->ID, liveHost->Type->ID, postEntityId,
+                                           (int)cs.X, (int)cs.Y, installedBefore, installedAfter);
+                                }
+                                break;
+                            }
+                            if (postState != kPost_UpgradeAttached)
+                                err = 13;
+                        }
+                        bool const sameProduct = pPlaceFactory
+                            && reinterpret_cast<uintptr_t>(pPlaceFactory->Object) == productAddress;
+                        if (pPlaceFactory && (sameProduct || (upgrade && !pPlaceFactory->Object
+                                                             && pPlaceFactory->GetProgress() == 54))) {
+                            pPlaceFactory->CompletedProduction();
+                        }
+                        // The stock placement path releases the house's empty primary factory after
+                        // completing the product. Calling it with a product still attached would cancel it.
+                        auto* const primary = pBuildingType->BuildCat == BuildCat::Combat
+                            ? pOwner->Primary_ForDefenses : pOwner->Primary_ForBuildings;
+                        if (pPlaceFactory && pPlaceFactory == primary && !pPlaceFactory->Object
+                            && pPlaceFactory->QueuedObjects.Count == 0) {
+                            for (auto& tracked : g_ownFactory)
+                                if (tracked == pPlaceFactory)
+                                    tracked = nullptr;
+                            using ReleaseProductionFn = int(__thiscall*)(HouseClass*, AbstractType, int, bool, bool);
+                            auto const release = reinterpret_cast<ReleaseProductionFn>(0x4FAA10u);
+                            int const result = release(pOwner, AbstractType::BuildingType, pBuildingType->ArrayIndex,
+                                                       false, false);
+                            pPlaceFactory = ReacquirePlacementFactory(*pOwner, factoryAddress, factoryUniqueId);
+                            LogFmt("place-release: frame=%ld type=%s ret=%d released=%d", frame,
+                                   pBuildingType->ID, result, pPlaceFactory == nullptr);
+                        }
+                        int cleared = 0;
+                        if (pOwner == HouseClass::CurrentPlayer && (!pPlaceFactory || !pPlaceFactory->Object)) {
+                            SidebarClass* const pSb = &SidebarClass::Instance;
+                            for (int t = 0; t < 4; ++t) {
+                                StripClass& stc = pSb->Tabs[t];
+                                int const cc = (stc.CameoCount > 0 && stc.CameoCount <= 75)
+                                                   ? stc.CameoCount : 0;
+                                for (int ci = 0; ci < cc; ++ci) {
+                                    BuildType& bt = stc.Cameos[ci];
+                                    if (bt.ItemType != AbstractType::BuildingType
+                                        || bt.ItemIndex != pBuildingType->ArrayIndex
+                                        || (bt.CurrentFactory && reinterpret_cast<uintptr_t>(bt.CurrentFactory) != factoryAddress))
+                                        continue;
+                                    bt.CurrentFactory = nullptr;
+                                    bt.Progress.Value = 0;
+                                    bt.Progress.Rate = 0;
+                                    bt.Progress.HasChanged = false;
+                                    bt.Progress.Timer.Stop();
+                                    stc.NeedsRedraw = true;
+                                    ++cleared;
+                                }
+                            }
+                            RequestSidebarRepaint();
+                        }
+                        if (!err) {
+                            LogFmt("place: %s -> cell (%d,%d) factory=%08X cameo_cleared=%d",
+                                   pBuildingType->ID, (int)cs.X, (int)cs.Y,
+                                   (unsigned)factoryAddress, cleared);
                         }
                     }
                 }
-                if (!placed) {
-                    err = 13;               // 目标附近找不到可落地的格子
-                    LogFmt("place-miss: %s around (%d,%d)", pReady->Type ? pReady->Type->Name : "?", (int)bx, (int)by);
-                    FlushLog();
-                }
             }
+            if (err)
+                LogFmt("place-miss: type=%s house=%ld cell=(%ld,%ld) err=%ld",
+                       pRequested ? pRequested->ID : "?", pOwner ? (long)pOwner->ArrayIndex : -1L,
+                       p1, p2, err);
+            FlushLog();
             long const status = StatusFromErr(err);
-            SlotSetResult(s, status, frame, preState, preReason);
+            SlotSetResult(s, status, frame, preState, preReason, postState, postEntityId);
             g_ctrl->last_status = status;
             g_ctrl->cmd_err = (status < 0) ? status : 0;
             g_ctrl->last_fault = s.fault;
-            IdemRecord(s.req_lo, s.req_hi, status, frame, s.fault, s.pre_state, s.pre_reason);
-            g_ctrl->cmd_done++;
-            continue;
+            IdemRecord(s.req_lo, s.req_hi, status, frame, s.fault, s.pre_state, s.pre_reason,
+                       s.post_state, s.post_entity_id);
+            return true;
         }
 
         // 注意：cameoact 是**无执行者实体**的命令（它操作侧栏按钮，不需要单位），
@@ -5801,14 +7522,19 @@ void ProcessCommands()
             FlushLog();
             SlotSetResult(s, err == 0 ? 1 : -err, frame);
             IdemRecord(s.req_lo, s.req_hi, s.status, frame, s.fault, s.pre_state, s.pre_reason);
-            g_ctrl->cmd_done++;
-            continue;
+            return true;
         }
         TechnoClass* pT = reinterpret_cast<TechnoClass*>(EntityPtrFor(entId));
         if (!pT || !StillInGame(pT)) {
             err = 1;                        // 实体不存在/已消失（训练侧应视为命令失败）
         } else if (pT->Owner != HouseClass::CurrentPlayer) {
             err = 25;                       // 实体非己方（2026-12-01：修复幽灵 actor 问题；24 已被排产拒绝占用）
+        } else if (opcode != 4 && pT->WhatAmI() == AbstractType::Unit
+                   && (HasBuildingDeployRelocation(*static_cast<UnitClass*>(pT), entId)
+                       || IsBuildingConversionPending(*static_cast<UnitClass*>(pT)))) {
+            // A command already queued by the policy must not replace the
+            // relocation or interrupt the engine after native conversion starts.
+            err = 4;
         } else {
             switch (opcode) {
             case 1: {                       // move：目标格坐标
@@ -5821,8 +7547,13 @@ void ProcessCommands()
                 break;
             }
             case 2: {                       // attack：目标实体
+                if (IsRepairDrone(*pT, pT->GetTechnoType())) {
+                    err = 4;
+                    break;
+                }
                 TechnoClass* pTarget = reinterpret_cast<TechnoClass*>(EntityPtrFor(p1));
-                if (pTarget && StillInGame(pTarget)) {
+                if (pTarget && StillInGame(pTarget) && pTarget->IsAlive
+                    && !pTarget->InLimbo && pTarget->Health > 0 && !IsFriendlyTarget(pT, pTarget)) {
                     pT->SetTarget(pTarget);
                     pT->QueueMission(Mission::Attack, true);   // true = 立即开始该任务
                     if (!pT->Target) {
@@ -5868,28 +7599,20 @@ void ProcessCommands()
                 if (wt == AbstractType::Building) {
                     BuildingClass* const pB = reinterpret_cast<BuildingClass*>(pT);
                     if (!pB->Type || pB->Type->Factory == AbstractType::None) {
-                        err = 4;            // 不是工厂/主建筑类型的建筑
+                        err = 4;
                         break;
                     }
-                    bool clicked = pT->ClickedEvent(EventType::Deploy);
-                    FactoryClass* const pF = pB->Factory ? pB->Factory : EnsureBuildingFactory(pB);
-                    bool toggled = false;
-                    if (!clicked && pF)
-                        toggled = pB->TogglePrimaryFactory();
-                    if (!toggled && pF) {
-                        // 战役建筑可能刚补建 Factory，Toggle 的内部前置仍不满足；直接走
-                        // HouseClass::SetPrimaryFactory（与 produce 路径同一个原语）。
-                        pB->Owner->SetPrimaryFactory(pF, pB->Type->Factory,
-                                                     pB->Type->Naval, pB->Type->BuildCat);
-                        pB->Owner->Update_FactoriesQueues(pB->Type->Factory,
-                                                          pB->Type->Naval, pB->Type->BuildCat);
-                    } else if (!toggled && !pF) {
-                        err = 4;            // 没有可用的工厂对象
-                        break;
+                    if (IsPrimaryProductionBuilding(pB)) {
+                        postState = kPost_No;
+                        LogFmt("deploy: building ent=%ld already-primary", entId);
+                    } else {
+                        // 玩家操作的原生入口负责选择工厂及其队列。不自行创建或改挂生产队列。
+                        bool const clicked = pB->ClickedEvent(EventType::Deploy);
+                        postState = clicked ? kPost_Pending : kPost_No;
+                        if (!clicked)
+                            err = 4;
+                        LogFmt("deploy: building ent=%ld native-click=%d", entId, clicked ? 1 : 0);
                     }
-                    postState = kPost_Pending;
-                    LogFmt("deploy: building=%d type=%s primary-toggle=%d set-primary=1", (int)pT->GetArrayIndex(),
-                           pB->Type ? pB->Type->ID : "-", toggled ? 1 : 0);
                     FlushLog();
                     break;
                 }
@@ -5897,228 +7620,84 @@ void ProcessCommands()
                     err = 4;
                     break;
                 }
-                UnitClass* const pU = reinterpret_cast<UnitClass*>(pT);
+                UnitClass* const pU = static_cast<UnitClass*>(pT);
+                if (!pU->IsAlive || pU->InLimbo || pU->Health <= 0) {
+                    err = 1;
+                    break;
+                }
                 UnitTypeClass* const pUT = pU->Type;
                 BuildingTypeClass* const pInto = pUT ? pUT->DeploysInto : nullptr;
-                CellStruct const nearCell = pU->GetMapCoords();
-                int const before = CountDeployedBuildings(pU->Owner, pInto);
-                bool const tried = pU->TryToDeploy();
-                // 2026-10-28（MCV 不解包修复，第二轮）：第一轮顺序是
-                // TryToDeploy → ClickedEvent → QueueMission(Unload) → GotoClearSpot，
-                // 实测 QueueMission 挂上 Unload 后 MCV 原地干等（mission_now=16 保持、
-                // 60 秒不解包），且 GotoClearSpot 排在 Unload 之后疑似被任务态否决
-                // （cleared=0）。本轮把顺序对调：**先挪窝、再挂任务** —— GotoClearSpot
-                // 在 Guard 态下执行（不受 Unload 任务态影响），挪到空格后 Unload 的
-                // 放置检查才有机会通过。
-                //   ① GotoClearSpot()：Guard 态下找空格移过去（返回是否找到）；
-                //   ② ClickedEvent(EventType::Deploy)：玩家的对象级部署入口（与步兵/建筑同款）；
-                //   ③ QueueMission(Mission::Unload, true)：Phobos 的 deploy 实现
-                //      （Phobos_src/src/Ext/Unit/Body.cpp:179 对 DeploysInto 单位原样这么下单）。
-                // 2026-10-28（第三轮）：直接函数调用全部被引擎否决（vt314/5A4/mission
-                // 三道前置检查实测全过、placement 深层否决）⇒ 改走**游戏自己的事件队列**：
-                // 多人游戏里玩家的 Deploy 就是 EventClass(EventType::Deploy, Whom=单位)
-                // 入队、Execute_DoList 在游戏逻辑里执行 —— 这条路径带完整上下文。
-                bool const evQueued = [pU]() -> bool {
-                    EventClass ev((int)pU->Owner->ArrayIndex, EventType::Deploy,
-                                  TargetClass(reinterpret_cast<AbstractClass*>(pU)),
-                                  TargetClass());
-                    return EventClass::AddEvent(ev);
-                }();
-                bool const cleared = (!tried && !pU->Deploying) ? pU->GotoClearSpot() : false;
-                // 2026-10-28 · TryToDeploy 拒绝原因取证（第一轮假设 ③ 的证据）：
-                // 反汇编（gamemd_disasm 0x7393C0）里 TryToDeploy 的前置检查依次是
-                //   vt[0x314/4] 的虚函数返回值（=0 拒）、[this+0x5A4] 指针（≠0 拒）、
-                //   mission->[vt+0x10]()（≠0 拒）、Type->DeploysInto（=0 拒）。
-                // 把前两项直接打出来，看拒绝发生在哪一项。
-                bool const vtCheck = [pU]() -> bool {
-                    void** vt = *reinterpret_cast<void***>(reinterpret_cast<void*>(pU));
-                    using Fn = bool(__thiscall*)(void*);
-                    return reinterpret_cast<Fn>(vt[0x314 / 4])(reinterpret_cast<void*>(pU));
-                }();
-                void* const gate5A4 = *reinterpret_cast<void* const*>(
-                    reinterpret_cast<const char*>(pU) + 0x5A4);
-                // TryToDeploy 的第二层检查：mission（[this+0x674]）的 vt[4] 谓词，
-                // 返回非 0 ⇒ 直接拒。把指针与谓词结果打出来。
-                void* missionObj = *reinterpret_cast<void* const*>(
-                    reinterpret_cast<const char*>(pU) + 0x674);
-                bool missionCheck = false;
-                if (missionObj) {
-                    void** vt = *reinterpret_cast<void***>(missionObj);
-                    using Fn = bool(__thiscall*)(void*, void*);
-                    missionCheck = reinterpret_cast<Fn>(vt[4])(missionObj, missionObj);
+                if (!pUT || (!pInto && !pUT->IsSimpleDeployer && !pUT->DeployToFire)) {
+                    err = 4;
+                    break;
                 }
-                LogFmt("deploy: checks unit=%d vt314=%d ptr5A4=%08X mission=%08X missionCheck=%d",
-                       (int)pT->GetArrayIndex(), vtCheck ? 1 : 0,
-                       (unsigned)(uintptr_t)gate5A4,
-                       (unsigned)(uintptr_t)missionObj, missionCheck ? 1 : 0);
-                bool const clicked = (!tried) ? pU->ClickedEvent(EventType::Deploy) : false;
-                // GotoClearSpot 成功 ⇒ 单位已在移向空格的路上（Move 任务）；此时**不要**
-                // QueueMission(Unload) 把移动任务顶掉 —— 等它到位后的下一发 deploy 再展开。
-                // GotoClearSpot 失败（找不到空格/被否决）才挂 Unload 干等。
-                bool const missioned = (!tried && !cleared)
-                                           ? (pU->QueueMission(Mission::Unload, true), true)
-                                           : false;
-                if (!tried && !evQueued && !clicked && !missioned && !cleared)
-                    pU->Deploy();       // 兜底：直接置部署任务
+                // TryToDeploy 开始转向时置的是 FootClass::IsDeploying（0x68C）；
+                // 单位 AI 会在后续帧继续转换。不再排第二条命令，也不自行造楼或回收车。
+                if (pU->IsDeploying || pU->Deploying || pU->Undeploying
+                    || pU->CurrentMission == Mission::Unload || pU->QueuedMission == Mission::Unload
+                    || HasBuildingDeployRelocation(*pU, entId)) {
+                    postState = kPost_Pending;
+                    LogFmt("deploy: unit ent=%ld already-in-progress", entId);
+                    FlushLog();
+                    break;
+                }
+                if (!pInto) {
+                    bool const clicked = pU->ClickedEvent(EventType::Deploy);
+                    postState = clicked ? kPost_Pending : kPost_No;
+                    if (!clicked)
+                        err = 4;
+                    LogFmt("deploy: simple-unit ent=%ld native-click=%d", entId, clicked ? 1 : 0);
+                    FlushLog();
+                    break;
+                }
 
-                // ──────────────────────────────────────────────────────────────
-                // 2026-10-28（第五轮）：把「TryToDeploy 为什么返回 false」变成可判定读数，
-                // 并把解包从「求引擎」改成「先迁到能放下地基的格子，再落地」。
-                //
-                // 依据（Phobos UnitExt::CanDeployIntoBuilding，src/Ext/Unit/Body.cpp:322-344）：
-                //   引擎的部署可行性取决于 DeploysInto 类型在地基原点格能不能创建
-                //   （Phobos 用 TechnoTypeClass::CanCreateHere；这里用 BuildingTypeClass::
-                //   CanPlaceHere，与 place 命令同一个谓词，**不是同一个函数**——口径相近但
-                //   不等价，引用时别写成"完全一致"）。**放不下就静默失败**，这正是此前
-                //   16/16「accepted 但零产物」的形状。前四轮只查了 TryToDeploy 的三道前置
-                //   （vt314 / ptr5A4 / mission 谓词，实测全过），从没查过这道地基检查。
-                //   注：Phobos 对地基 >2 会先 mapCoords += {-1,-1} 再判定（Body.cpp:334-335），
-                //   本实现没有做这个锚点修正 —— GACNST 是 4x4 地基（artmo.ini Foundation=4x4），
-                //   所以这里判的是"以 MCV 所在格为左上角"的可行性，可能偏一格。待办。
-                //
-                // 本轮：
-                //   ① 逐格扫地基（与 place 命令同一个 CanPlaceHere，0x464AC0）—— 先把
-                //      「是不是地基把门关死」变成读数；
-                //   ② 当前格放不下、附近能放下 ⇒ 先把 MCV 派到那一格（真实玩家的策略同此），
-                //      到位后的下一发 deploy 再落地；
-                //   ③ 引擎所有路径都无产物时，手动 new + Unlimbo 落到**能放下的那一格**
-                //      （不是硬塞当前格 —— 那正是引擎拒绝的原因）。
-                // ──────────────────────────────────────────────────────────────
-                // ⚠ 原点锚定（2026-10-28，独立审查后修）：**调用方与引擎测的不是同一格**。
-                //   · 引擎 TryToDeploy：cell = Coord2Cell(GetCoords())，当地基宽或高 >2 时
-                //     先 cell += (-1,-1) 再判（gamemd_disasm.txt:1186634-1186654；常量
-                //     0x89F6A4/0x89F6A6 初值即 (-1,-1)）。Phobos 原样照抄
-                //     （Phobos_src/src/Ext/Unit/Body.cpp:332-340）。
-                //   · CanPlaceHere 的入参是**地基原点/左上角**，内部自己加 foundation offset
-                //     （0x464AC0 → 0x716150 用 GetFoundationData(1) 逐格拼 base+offset）。
-                //   本分支此前把 MCV 所在格直接喂给 CanPlaceHere，与引擎的判定格**恒差
-                //   (-1,-1)** —— 这正是「谓词说能放、引擎仍拒」的来源。GACNST 在 MO 是
-                //   4x4 地基（artmo.ini:4303），必须走这条修正。
-                //   这里把 anchor() 定义成「由 MCV 格推出引擎会用的地基原点」：
-                //   地基 >2 时原点 = MCV格 + (-1,-1)，否则就是 MCV 格。
-                auto anchor = [&](CellStruct const& mc) -> CellStruct {
-                    CellStruct a = mc;
-                    if (pInto && (pInto->GetFoundationWidth() > 2
-                                  || pInto->GetFoundationHeight(false) > 2)) {
-                        a.X = (short)(a.X - 1);
-                        a.Y = (short)(a.Y - 1);
-                    }
-                    return a;
-                };
-                bool foundationOk = false;
-                bool foundationNear = false;
-                CellStruct placeAt = nearCell;      // 对外语义：**MCV 该待的格**
-                int foundationMasked = 0;
-                CellStruct anchorAt = nearCell;     // 引擎语义：地基原点
-                if (pInto) {
-                    auto canAtMc = [&](CellStruct const& mc) -> bool {
-                        CellStruct q = anchor(mc);
-                        return pInto->CanPlaceHere(&q, pU->Owner);
-                    };
-                    foundationOk = canAtMc(nearCell);
-                    if (foundationOk) {
-                        foundationNear = true;
-                        placeAt = nearCell;
-                        anchorAt = anchor(nearCell);
-                    } else {
-                        for (int r = 1; r <= 6 && !foundationNear; ++r) {
-                            for (int dy = -r; dy <= r && !foundationNear; ++dy) {
-                                for (int dx = -r; dx <= r; ++dx) {
-                                    if ((dx < 0 ? -dx : dx) != r && (dy < 0 ? -dy : dy) != r)
-                                        continue;
-                                    CellStruct cs{ (short)(nearCell.X + dx), (short)(nearCell.Y + dy) };
-                                    if (!canAtMc(cs)) { ++foundationMasked; continue; }
-                                    foundationNear = true;
-                                    placeAt = cs;
-                                    anchorAt = anchor(cs);
-                                    break;
-                                }
-                            }
+                // 记下入口处的建筑数组长度。TryToDeploy 可能当场消费 pU；
+                // 用事先存的房/类型认领新建筑，或确认旧车仍在引擎中后读转向状态。
+                HouseClass* const owner = pU->Owner;
+                long const uniqueId = (long)pU->UniqueID;
+                CellStruct const origin = pU->GetMapCoords();
+                int const before = BuildingClass::Array.Count;
+                bool const started = pU->TryToDeploy();
+                int const after = BuildingClass::Array.Count;
+                if (started) {
+                    postState = kPost_Pending;
+                    for (int i = before; i < after; ++i) {
+                        BuildingClass* const pB = BuildingClass::Array.GetItem(i);
+                        if (pB && pB->Owner == owner && pB->Type == pInto
+                            && pB->IsAlive && !pB->InLimbo && pB->Health > 0) {
+                            postEntityId = EntityIdFor(pB);
+                            if (postEntityId > 0)
+                                postState = kPost_Yes;
+                            break;
                         }
                     }
-                }
-                LogFmt("deploy: foundation unit=%d into=%s at=%d,%d canHere=%d near=%d "
-                       "placeAt=%d,%d anchor=%d,%d masked=%d",
-                       (int)pT->GetArrayIndex(), pInto ? pInto->ID : "-",
-                       (int)nearCell.X, (int)nearCell.Y,
-                       foundationOk ? 1 : 0, foundationNear ? 1 : 0,
-                       (int)placeAt.X, (int)placeAt.Y,
-                       (int)anchorAt.X, (int)anchorAt.Y, foundationMasked);
-
-                // ② 先迁后展：地基验不过就把 MCV 派到能放下的格子。
-                if (!tried && pInto && !foundationOk && foundationNear) {
-                    if (CellClass* const pCell = MapClass::Instance.TryGetCellAt(placeAt)) {
+                    if (postState == kPost_Pending)
+                        PublishAcceptedBuildingConversion(pU, entId, uniqueId);
+                    LogFmt("deploy: unit ent=%ld into=%s native=1 post=%ld bld=%ld before=%d after=%d",
+                           entId, pInto->ID, postState, postEntityId, before, after);
+                } else if (StillInGame(pU) && pU->IsAlive && !pU->InLimbo && pU->Health > 0) {
+                    postState = kPost_No;
+                    if (CellClass* const pCell = FindDeployRelocation(pU, pInto, origin)) {
                         pU->SetDestination(pCell, true);
-                        LogFmt("deploy: relocate unit=%d from=%d,%d to=%d,%d",
-                               (int)pT->GetArrayIndex(), (int)nearCell.X, (int)nearCell.Y,
-                               (int)placeAt.X, (int)placeAt.Y);
-                    }
-                }
-
-                TechnoClass* const pBld = FindDeployedBuilding(pU->Owner, pInto, nearCell);
-                int const after = CountDeployedBuildings(pU->Owner, pInto);
-                // ③ 最后手段 —— 判据只看本帧证据（after / pBld），**不看** evq/clicked/
-                //    missioned 这些「名义成功」（历史实测它们恒真而零产物）。
-                BuildingClass* pManual = nullptr;
-                // 条件收紧（独立审查后修）：
-                //   · 加 Owner 判空 —— 原分支全路径都用 pU->Owner 却没查过；
-                //   · 加 !Deploying/!Deployed —— 原来只挡 InLimbo，Unload 执行中的帧还会进这里；
-                //   · 加 !pU->InLimbo 之外的"已成功过"的语义：MCV 一旦被 Limbo 就不再尝试。
-                if (!pBld && after <= before && pInto && pU->Owner
-                    && !pU->InLimbo && !pU->Deploying && !pU->Deployed && foundationNear) {
-                    // ⚠ 已知风险（独立审查提出，**未修**）：这里用的 new 走 DLL 堆，
-                    //   而引擎回收对象时按游戏堆 free ⇒ 理论上跨堆 free（YRpp Memory.h:12-21；
-                    //   本文件同款教训见 4637-4656 的 GameCreate 分支）。
-                    //   正确做法是先拿引擎堆（0x7C8E17）再调 BuildingClass 的**真实** ctor；
-                    //   但该 ctor 的地址我没有可靠证据（YRpp 只有内联声明，disasm 里未定位到），
-                    //   凭猜一个地址写进 DLL 会在运行期直接崩 —— 所以本轮**不猜**，先保持已验证
-                    //   可用的 new，把风险留在明处。已在 .work 记录为待办。
-                    pManual = new BuildingClass(pInto, pU->Owner);
-                    if (pManual) {
-                        CoordStruct const crd = CellClass::Cell2Coord(anchorAt);
-                        g_autoUnlimbo = 1;
-                        bool const placed = pManual->Unlimbo(crd, static_cast<DirType>(0));
-                        g_autoUnlimbo = 0;
-                        if (placed) {
-                            pU->Limbo();
-                        } else {
-                            // 失败必须真回收：ctor 已把对象登记进 TechnoClass::Array，
-                            // 只把指针置空会留下孤儿建筑，被后续 Count/Find 当成产物。
-                            const int idx = TechnoClass::Array.FindItemIndex(pManual);
-                            if (idx >= 0)
-                                TechnoClass::Array.RemoveItem(idx);
-                            pManual = nullptr;
+                        if (pU->Destination == pCell) {
+                            pU->QueueMission(Mission::Move, true);
+                            g_buildingDeployRelocations.insert_or_assign(entId, BuildingDeployRelocation{
+                                g_ctrl->matchId, (unsigned long)uniqueId, pCell->MapCoords, frame});
+                            postState = kPost_Pending;
+                            PublishAcceptedBuildingConversion(pU, entId, uniqueId);
+                            LogFmt("deploy: unit ent=%ld relocate to=%d,%d retry-on-arrival",
+                                   entId, (int)pCell->MapCoords.X, (int)pCell->MapCoords.Y);
                         }
-                        LogFmt("deploy: manual-unpack unit=%d placed=%d anchor=%d,%d",
-                               (int)pT->GetArrayIndex(), placed ? 1 : 0,
-                               (int)anchorAt.X, (int)anchorAt.Y);
                     }
-                }
-                // 2026-10-28（独立校验后修）：**建楼之后再数一次**。
-                // 此前 after 在 new BuildingClass 之前采样，于是 "after" 对新产物零信息量
-                // （after=0 既可能是"引擎没做"，也可能只是"还没轮到数"）——这正是不该
-                // 拿来当成功证据的原因。after2 = 建楼后立即计数，把「采样顺序」与
-                // 「当帧是否入 TechnoClass::Array」两件事分开：
-                //   after2>after ⇒ 本轮真的造出了建筑（无论当帧是否入数组）；
-                //   after2==after==before ⇒ 确实没有产物。
-                int const after2 = CountDeployedBuildings(pU->Owner, pInto);
-                if (pBld && after > before) {
-                    postState = kPost_Yes;       // 引擎自己造出来的建筑（本帧可见）
-                    postEntityId = EntityIdFor(pBld);
-                } else if (pManual) {
-                    postState = kPost_Yes;       // 手动放置成功（pManual 即产物）
-                    postEntityId = EntityIdFor(pManual);
-                } else if (tried || evQueued || clicked || missioned || cleared
-                           || pU->Deploying || pU->Deployed || pU->InLimbo) {
-                    postState = kPost_Pending;   // 已受理，产物要等后续帧（事件循环执行展开）
+                    if (postState == kPost_No) {
+                        err = 4;
+                        LogFmt("deploy: unit ent=%ld into=%s native=0 retryable", entId, pInto->ID);
+                    }
                 } else {
-                    postState = kPost_No;        // 回执 accepted，但没有发生部署
+                    err = 1;
+                    postState = kPost_No;
+                    LogFmt("deploy: unit ent=%ld disappeared during native attempt", entId);
                 }
-                LogFmt("deploy: unit=%d into=%s tried=%d evq=%d clicked=%d missioned=%d cleared=%d "
-                       "mission_now=%d post=%ld bld=%ld before=%d after=%d after2=%d",
-                       (int)pT->GetArrayIndex(), pInto ? pInto->ID : "-", tried ? 1 : 0,
-                       evQueued ? 1 : 0, clicked ? 1 : 0, missioned ? 1 : 0, cleared ? 1 : 0,
-                       (int)pU->CurrentMission, postState, postEntityId, before, after, after2);
                 FlushLog();
                 break;
             }
@@ -6132,31 +7711,111 @@ void ProcessCommands()
                     break;
                 }
                 Mission const m = static_cast<Mission>((int)p1);
+                if (m == Mission::Repair && pT->WhatAmI() == AbstractType::Unit) {
+                    auto* const target = p2 > 0 ? static_cast<TechnoClass*>(EntityPtrFor(p2)) : nullptr;
+                    if (!target || target == pT || !StillInGame(target)
+                        || target->Owner != pT->Owner || !target->IsAlive || target->InLimbo
+                        || target->Health <= 0 || target->WhatAmI() != AbstractType::Unit) {
+                        err = 3;
+                        break;
+                    }
+                    auto const* const targetType = target->GetTechnoType();
+                    if (!pT->IsAlive || pT->InLimbo || pT->Health <= 0
+                        || !IsRepairDrone(*pT, pT->GetTechnoType()) || !targetType
+                        || target->Health >= targetType->Strength) {
+                        err = 4;
+                        break;
+                    }
+                    auto const action = pT->MouseOverObject(target, true);
+                    auto& events = EventClass::OutList;
+                    int const before = events.Count;
+                    bool ordered = false;
+                    if ((action == Action::Heal || action == Action::GRepair || action == Action::Attack)
+                        && before >= 0 && before < EventClass::MAX_EVENTS) {
+                        pT->ObjectClickedAction(action, target, false);
+                        TargetClass const destination(target);
+                        ordered = HasNativeOrder(before, *pT->Owner, *pT, Mission::Attack, destination, false)
+                            || HasNativeOrder(before, *pT->Owner, *pT, Mission::Repair, destination, false);
+                    }
+                    LogFmt("repair_vehicle: ent=%ld target=%ld action=%u accepted=%d",
+                           entId, p2, static_cast<unsigned>(action), ordered ? 1 : 0);
+                    if (!ordered)
+                        err = 4;
+                    else
+                        postState = kPost_Pending;
+                    break;
+                }
+                if (m == Mission::Repair && p2 <= 0 && pT->WhatAmI() == AbstractType::Building) {
+                    auto* const building = static_cast<BuildingClass*>(pT);
+                    if (!building->IsAlive || building->InLimbo || building->Health <= 0) {
+                        err = 1;
+                        break;
+                    }
+                    if (building->IsBeingRepaired) {
+                        // The building might already have accepted a more recent order.
+                        // There is nothing to toggle and no new repair effect to claim.
+                        postState = kPost_No;
+                        break;
+                    }
+                    if (!building->Type || !building->Type->ClickRepairable
+                        || building->Health >= building->Type->Strength) {
+                        err = 4;
+                        break;
+                    }
+                    // This is the native paid wrench state, not the engineer's Repair mission.
+                    // YRpp defines 1 as On (and -1 as Toggle). The engine owns healing and cost.
+                    building->SetRepairState(1);
+                    bool const started = building->IsBeingRepaired;
+                    postState = started ? kPost_Pending : kPost_No;
+                    if (!started)
+                        err = 4;
+                    LogFmt("repair_building: ent=%ld native_on=%d", entId, started ? 1 : 0);
+                    FlushLog();
+                    break;
+                }
                 if (p2 > 0) {
                     TechnoClass* pTgt = reinterpret_cast<TechnoClass*>(EntityPtrFor(p2));
                     if (!pTgt || !StillInGame(pTgt)) {
                         err = 3;            // 目标实体不存在
                         break;
                     }
-                    pT->SetTarget(pTgt);
                     // Enter 是特殊目标交互：直接 QueueMission/ClickedMission 都会让引擎把
                     // 运输载具当成"进入后即消失"的目标（实测 IFV/BlackHawk 消失，乘客没进）。
                     // 对运输载具走 FootClass 的入舱原语（Phobos DoEnterNow 同序）：
                     //   Limbo -> 清链路/桥 -> AddPassenger -> Transporter
-                    // 只有相邻时执行；不相邻只设置目的地，避免再次触发引擎的破坏性 Enter。
+                    // 不把载具写入射击目标。相邻才入舱，否则仅安排移动。
                     AbstractType const tw = pTgt->WhatAmI();
                     TechnoTypeClass* const pTransType = pTgt->GetTechnoType();
                     bool const isTransport = ((tw == AbstractType::Unit || tw == AbstractType::Aircraft)
                                               && pTransType && pTransType->Passengers > 0);
                     if (m == Mission::Enter && isTransport) {
+                        if (pTgt->Owner != pT->Owner || !pTgt->IsAlive
+                            || pTgt->InLimbo || pTgt->Health <= 0) {
+                            err = 3;
+                            break;
+                        }
+                        if (pT->WhatAmI() != AbstractType::Infantry || !pT->IsAlive
+                            || pT->InLimbo || pT->Health <= 0) {
+                            err = 4;
+                            break;
+                        }
+                        auto* const pF = static_cast<InfantryClass*>(pT);
+                        TechnoTypeClass const* const passengerType = pF->GetTechnoType();
+                        if (!passengerType || passengerType->Size > pTransType->SizeLimit
+                            || pTgt->Passengers.NumPassengers >= pTransType->Passengers) {
+                            err = 4;
+                            break;
+                        }
                         CellStruct const a = pT->GetMapCoords();
                         CellStruct const b = pTgt->GetMapCoords();
                         int const dx = (int)a.X - (int)b.X;
                         int const dy = (int)a.Y - (int)b.Y;
-                        if (dx >= -1 && dx <= 1 && dy >= -1 && dy <= 1
-                            && pTgt->Passengers.NumPassengers < pTransType->Passengers) {
-                            FootClass* const pF = reinterpret_cast<FootClass*>(pT);
-                            bool const okLimbo = pF->Limbo();
+                        if (dx >= -1 && dx <= 1 && dy >= -1 && dy <= 1) {
+                            if (!pF->Limbo()) {
+                                err = 4;
+                                break;
+                            }
+                            pF->SetTarget(nullptr);
                             pF->OnBridge = false;
                             pF->NextObject = nullptr;
                             pF->QueueUpToEnter = nullptr;
@@ -6164,15 +7823,20 @@ void ProcessCommands()
                             pF->SetSpeedPercentage(0.0);
                             pTgt->AddPassenger(pF);
                             pF->Transporter = pTgt;
-                            LogFmt("mission: Enter direct inf=%d transport=%d limbo=%d passengers=%d/%d",
-                                   pF->GetArrayIndex(), pTgt->GetArrayIndex(), okLimbo ? 1 : 0,
+                            LogFmt("mission: Enter direct inf=%d transport=%d passengers=%d/%d",
+                                   pF->GetArrayIndex(), pTgt->GetArrayIndex(),
                                    pTgt->Passengers.NumPassengers, pTransType->Passengers);
                             FlushLog();
                             err = 0;
                         } else {
                             CellClass* const pTargetCell = pTgt->GetCell();
-                            if (pTargetCell)
-                                pT->SetDestination(pTargetCell, true);
+                            if (!pTargetCell) {
+                                err = 2;
+                                break;
+                            }
+                            pF->SetTarget(nullptr);
+                            pF->SetDestination(pTargetCell, true);
+                            pF->QueueMission(Mission::Move, true);
                             LogFmt("mission: Enter deferred inf=%d transport=%d dist=(%d,%d) passengers=%d/%d",
                                    pT->GetArrayIndex(), pTgt->GetArrayIndex(), dx, dy,
                                    pTgt->Passengers.NumPassengers, pTransType->Passengers);
@@ -6181,6 +7845,12 @@ void ProcessCommands()
                         }
                         break;
                     }
+                    if (m == Mission::Attack && (!pTgt->IsAlive || pTgt->InLimbo
+                        || pTgt->Health <= 0 || IsFriendlyTarget(pT, pTgt))) {
+                        err = 3;
+                        break;
+                    }
+                    pT->SetTarget(pTgt);
                     if (m == Mission::Enter) {
                         CellClass* const pTargetCell = pTgt->GetCell();
                         bool const clicked = pT->ClickedMission(m, pTgt, pTargetCell, pTargetCell);
@@ -6201,14 +7871,58 @@ void ProcessCommands()
             }
         }
         long const status = StatusFromErr(err);
+        if (status == 1 && (opcode == 1 || opcode == 2 || opcode == 3 || opcode == 4 || opcode == 9))
+            g_pluginWaypointRoutes.erase(entId);
         SlotSetResult(s, status, frame, kPre_None, 0, postState, postEntityId);
         g_ctrl->last_status = status;
         g_ctrl->cmd_err = (status < 0) ? status : 0;
         g_ctrl->last_fault = s.fault;
         IdemRecord(s.req_lo, s.req_hi, status, frame, s.fault, s.pre_state, s.pre_reason,
                    postState, postEntityId);
-        g_ctrl->cmd_done++;
+        return true;
+}
+
+#include "command_plan_dispatch.inc"
+
+void ProcessCommands()
+{
+    if (!g_ctrl)
+        return;
+    {   // 诊断：首次进入与 cmd_write 变化时记一行（含 inMatch/paused 供排查）
+        static long lastWrite = -1;
+        static bool first = false;
+        if (!first || g_ctrl->cmd_write != lastWrite) {
+            first = true;
+            lastWrite = g_ctrl->cmd_write;
+            LogFmt("cmd: seen write=%ld done=%ld inMatch=%ld paused=%ld steps=%ld",
+                   g_ctrl->cmd_write, g_ctrl->cmd_done, g_ctrl->inMatch, g_ctrl->paused, g_ctrl->steps);
+            FlushLog();
+        }
     }
+    AdvanceBuildingDeployRelocations();
+    if (!g_ctrl->inMatch) {
+        AdvancePluginWaypoints();
+        return;
+    }
+    if (!ResumePlanWaypoint()) {
+        AdvancePluginWaypoints();
+        return;
+    }
+    // Snapshot the legacy producer once. New arrivals wait for the next
+    // frame and cannot starve the independent, whole-plan mailbox.
+    long const through = InterlockedCompareExchange(&g_ctrl->cmd_write, 0, 0);
+    while (g_ctrl->cmd_done < through) {
+        long const idx = g_ctrl->cmd_done % 16;
+        long const* lc = g_ctrl->legacy[idx];
+        if (!ExecuteCommand(g_ctrl->slots[idx], lc[1], lc[2], lc[3], lc[4]))
+            break;
+        InterlockedIncrement(&g_ctrl->cmd_done);
+        if (g_tankRoundPhase == TankRoundPhase::Commit)
+            break;
+    }
+    if (g_tankRoundPhase != TankRoundPhase::Commit && g_ctrl->cmd_done == through)
+        ProcessCommandPlan();
+    AdvancePluginWaypoints();
 }
 
 // 日志缓冲：MO 的类型目录一次就 ~1858 行（≈100 KB），32 KB 缓冲会把"关键结论行"（如 match: begin）
@@ -6248,6 +7962,8 @@ void LogFmt(char const* fmt, ...)
 
 void FlushLog()
 {
+    if (static_cast<DWORD>(g_deferLogThread) == GetCurrentThreadId())
+        return;
     EnsureLogLock();
     // 注意：本函数每条路径都必须释放锁——早先的版本在早返回时漏释放，
     // 导致第一次刷盘之后所有后续 LogFmt 全部死锁（含窗口清扫线程），日志静默丢失。
@@ -6425,11 +8141,15 @@ void LoadSpawnConfig()
         g_cfg.Side          = ini->ReadInteger(S, "Side", g_cfg.Side);
         g_cfg.HumanHouses   = ini->ReadInteger(S, "HumanHouses", g_cfg.HumanHouses);
         g_humanHouses       = g_cfg.HumanHouses;
+        g_humanDemo         = ini->ReadInteger(S, "HumanDemo", 0) == 1;
+        g_tankRoundReset    = ini->ReadInteger(S, "TankRoundReset", 0) == 1;
+        g_campaignRewardTelemetry = ini->ReadInteger(S, "CampaignRewardTelemetry", 0) == 1;
         g_cfg.Headless      = ini->ReadInteger(S, "Headless", g_cfg.Headless);
         g_headless          = g_cfg.Headless;
         g_cfg.SkipRender    = ini->ReadInteger(S, "SkipRender", g_cfg.SkipRender);
         g_skipRender        = g_cfg.SkipRender;
     g_forceGameSpeed    = ini->ReadInteger(S, "ForceGameSpeed", -1);
+        ConfigureSimulationPacer(ini->ReadInteger(S, "MaxSimulationFps", 0));
     g_dumpScenario      = ini->ReadInteger(S, "DumpScenario", 0);
     g_dumpTerrain       = ini->ReadInteger(S, "DumpTerrain", 0);
     g_pauseEngine       = ini->ReadInteger(S, "PauseEngineMode", 0);
@@ -6457,10 +8177,16 @@ void LoadSpawnConfig()
         g_hideUntilMatch    = ini->ReadInteger(S, "HideUntilMatch", 1);
         g_obsEnabled        = ini->ReadInteger(S, "Obs", 1);          // 0 = 只写存活旁路段（R5）
         g_obsFilter         = ini->ReadInteger(S, "ObsFilter", 0);
-        g_obsMaxEntities    = ini->ReadInteger(S, "ObsMaxEntities", 4096);
+        g_obsRespectShroud  = ini->ReadInteger(S, "ObsRespectShroud", 0) != 0;
+        g_enforceBaseAdjacency = ini->ReadInteger(S, "EnforceBaseAdjacency", 0) != 0;
+        if (g_enforceBaseAdjacency)
+            LogFmt("placement: EnforceBaseAdjacency=1 (native display proximity)");
+        if (g_obsRespectShroud) g_obsFilter = 1;
+        g_obsMaxEntities    = ini->ReadInteger(S, "ObsMaxEntities", kObsEntityCap);
         g_obsTerrain        = ini->ReadInteger(S, "ObsTerrain", 1);
         g_obsTerrainPeriod  = ini->ReadInteger(S, "ObsTerrainPeriod", 4);
         g_obsProduction     = ini->ReadInteger(S, "ObsProduction", 1);
+        g_obsPlacementCandidates = ini->ReadInteger(S, "ObsPlacementCandidates", 1) != 0;
         g_obsProdDebug      = ini->ReadInteger(S, "ObsProdDebug", 0);
         g_produceStep       = ini->ReadInteger(S, "ProduceStep", 2);
         if (g_produceStep < 1) g_produceStep = 1;
@@ -6482,6 +8208,9 @@ void LoadSpawnConfig()
         LogFmt("config(SPAWN.INI): SidebarProbe=%d (1 = 每 300 帧枚举原生侧栏)", g_sidebarProbe);
         if (g_orePeriod < 0)     g_orePeriod = 0;
         if (g_orePeriod > 100000) g_orePeriod = 100000;
+        // The explored inventory must refresh as units scout, even if a
+        // diagnostic template requested a one-off full scan.
+        if (g_obsRespectShroud && (g_orePeriod == 0 || g_orePeriod > 60)) g_orePeriod = 60;
         g_buildScan         = ini->ReadInteger(S, "BuildScan", 1);     // 0 = 关闭 canbuild 查询
         g_buildPerFrame     = ini->ReadInteger(S, "BuildScanPerFrame", 32);
         if (g_buildPerFrame < kBuildPerFrameMin) g_buildPerFrame = kBuildPerFrameMin;
@@ -6491,6 +8220,8 @@ void LoadSpawnConfig()
         if (g_obsMaxEntities > (int)kObsEntityCap) g_obsMaxEntities = (int)kObsEntityCap;
         LogFmt("config(%s): Headless=%d HideUntilMatch=%d SkipRender=%d SkipLoadingScreen=%d MuteAll=%d MuteBeforeMatch=%d ObsFilter=%d HumanHouses=%d",
                g_configFile, g_cfg.Headless, g_hideUntilMatch, g_cfg.SkipRender, g_skipLoadingScreen, g_muteAll, g_muteBeforeMatch, g_obsFilter, g_cfg.HumanHouses);
+        LogFmt("config(%s): ObsRespectShroud=%d OrePeriod=%ld", g_configFile,
+               (int)g_obsRespectShroud, g_orePeriod);
         LogFmt("config(%s): ObsMaxEntities=%d entityCap=%d ObsTerrain=%d ObsTerrainPeriod=%d",
                g_configFile, g_obsMaxEntities, (int)kObsEntityCap, g_obsTerrain, g_obsTerrainPeriod);
         LogFmt("config(%s): NoWindow=%d NoSound=%d (IAT thunks=%d)", g_configFile, g_noWindow, g_noSound, g_iatPatched ? 1 : 0);
@@ -6499,6 +8230,10 @@ void LoadSpawnConfig()
                g_configFile, g_buildScan, g_buildPerFrame, g_obsEnabled);
         LogFmt("config(%s): PauseEngineMode=%d PauseTest=%d PauseTestHoldMs=%d",
                g_configFile, g_pauseEngine, g_pauseTest, g_pauseTestHoldMs);
+        LogFmt("config(%s): MaxSimulationFps=%d", g_configFile, g_maxSimulationFps);
+    LogFmt("config(%s): PluginWaypointRoute=1", g_configFile);
+        LogFmt("native-unit-queue v1: engine-owned waiting slots, append receipt state 5");
+        LogFmt("native-aircraft-docks v1: build availability uses engine dock reservations");
         char buf[256] = "";
         ini->ReadString(S, "Name", "", buf, sizeof(buf));
         if (buf[0])
@@ -6713,6 +8448,27 @@ extern "C" __declspec(dllexport) HRESULT __cdecl SyringeHandshake(SyringeHandsha
 }
 
 // ---- 入口点：打基础补丁 ----------------------------------------------------------------
+// RA2 1.001 TechnoClass::RegisterDestruction's killer and house overloads:
+// verified 51 55 56 8B F1 57 at each entry. These are separate from Phobos's
+// interior killer-info hooks; ECX is the victim. Never change the game outcome.
+DEFINE_HOOK_AGAIN(0x702D40, YRHook_ObserveDestruction, 0x6)
+DEFINE_HOOK(0x703230, YRHook_ObserveDestruction, 0x6)
+{
+    GET(TechnoClass*, victim, ECX);
+    if (g_campaignRewardTelemetry) {
+        HouseClass const* attacker = nullptr;
+        if (R->Origin() == 0x702D40u) {
+            GET_STACK(TechnoClass const*, killer, 0x4);
+            attacker = killer ? killer->Owner : nullptr;
+        } else {
+            attacker = R->Stack<HouseClass const*>(0x4);
+        }
+        ObserveCampaignDestruction(victim, attacker);
+    }
+    ObserveRegisteredDestruction(victim);
+    return 0;
+}
+
 DEFINE_HOOK(0x7CD810, YRHook_ExeRun, 0x9)
 {
     LogFmt("ExeRun: applying %u raw patches", kRawPatchCount);
@@ -6946,37 +8702,43 @@ static void TraceLogFmt(char const* fmt, ...)
     }
 }
 
-#define TRACE_BUILDING(tag, p) \
-    TraceLogFmt("%s this=%08X bstate=%d build=%d actual=%d limbo=%d ret=%08X", \
-                tag, (unsigned)(uintptr_t)(p), (int)(p)->BState, (p)->HasBuildUp ? 1 : 0, \
-                (p)->ActuallyPlacedOnMap ? 1 : 0, (p)->InLimbo ? 1 : 0, \
-                (unsigned)R->Stack<DWORD>(0))
+static void TraceBuildingState(char const* tag, BuildingClass const* p, DWORD caller = 0, int mode = -1)
+{
+    auto const cell = CellClass::Coord2Cell(p->Location);
+    TraceLogFmt("%s this=%08X frame=%ld uid=%lu type=%s cell=(%d,%d) own=%d caller=%08X "
+                "mode=%d bstate=%d queued=%d build=%d actual=%d limbo=%d mission=%d next=%d status=%d stage=%d rate=%d",
+                tag, (unsigned)(uintptr_t)p, *reinterpret_cast<long const*>(0xA8ED84u),
+                (unsigned long)p->UniqueID, p->Type ? p->Type->ID : "?", (int)cell.X, (int)cell.Y,
+                p->Owner == HouseClass::CurrentPlayer, (unsigned)caller, mode, p->BState, p->QueueBState,
+                p->HasBuildUp, p->ActuallyPlacedOnMap, p->InLimbo, (int)p->CurrentMission, (int)p->QueuedMission, p->MissionStatus,
+                p->Animation.Value, p->Animation.Rate);
+}
 
 DEFINE_HOOK(0x443860, YRHook_Trace_Unlimbo, 6)
 {
     BuildingClass* const p = reinterpret_cast<BuildingClass*>(R->ECX());
-    if (p) TRACE_BUILDING("unlimbo", p);
+    if (p) TraceBuildingState("unlimbo", p, R->Stack<DWORD>(0));
     return 0;
 }
 
 DEFINE_HOOK(0x445F80, YRHook_Trace_Place, 5)
 {
     BuildingClass* const p = reinterpret_cast<BuildingClass*>(R->ECX());
-    if (p) TRACE_BUILDING("place", p);
+    if (p) TraceBuildingState("place", p, R->Stack<DWORD>(0));
     return 0;
 }
 
 DEFINE_HOOK(0x442CCF, YRHook_Trace_HasBuildUp, 7)
 {
     BuildingClass* const p = reinterpret_cast<BuildingClass*>(R->ESI());
-    if (p) TRACE_BUILDING("set-build-up", p);
+    if (p) TraceBuildingState("set-build-up", p);
     return 0;
 }
 
 DEFINE_HOOK(0x446A6E, YRHook_Trace_ActualPlaced, 7)
 {
     BuildingClass* const p = reinterpret_cast<BuildingClass*>(R->EBP());
-    if (p) TRACE_BUILDING("set-actual", p);
+    if (p) TraceBuildingState("set-actual", p);
     return 0;
 }
 
@@ -6984,9 +8746,7 @@ DEFINE_HOOK(0x447780, YRHook_Trace_BeginMode, 6)
 {
     BuildingClass* const p = reinterpret_cast<BuildingClass*>(R->ECX());
     int const mode = R->Stack<int>(0x4);
-    if (p) TraceLogFmt("begin-mode this=%08X mode=%d bstate=%d build=%d actual=%d limbo=%d",
-                       (unsigned)(uintptr_t)p, mode, (int)p->BState, p->HasBuildUp ? 1 : 0,
-                       p->ActuallyPlacedOnMap ? 1 : 0, p->InLimbo ? 1 : 0);
+    if (p) TraceBuildingState("begin-mode", p, R->Stack<DWORD>(0), mode);
     return 0;
 }
 
@@ -7022,13 +8782,14 @@ typedef void (__thiscall *TracePlaceFn)(void*, unsigned char);
 // 自动 place 时跳过这次提前 Place，让引擎走后面的正常 mission/buildup 路径。
 DEFINE_HOOK(0x44D686, YRHook_AutoUnlimbo_SkipEarlyPlace, 0xA)
 {
-    if (g_autoUnlimbo) {
-        g_autoUnlimbo = 0;
-        TraceLogFmt("auto-unlimbo: skip early place this=%08X", (unsigned)R->ECX());
+    auto* const building = reinterpret_cast<BuildingClass*>(R->ESI());
+    if (building && building == g_autoUnlimbo) {
+        g_autoUnlimbo = nullptr;
+        TraceBuildingState("auto-skip-early-place", building);
         return 0x44D690;
     }
     TracePlaceFn const fn = *reinterpret_cast<TracePlaceFn*>(R->EAX() + 0x4dc);
-    fn(reinterpret_cast<void*>(R->ECX()), 0);
+    fn(building, 0);
     return 0x44D690;
 }
 
@@ -7437,6 +9198,8 @@ static void PauseSelfTestFrameEnd()
     FlushLog();
 }
 
+#include "human_demo.inc"
+
 DEFINE_HOOK(0x55D360, YRHook_FrameStep_Begin, 0x5)
 {
     if (!g_ctrl)
@@ -7463,14 +9226,20 @@ DEFINE_HOOK(0x55D360, YRHook_FrameStep_Begin, 0x5)
     if (g_enginePaused && g_pauseTest == 0)
         EngineUnpause("ctrl paused=0");
     PauseSelfTestTick();   // 引擎暂停自测（仅 PauseTest>0 时动作）
-    ProcessCommands();     // 本帧会执行：先消费训练侧命令（在游戏主线程上）
+    // Human demonstrations must contain only local player orders. The shared
+    // pause fields above remain available to start the recorder before play.
+    if (!g_humanDemo)
+        ProcessCommands();     // 本帧会执行：先消费训练侧命令（在游戏主线程上）
     return 0;
 }
+
+#include "campaign_result.inc"
 
 DEFINE_HOOK_AGAIN(0x55D871, YRHook_FrameStep_End, 0x6)
 DEFINE_HOOK_AGAIN(0x55DEC1, YRHook_FrameStep_End, 0x6)
 DEFINE_HOOK(0x55DED5, YRHook_FrameStep_End, 0x6)
 {
+    bool frameAdvanced = false;
     if (g_ctrl) {
         // 只有"真正跑完一帧游戏逻辑"才计数：引擎暂停（Scenario+0x62C != 0）期间主循环仍会走到帧尾，
         // 但那不是一帧游戏；若照数会给训练侧造成"暂停了帧号还在涨"的假象（含脚本暂停/影片暂停/失焦暂停）。
@@ -7478,6 +9247,8 @@ DEFINE_HOOK(0x55DED5, YRHook_FrameStep_End, 0x6)
             if (g_ctrl->steps > 0)
                 g_ctrl->steps--;
             g_ctrl->framesRan++;
+            if (g_maxSimulationFps)
+                frameAdvanced = *reinterpret_cast<volatile long*>(0xA8ED84u) > g_ctrl->currentFrame;
         }
         g_ctrl->currentFrame = *reinterpret_cast<volatile long*>(0xA8ED84u);
         g_ctrl->seed = Game::Seed;
@@ -7499,10 +9270,13 @@ DEFINE_HOOK(0x55DED5, YRHook_FrameStep_End, 0x6)
     }
     PauseSelfTestFrameEnd();   // 引擎暂停自测：恢复判定（PauseTest>0 时动作）
     SwFireTestTick();          // 超级武器实测（SwFireTest>0 时动作一次）
+    TankRoundResetFrameEnd();
     WriteObs();          // 帧边界快照（实体/头部/生产/支援技能）
     WriteTerrain(false); // v6：地形区（按 ObsTerrainPeriod 节流；换图立即全写）
     // v9（R2/R5）：存活段心跳。mainWrote = 主段这一帧真的写了（Obs=0/映射失败时为 0，原因自动填上）
     LiveTick(g_obs != nullptr, nullptr);
+    EnsureCampaignResultStream();
+    PaceCompletedSimulationFrame(frameAdvanced);
     return 0;
 }
 
@@ -7598,6 +9372,12 @@ extern "C" BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID lpReserve
 {
     if (reason == DLL_PROCESS_DETACH) {
         LiveMarkExit();
+        if (g_plans)
+            UnmapViewOfFile(g_plans);
+        if (g_planMapping)
+            CloseHandle(g_planMapping);
+        if (g_simulationTimer)
+            CloseHandle(g_simulationTimer);
         if (!lpReserved)          // 正常 FreeLibrary/线程结束路径下可以安全落盘日志
             FlushLog();
     }
