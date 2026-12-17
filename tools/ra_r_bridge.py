@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 r"""ra_r_bridge：RA_r 读写桥的 Python 库（P4；不含 NEKO 壳）。
 
-一个实例 = 一个 Bridge 对象。读走 obs v14（实体/类型目录/地形区/生产/支援技能/格边界/控制权/部署状态/主要建筑），
+一个实例对应一个 Bridge 对象。读侧支持的 obs 布局见 yr_observe.SUPPORTED_SIZES，
 写走 ctrl v5（命令槽 + status/error/post_state/幂等），时间控制走同一 ctrl 块（paused/steps）。
 
 5 行上手：
@@ -77,7 +77,7 @@ class Bridge:
         if not self._obs:
             return False
         s = obs.snapshot(self._obs[1])
-        return s["magic"] == obs.MAGIC and s["version"] == obs.VERSION
+        return s["magic"] == obs.MAGIC and s["version"] in obs.SUPPORTED_SIZES
 
     def version(self) -> int:
         if not self.obs_ok():

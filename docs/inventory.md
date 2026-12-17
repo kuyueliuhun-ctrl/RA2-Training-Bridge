@@ -26,7 +26,7 @@
 
 | 文件 | 内容 |
 |---|---|
-| `yr_hook.cpp`（80 KB） | 注入 DLL 主体。功能键（`RA_r.ini` 的 `[Settings]`）：`Headless`、`HideUntilMatch`、`SkipRender`、`SkipLoadingScreen`、`MuteAll`、**`ForceGameSpeed`**、**`DumpScenario`**、`ObsFilter`、`Seed`、**`PauseEngineMode`**、**`PauseTest`** / `PauseTestHoldMs`、**`SwFireTest`** / `SwFireTestFrame`（超武运行时自测）、**`ObsMaxEntities`**（观测实体表上限 200..16384，默认 4096）、**`DumpTerrain`**（1 = 开局打印地形/覆盖物/地表物直方图，2 = 另打印逐格样本）、**`ObsTerrain`** / **`ObsTerrainPeriod`**（地形区开关 / 扫描周期，v6）、**`MatchDetect`**（局身份检测 1/0/2，默认 1） |
+| `yr_hook.cpp`（80 KB） | 注入 DLL 主体。功能键（`RA_r.ini` 的 `[Settings]`）：`Headless`、`HideUntilMatch`、`SkipRender`、`SkipLoadingScreen`、`MuteAll`、**`ForceGameSpeed`**、**`DumpScenario`**、`ObsFilter`、`Seed`、**`PauseEngineMode`**、**`PauseTest`** / `PauseTestHoldMs`、**`SwFireTest`** / `SwFireTestFrame`（超武运行时自测）、**`ObsMaxEntities`**（观测实体表上限 200..16384，默认 16384）、**`DumpTerrain`**（1 = 开局打印地形/覆盖物/地表物直方图，2 = 另打印逐格样本）、**`ObsTerrain`** / **`ObsTerrainPeriod`**（地形区开关 / 扫描周期，v6）、**`MatchDetect`**（局身份检测 1/0/2，默认 1） |
 | `patches.generated.h` | 生成式补丁表（含 MO/原版双签名校验） |
 | `build.ps1` | 构建脚本（`CL_EXIT=0` 即成功） |
 

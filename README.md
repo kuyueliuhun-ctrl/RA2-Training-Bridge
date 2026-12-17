@@ -1,9 +1,46 @@
-# RA_r —— 《尤里的复仇》训练环境与机制驱动复刻
+# RA2-Training-Bridge
 
-按 [plan.md](plan.md) 推进：**优先改造原版游戏**（私有运行副本、多实例、按步推进、双智能体训练、无画面运行），
-原版路线验证失败后再建设独立可玩复刻。两条路线共用同一训练接口，原版始终保留为行为对照工具。
+为 Windows 上的《红色警戒 2：尤里的复仇》1.001 和《心灵终结》提供本地对局训练接口。游戏端插件发布逐帧观测，Python 工具读取局面、下达命令并核对回执。多个游戏实例使用独立目录和共享内存通道。
 
-## 当前进度（第 1 工作日：兼容与隔离）
+项目原名 `RA_r`。共享内存名称、`RA_r.ini` 和 Python 模块名保留原有标识。与 VOLKNET 配套使用时，将本仓库检出到 `VOLKNET/ra_r/`。
+
+本仓库提供桥接源码、配置、脚本与协议文档。游戏本体、模组、第三方 DLL、训练权重以及本机 `.local/` 下的材料均需另行准备。早期实验使用的机器路径和运行数据仅供参考。
+
+## 项目致谢
+
+感谢 [Phobos](https://github.com/Phobos-developers/Phobos) 和 [Ares](https://github.com/Ares-Developers/Ares) 的开发者与贡献者。两个项目帮助我们理解游戏引擎的行为，并让训练插件能与《心灵终结》的扩展功能配合工作。
+
+- **Phobos** 的实现为我们核对供电状态、矿物价值和运输载具登乘流程提供了参考。插件也会在诊断时检查 Phobos 模块是否加载。
+- **Ares** 的扩展影响生产侧栏与超级武器目标判定。插件针对 Ares 的侧栏图标列表做了兼容处理，并在专项诊断中检查迷雾下的目标判定。相关配置可查阅 [Ares 文档](https://ares-developers.github.io/Ares-docs/)。
+
+同时感谢 [YRpp](https://github.com/Phobos-developers/YRpp) 提供类型声明与钩子宏，[SyringeEx](https://github.com/Phobos-developers/SyringeEx) 提供插件加载工具，以及 [CnCNet yrpp-spawner](https://github.com/CnCNet/yrpp-spawner) 和 [cnc-ddraw](https://github.com/FunkyFr3sh/cnc-ddraw) 项目。使用方式与版本记录见 [third_party.lock](third_party.lock)。本项目采用 [GNU GPL v3](LICENSE)。
+
+## 当前接口
+
+| 任务 | 入口 |
+|---|---|
+| 查看观测、控制和命令计划的布局 | [桥接协议](docs/bridge-protocol.md)。当前源码提供 obs v28、ctrl v5 和 plan v1，运行中的版本取决于具体实例的插件。 |
+| 修改游戏端采集和命令处理 | [yr_hook.cpp](native/yr_hook/yr_hook.cpp)、[命令计划](native/yr_hook/command_plan.inc)、[计划执行](native/yr_hook/command_plan_dispatch.inc) |
+| 读取局面或发送命令 | [yr_observe.py](tools/yr_observe.py) 按 `SUPPORTED_SIZES` 识别观测版本，[yr_cmd.py](tools/yr_cmd.py) 处理命令与回执，[ra_r_bridge.py](tools/ra_r_bridge.py) 提供 Python 接口。 |
+| 了解模组兼容性 | [Mental Omega 接入记录](docs/mental-omega.md)、[动作映射](docs/action-mapping.md)、[接手记录](docs/handover.md) |
+
+在仓库根目录运行静态协议检查，无需启动游戏。
+
+```powershell
+py -3 -B tools/protocol_contract.py
+```
+
+构建插件需要 Visual Studio 的 x86 C++ 工具链、Windows SDK 和含 `Syringe.h` 的 YRpp 头文件目录。[构建脚本](native/yr_hook/build.ps1) 接受 `-YrppDir`、`-VcVars32` 和 `-OutDir`。请按本机安装位置指定路径，构建产物默认写入 `native/yr_hook/build/`。
+
+```powershell
+pwsh -File native/yr_hook/build.ps1 -YrppDir .local\third_party\yrpp
+```
+
+对已装好插件且进入对局的实例，可用 `py -3 -B tools/yr_observe.py --instance .local\instances\inst01 --fps 2` 检查帧推进。将示例路径换成实际运行目录。静态检查不会验证某一实例是否已加载本次构建。
+
+## 早期验证记录
+
+以下结果来自开发期的本机测试，记录了当时的插件能力与测试条件。当前协议和容量以上方接口与静态检查为准。后续设计见 [plan.md](plan.md)。
 
 | 事项 | 状态 | 证据 |
 |---|---|---|
@@ -23,17 +60,17 @@
 | **启动过程洁净（第 4 日补充）** | ✅ | 开场动画（影片包置空）、开机 logo（`SkipLogoLoad`）、**遭遇战载入画面**（`SkipLoadingScreen`：`LoadProgressManager::Draw` 直接返回）、**启动阶段声音**（`MuteBeforeMatch`：`VoicesEnabled`/`ScoresPresen` 置 0，进局恢复）、**进局前窗口不可见**（`HideUntilMatch`）。实测启动期间 `visible=False`，进局瞬间显示并直接是对局画面 |
 | **确定性 + 绘制开/关对照（第 4/5 日）** | ✅ | 局内随机数由 `Randomizer` 构造函数钩子钉死（`Seed=4242`）；按步对照：`SkipRender=0/1` 在帧 1/2/5/30/1000/20000 与"移动命令 +900 帧"后**关键状态与随机数哈希完全一致**（同模式复跑亦一致） |
 
-## 单实例验证入口（推荐日常用）
+## 原版单实例验证
 
 ```powershell
-pwsh scripts/verify_single.ps1 -InstanceDir .local\instances\inst09 [-SkipRender 1] [-Seed 4242]
+pwsh scripts/verify_single.ps1 -InstanceDir .local\instances\inst09 -SkipRender 1 -Seed 4242
 ```
 
 - **自带互斥体守卫**：机器上已有 `gamemd.exe` 在跑（例如用户自己的游戏）时**直接退出不启动**——AutoPlayMutex 会把新实例卡死在启动阶段；
 - 一次跑完：抓 t=3s / t=11s 窗口画面（验证没有开场动画）→ 等进局 → 打印帧号/种子/match_id/前几个实体 → 关键日志；
 - 结束时按路径校验停掉自己拉起的实例。
 
-## 快速开始
+## 原版实例准备示例
 
 ```powershell
 # 1) 准备基准副本（只读资源硬链接，可写文件复制）
@@ -52,14 +89,13 @@ py -3 tools/yr_launch.py --instance '.local\instances\inst01'
 ## 目录
 
 - `configs/` —— 集中配置：`gamemd_1001.json`（游戏身份、补丁地址、原始签名与替换字节）
-- `scripts/` —— 实例准备与配置（后续并入 `crates/runner`）
+- `scripts/` —— 实例准备与配置
 - `tools/` —— `yr_launch.py`（补丁启动器）、`win_debug_probe.py`（调试探针：模块/异常/API 断点/栈回溯）
 - `docs/` —— `architecture.md`（当前架构与关键机制）、`roadmap.md`（阶段、验收对照与缺口）、`tooling.md`（操作约定与陷阱：布局真源、挂钩边界、对照协议）、`performance.md`（可复算的吞吐与资源报告）、`mental-omega.md`（MO mod 版的接入现状：exe 兼容性、Ares/Phobos 冲突账、无窗口与多开做法、未完成项）
 - `.local/` —— 不入库：游戏副本、实例目录、分析产物、证据截图、第三方源码副本
 
 ## 约定
 
-- **默认不修改 `E:\RA2YR` 原版安装**；一切运行都在 `.local/` 的副本与实例目录内进行。
-  - 唯一已生效的例外（2026-10-13，经用户同意）：把原版的影片包 `movies01.mix / movies02.mix / movmd03.mix` **置空**以消除开场动画；原文件保存在 `E:\RA2YR\.movies_backup\`，用 `pwsh scripts/disable_movies.ps1 -GameDir 'E:\RA2YR' -Restore` 可一键还原。
+- 建议使用独立副本进行本地测试，保留原始安装与资源文件。
 - 补丁一律**先校验原始字节再写入**，不兼容即明确停止加载（见 `tools/yr_launch.py`）。
 - 游戏资源、日志、存档、构建产物留在 `.local/`，仓库只保留源码、配置与小型回归样本。

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""读取实例的帧边界观测快照（obs v14：实体表 + 类型目录 + 地形区 + 格边界/断电累计 + 控制权 + 部署状态 + 主要建筑）。seqlock 一致性读取。
+"""读取实例的帧边界观测快照（obs v14–v28）。seqlock 一致性读取。
 
 用法：
   py -3 tools/yr_observe.py --instance .local/instances/inst01 [--entities] [--limit 20]
@@ -14,7 +14,15 @@
   py -3 tools/yr_observe.py --instance DIR --canplace-cell 30 30    # 单格：这格能不能放
   py -3 tools/yr_observe.py --instance DIR --canplace-ppm out.pgm   # 可放掩码图（白=可放）
 
-布局版本：v14（2026-10-21 起）。更早布局不同，本工具会显式报错而不是误读（并顺手报存活段）。
+布局版本：v28。可读取 v14–v28，其他布局会显式报错。
+  v28 追加本机单位损失与成功间谍渗透事件。
+  v27 追加原生 PlanningNodes 任务目标；v26 追加原生 NavQueue，各导出至多 16 项并标记截断。
+  v25 扩展移动意图目标语义；v24 追加引擎格点目标与插件路径点。
+  v21 追加本地玩家累计未探索可玩格位图，与探索计数共用帧号，与合法坐标位图共用矩形。
+  v20 追加静态地面/水路通行位图；v19 追加本方资产损失记录。
+  v18 与 v17 字节布局相同；探索计数改用引擎真实的 AltCellFlags::Mapped。v17 的探索计数不可信。
+  v17 追加探索计数、建筑原生维修状态与生产暂停标志；v16 追加在产项目的支付额。
+  v15 相比 v14：主快照追加本房可建造表、当前在产建筑的可放置格、地图合法坐标位图。
   v14 相比 v13：实体追加 is_primary（建筑是否主要建筑）。
   v13 相比 v12：实体追加 can_deploy / is_deployed / deploy_state / deploy_kind（部署能力与状态）。
   v12 相比 v11：header 追加 user_input_locked / can_operate（战役 Lock/Unlock input 与等效输入门）。
@@ -79,9 +87,23 @@ k32.CreateFileMappingA.restype = wt.HANDLE
 k32.CreateFileMappingA.argtypes = [wt.HANDLE, ctypes.c_void_p, wt.DWORD, wt.DWORD, wt.DWORD, ctypes.c_char_p]
 k32.MapViewOfFile.restype = ctypes.c_void_p
 k32.MapViewOfFile.argtypes = [wt.HANDLE, wt.DWORD, wt.DWORD, wt.DWORD, ctypes.c_size_t]
+k32.CloseHandle.argtypes = [wt.HANDLE]
+k32.CloseHandle.restype = wt.BOOL
 
 MAGIC = 0x4F724152
-VERSION = 14
+VERSION = 28
+ROUTE_INTENTS_VERSION = 24
+NATIVE_GOAL_KIND_VERSION = 25
+NATIVE_NAV_QUEUE_VERSION = 26
+NATIVE_PLANNING_ROUTE_VERSION = 27
+COMBAT_EVENTS_VERSION = 28
+NATIVE_GOAL_NONE, NATIVE_GOAL_CELL, NATIVE_GOAL_OBJECT, NATIVE_GOAL_UNAVAILABLE = range(4)
+EXPLORATION_VERSION = 18
+ASSET_LOSSES_VERSION = 19
+CELL_PASSABILITY_VERSION = 20
+UNEXPLORED_VERSION = 21
+FULL_MAP_PLACEMENT_VERSION = 22
+PLAYABLE_AREA_VERSION = 23
 # v10（R7）：引擎模式枚举（yrpp/GeneralDefinitions.h:872 的 GameMode）
 #   -1 = 读不到（引擎未就绪）；0 战役 / 3 LAN / 4 Internet / 5 遭遇战
 MODE_NAMES = {-1: "unavailable", 0: "campaign", 3: "lan", 4: "internet", 5: "skirmish"}
@@ -168,6 +190,16 @@ TE_FLAGS = {1: "flammable", 2: "water", 4: "spawns_tiberium", 8: "veinhole", 16:
 # ---- 区段偏移 ----
 TYPE_ENTRY_FMT = "<" + ("l" * len(TYPE)) + ("%ds" % TYPE_NAME_LEN) + ("%ds" % TYPE_INI_NAME_LEN)
 TYPE_ENTRY_SIZE = struct.calcsize(TYPE_ENTRY_FMT)     # v9：120 B
+FMT_HEADER = struct.Struct("<II" + "i" * (len(HEADER) - 2))
+OBS_SEQ_OFF = 4 * HEADER.index("seq")
+OBS_FRAME_OFF = 4 * HEADER.index("frame")
+FMT_TYPE = struct.Struct(TYPE_ENTRY_FMT)
+FMT_HOUSE = struct.Struct("<" + "i" * len(HOUSE))
+FMT_ENTITY = struct.Struct("<" + "i" * len(ENT))
+OBS_HOUSE_COUNT_OFF = FMT_HEADER.size + MAX_TYPE * TYPE_ENTRY_SIZE
+OBS_ENTITY_OFF = OBS_HOUSE_COUNT_OFF + 4 + MAX_HOUSE * FMT_HOUSE.size
+_OBS_ENTITY_COUNT_INDEX = HEADER.index("entity_count")
+_OBS_TYPE_COUNT_INDEX = HEADER.index("type_count")
 TYPE_ENTRY_BODY = TYPE_ENTRY_FMT[1:]                 # 不带字节序前缀，供整体 FMT 拼接
 FMT = ("<II" + "l" * (len(HEADER) - 2)
        + TYPE_ENTRY_BODY * MAX_TYPE
@@ -232,6 +264,7 @@ ORE_CAP = 512 * 512
 ORE_OFF = LIVE_MIRROR_OFF + 4 * len(LIVE_MIRROR)
 ORE_CELL_OFF = ORE_OFF + ORE_HDR_SIZE
 FMT_ORE_HDR = "<%dI" % len(ORE_HDR)
+_ORE_CELLS_COUNT_OFF = 4 * ORE_HDR.index("ore_cells")
 # ---- v11（R1 正解）：原生侧栏枚举段 ----
 # 权威来源 SidebarClass::Instance（0x87F7E8）。侧栏槽位靠逐步造建筑解锁，
 # 所以这张表随局面进展增长 —— 这才是训练侧要的 sidebar_available。
@@ -246,7 +279,83 @@ SB_CAMEO_OFF = SB_OFF + SB_HDR_SIZE
 FMT_SB_HDR = "<%dl" % len(SB_HDR)
 FMT_SB_CAMEO = "<%dl" % (4 * SB_CAP)
 
-SIZE = SB_CAMEO_OFF + 4 * 4 * SB_CAP         # == 游戏侧 sizeof(ObsBlock)
+SIZE_V14 = SB_CAMEO_OFF + 4 * 4 * SB_CAP
+# v15：这张表由游戏发布，和头部、类型目录、生产队列共用主 seq。
+BUILDABILITY_HDR = ("state", "frame", "match_id", "house", "catalog_count",
+                    "catalog_stamp", "generation", "reserved")
+BUILDABILITY_OFF = SIZE_V14
+BUILDABILITY_FMT = struct.Struct("<8i")
+BUILDABILITY_MASK_OFF = BUILDABILITY_OFF + BUILDABILITY_FMT.size
+PLACEMENT_OFF = BUILDABILITY_MASK_OFF + MAX_TYPE
+PLACEMENT_HDR = ("state", "frame", "match_id", "house", "count", "reserved")
+PLACEMENT_FMT = struct.Struct("<6i")
+PLACEMENT_TYPES = 8
+PLACEMENT_CELLS = 128
+PLACEMENT_TYPE_HDR = ("ini_id", "type_hash", "frame", "count", "flags")
+PLACEMENT_TYPE_FMT = struct.Struct("<5i")
+PLACEMENT_CELL_FMT = struct.Struct("<hh")
+PLACEMENT_RECORD_SIZE = PLACEMENT_TYPE_FMT.size + PLACEMENT_CELLS * PLACEMENT_CELL_FMT.size
+COORDINATES_OFF = PLACEMENT_OFF + PLACEMENT_FMT.size + PLACEMENT_TYPES * PLACEMENT_RECORD_SIZE
+COORDINATES_HDR = ("state", "frame", "match_id", "origin_x", "origin_y", "width", "height", "reserved")
+COORDINATES_FMT = struct.Struct("<8i")
+COORDINATES_BITS_OFF = COORDINATES_OFF + COORDINATES_FMT.size
+PRODUCTION_PAYMENT_OFF = COORDINATES_BITS_OFF + (512 * 512 // 8)
+PRODUCTION_PAYMENT_FMT = struct.Struct("<2i")
+EXPLORATION_OFF = PRODUCTION_PAYMENT_OFF + PRODUCTION_PAYMENT_FMT.size
+EXPLORATION_FMT = struct.Struct("<5i")
+ASSET_LOSSES_OFF = EXPLORATION_OFF + EXPLORATION_FMT.size
+ASSET_LOSSES_FMT = struct.Struct("<5i")
+ASSET_LOSS_EVENT_FMT = struct.Struct("<iIii")
+ASSET_LOSS_HISTORY = 64
+ASSET_LOSS_REASONS = ("miner_destroyed", "building_destroyed", "building_transferred")
+CELL_PASSABILITY_OFF = ASSET_LOSSES_OFF + ASSET_LOSSES_FMT.size + ASSET_LOSS_HISTORY * ASSET_LOSS_EVENT_FMT.size
+CELL_PASSABILITY_HDR = ("match_id", "frame", "origin_x", "origin_y", "width", "height")
+CELL_PASSABILITY_FMT = struct.Struct("<6i")
+CELL_PASSABILITY_MASK_SIZE = 512 * 512 // 8
+CELL_PASSABILITY_GROUND_OFF = CELL_PASSABILITY_OFF + CELL_PASSABILITY_FMT.size
+CELL_PASSABILITY_WATER_OFF = CELL_PASSABILITY_GROUND_OFF + CELL_PASSABILITY_MASK_SIZE
+UNEXPLORED_OFF = CELL_PASSABILITY_WATER_OFF + CELL_PASSABILITY_MASK_SIZE
+FULL_MAP_PLACEMENT_OFF = UNEXPLORED_OFF + CELL_PASSABILITY_MASK_SIZE
+FULL_MAP_PLACEMENT_HDR = ("state", "match_id", "house", "frame", "count",
+                          "origin_x", "origin_y", "width", "height")
+FULL_MAP_PLACEMENT_FMT = struct.Struct("<9i")
+FULL_MAP_PLACEMENT_TYPE_HDR = ("ini_id", "type_hash", "frame", "flags", "count")
+FULL_MAP_PLACEMENT_TYPE_FMT = struct.Struct("<5i")
+FULL_MAP_PLACEMENT_RECORD_SIZE = FULL_MAP_PLACEMENT_TYPE_FMT.size + CELL_PASSABILITY_MASK_SIZE
+PLAYABLE_AREA_OFF = (FULL_MAP_PLACEMENT_OFF + FULL_MAP_PLACEMENT_FMT.size
+                     + PLACEMENT_TYPES * FULL_MAP_PLACEMENT_RECORD_SIZE)
+SIZE_V23 = PLAYABLE_AREA_OFF + CELL_PASSABILITY_MASK_SIZE
+ROUTE_INTENT_OFF = SIZE_V23
+ROUTE_INTENT_HDR = ("route_state", "route_frame", "route_match_id", "route_count", "route_capacity")
+ROUTE_INTENT_HDR_FMT = struct.Struct("<5i")
+ROUTE_INTENT_FMT = struct.Struct("<13i")
+ROUTE_INTENT_ROW_SIZE = ROUTE_INTENT_FMT.size
+ROUTE_INTENT_FMT_V25 = struct.Struct("<15i")
+ROUTE_INTENT_CAP = MAX_ENT
+ROUTE_INTENT_ROWS_OFF = ROUTE_INTENT_OFF + ROUTE_INTENT_HDR_FMT.size
+SIZE_V24 = ROUTE_INTENT_ROWS_OFF + ROUTE_INTENT_CAP * ROUTE_INTENT_ROW_SIZE
+SIZE_V25 = ROUTE_INTENT_ROWS_OFF + ROUTE_INTENT_CAP * ROUTE_INTENT_FMT_V25.size
+NATIVE_NAV_QUEUE_OFF = SIZE_V25
+NATIVE_NAV_QUEUE_HDR_FMT = struct.Struct("<5i")
+NATIVE_NAV_QUEUE_ROW_HDR_FMT = struct.Struct("<6i")
+NATIVE_NAV_TARGET_FMT = struct.Struct("<5i")
+NATIVE_NAV_QUEUE_TOKEN_CAP = 16
+NATIVE_NAV_QUEUE_ROW_SIZE = NATIVE_NAV_QUEUE_ROW_HDR_FMT.size + NATIVE_NAV_QUEUE_TOKEN_CAP * NATIVE_NAV_TARGET_FMT.size
+NATIVE_NAV_QUEUE_ROWS_OFF = NATIVE_NAV_QUEUE_OFF + NATIVE_NAV_QUEUE_HDR_FMT.size
+SIZE_V26 = NATIVE_NAV_QUEUE_ROWS_OFF + MAX_ENT * NATIVE_NAV_QUEUE_ROW_SIZE
+NATIVE_PLANNING_ROUTE_OFF = SIZE_V26
+NATIVE_PLANNING_ROUTE_ROWS_OFF = NATIVE_PLANNING_ROUTE_OFF + NATIVE_NAV_QUEUE_HDR_FMT.size
+SIZE_V27 = NATIVE_PLANNING_ROUTE_ROWS_OFF + MAX_ENT * NATIVE_NAV_QUEUE_ROW_SIZE
+COMBAT_EVENTS_OFF = SIZE_V27
+COMBAT_EVENTS_HDR_FMT = struct.Struct("<6i")
+COMBAT_EVENT_FMT = struct.Struct("<iIiii")
+COMBAT_EVENT_HISTORY = 256
+SIZE_V28 = COMBAT_EVENTS_OFF + COMBAT_EVENTS_HDR_FMT.size + COMBAT_EVENT_HISTORY * COMBAT_EVENT_FMT.size
+SIZE = SIZE_V28
+SUPPORTED_SIZES = {14: SIZE_V14, 15: PRODUCTION_PAYMENT_OFF, 16: EXPLORATION_OFF,
+                   17: ASSET_LOSSES_OFF, 18: ASSET_LOSSES_OFF, 19: CELL_PASSABILITY_OFF,
+                   20: UNEXPLORED_OFF, 21: FULL_MAP_PLACEMENT_OFF, 22: PLAYABLE_AREA_OFF, 23: SIZE_V23,
+                   24: SIZE_V24, 25: SIZE_V25, 26: SIZE_V26, 27: SIZE_V27, 28: SIZE_V28}
 
 SB_STATE = {0: "unavailable", 1: "ready"}
 
@@ -258,26 +367,35 @@ def ore(p, want_grid=True, tries=300):
     语义：ore_cell_value[i] = 该格矿**价值**（引擎 CellClass::GetContainedTiberiumValue 的口径，
     已压到 u16）；0 = 无矿。价值 / TiberiumClass::Value = 矿石「数量」，训练侧若要数量需除一下。
     """
-    a = b = None
-    base = ORE_OFF
     for _ in range(tries):
-        a = struct.unpack(FMT_ORE_HDR, ctypes.string_at(p + base, ORE_HDR_SIZE))
-        if a[0] & 1:
-            time.sleep(0.0005); continue
-        b = struct.unpack(FMT_ORE_HDR, ctypes.string_at(p + base, ORE_HDR_SIZE))
-        if a[0] == b[0]:
-            break
+        hdr = struct.unpack(FMT_ORE_HDR, ctypes.string_at(p + ORE_OFF, ORE_HDR_SIZE))
+        if not hdr[0] & 1:
+            count = max(0, min(hdr[7], ORE_CAP))
+            raw = ctypes.string_at(p + ORE_CELL_OFF, 2 * count) if want_grid else b""
+            if hdr[0] == ctypes.c_uint32.from_address(p + ORE_OFF).value:
+                return _decode_ore(hdr, raw, want_grid)
         time.sleep(0.0005)
-    out = dict(zip(ORE_HDR, b))
+    raise RuntimeError("ore: no consistent snapshot")
+
+
+def decode_ore(raw, want_grid=True):
+    """Decode ore from the same immutable copy as the main frame (OreTick runs under its seq)."""
+    hdr = struct.unpack_from(FMT_ORE_HDR, raw, ORE_OFF)
+    n = max(0, min(hdr[7], ORE_CAP))
+    grid = raw[ORE_CELL_OFF:ORE_CELL_OFF + 2 * n] if want_grid else b""
+    return _decode_ore(hdr, grid, want_grid)
+
+
+def _decode_ore(hdr, raw, want_grid):
+    out = dict(zip(ORE_HDR, hdr))
     # v10（R8）：预留字段的实际用途（索引不变，只是给了名字）
     out["ore_pass"] = out.pop("ore_reserved0", 0)      # 扫描轮次（每扫完一遍 +1）
     out["ore_done_frame"] = out.pop("ore_reserved1", -1)  # 上一遍扫完时的帧
     if not want_grid:
         return out
-    n = max(0, min(out["ore_cells"], ORE_CAP))
-    raw = ctypes.string_at(p + ORE_CELL_OFF, 2 * ORE_CAP)
-    grid = struct.unpack("%dH" % n, raw[: 2 * n]) if n else ()
-    out["mask"] = struct.pack("%dH" % n, *grid) if n else b""
+    n = len(raw) // 2
+    grid = struct.unpack("<%dH" % n, raw) if n else ()
+    out["mask"] = raw
     out["value"] = list(grid)
     w = out["ore_width"] or 1
     out["riched_cells"] = [
@@ -320,29 +438,33 @@ def sidebar(p, types=None, tries=200):
         time.sleep(0.0005)
     if hdr is None:
         raise RuntimeError("sidebar: no consistent snapshot (seq=%s)" % seq1)
+    return _decode_sidebar(struct.unpack(FMT_SB_HDR, hdr), cam, types)
 
-    out = dict(zip(SB_HDR, struct.unpack(FMT_SB_HDR, hdr)))
+
+def decode_sidebar(raw, types=None, *, by_kind_ini=None):
+    """Decode sidebar from an immutable copy of the main frame."""
+    return _decode_sidebar(struct.unpack_from(FMT_SB_HDR, raw, SB_OFF),
+                           memoryview(raw)[SB_CAMEO_OFF:SIZE_V14], types, by_kind_ini=by_kind_ini)
+
+
+def _decode_sidebar(hdr, cam, types, *, by_kind_ini=None):
+    out = dict(zip(SB_HDR, hdr))
     out["sb_tab_counts"] = [out.pop("sb_tab%d" % i) for i in range(4)]
     out["sb_state_name"] = SB_STATE.get(out["sb_state"], "unknown")
     out["sb_active"] = bool(out["sb_flags"] & 1)
-    vals = struct.unpack(FMT_SB_CAMEO, cam)
     n = max(0, min(out["sb_count"], SB_CAP))
     # 类型字典的 kind 与侧栏的 abs_type 是不同枚举，需要换算：
     #   obs kind: 1 建筑 2 载具 3 步兵 4 飞行器 5 超武
     #   侧栏 abs_type: 6 Building 7 BuildingType 15 Infantry 16 InfantryType
     #                 GeneralDefinitions.h：Unit=1 Aircraft=2 Building=6 Infantry=15 UnitType=40
     ABS_TO_KIND = {6: 1, 7: 1, 15: 3, 16: 3, 1: 2, 39: 2, 40: 2, 2: 4, 3: 4}
-    name_of = {}
-    if types:
-        for e in types:
-            name_of[(e.get("kind"), e.get("ini_id"))] = e
-            name_of[e.get("hash")] = e
+    if by_kind_ini is None:
+        by_kind_ini = {(e.get("kind"), e.get("ini_id")): e for e in (types or ())}
     items = []
     ABS_NAME = {7: "building", 16: "infantry", 40: "unit", 1: "unit", 2: "aircraft"}
     for i in range(n):
-        b = 4 * i
-        abs_type, idx, tab, cameo = vals[b], vals[b+1], vals[b+2], vals[b+3]
-        ent = name_of.get((ABS_TO_KIND.get(abs_type), idx)) or {}
+        abs_type, idx, tab, cameo = struct.unpack_from("<4i", cam, 16 * i)
+        ent = by_kind_ini.get((ABS_TO_KIND.get(abs_type), idx)) or {}
         items.append({
             "abs_type": abs_type,
             "abs_type_name": ABS_NAME.get(abs_type, "type%d" % abs_type),
@@ -373,7 +495,12 @@ def prodsupers(p, tries=300, types=None):
         time.sleep(0.0005)
     if buf is None:                       # 一直抢不到一致快照：明确报错，不要用未绑定变量
         raise RuntimeError("prodsupers: no consistent snapshot after %d tries (seq=%s)" % (tries, seq1))
-    vals = struct.unpack("<%dl" % (PROD_SIZE // 4), buf)
+    return decode_prodsupers(buf, types=types, offset=0)
+
+
+def decode_prodsupers(raw, types=None, *, offset=PROD_OFF):
+    """Decode production and superweapons from an immutable frame copy."""
+    vals = struct.unpack_from("<%dl" % (PROD_SIZE // 4), raw, offset)
     out = {"prod_count": vals[0], "prod_cap": vals[1], "super_count": vals[2], "super_cap": vals[3]}
     b = 4
     out["prod"] = [dict(zip(PROD, vals[b + i * len(PROD): b + (i + 1) * len(PROD)]))
@@ -390,6 +517,198 @@ def prodsupers(p, tries=300, types=None):
             hk = e["type_hash"]
             e["type_name"] = name_of.get(hk) or name_of.get(hk & 0xFFFFFFFF) or name_of.get((hk + (1 << 32)) & 0xFFFFFFFF) or "?"
     return out
+
+
+def decode_buildability(raw, version):
+    """Read the v15 publication's metadata and mask from the same frame copy."""
+    if version < 15 or len(raw) < PLACEMENT_OFF:
+        return None
+    out = dict(zip(BUILDABILITY_HDR, BUILDABILITY_FMT.unpack_from(raw, BUILDABILITY_OFF)))
+    out["mask"] = raw[BUILDABILITY_MASK_OFF:PLACEMENT_OFF]
+    return out
+
+
+def decode_placement(raw, version):
+    if version < 15 or len(raw) < COORDINATES_OFF:
+        return None
+    out = dict(zip(PLACEMENT_HDR, PLACEMENT_FMT.unpack_from(raw, PLACEMENT_OFF)))
+    if out["state"] != 1 or not 0 <= out["count"] <= PLACEMENT_TYPES:
+        return None
+    rows = []
+    for i in range(out["count"]):
+        offset = PLACEMENT_OFF + PLACEMENT_FMT.size + i * PLACEMENT_RECORD_SIZE
+        row = dict(zip(PLACEMENT_TYPE_HDR, PLACEMENT_TYPE_FMT.unpack_from(raw, offset)))
+        if not 0 <= row["count"] <= PLACEMENT_CELLS:
+            continue
+        start = offset + PLACEMENT_TYPE_FMT.size
+        end = start + row["count"] * PLACEMENT_CELL_FMT.size
+        row["cells"] = list(PLACEMENT_CELL_FMT.iter_unpack(memoryview(raw)[start:end]))
+        rows.append(row)
+    out["entries"] = rows
+    return out
+
+
+def decode_full_map_placement(raw, version, *, coordinates):
+    """Decode complete ready-building masks paired with native map coordinates."""
+    if version < FULL_MAP_PLACEMENT_VERSION or len(raw) < PLAYABLE_AREA_OFF or coordinates is None:
+        return None
+    out = dict(zip(FULL_MAP_PLACEMENT_HDR, FULL_MAP_PLACEMENT_FMT.unpack_from(raw, FULL_MAP_PLACEMENT_OFF)))
+    geometry = ("origin_x", "origin_y", "width", "height")
+    if (out["state"] != 1 or not 0 <= out["count"] <= PLACEMENT_TYPES or not out["match_id"]
+            or out["match_id"] != coordinates["match_id"] or not 0 <= coordinates["frame"] <= out["frame"]
+            or any(out[key] != coordinates[key] for key in geometry)):
+        return None
+    x, y, w, h = (out[key] for key in geometry)
+    legal = int.from_bytes(coordinates["bitmap"], "little")
+    mask_size = (w * h + 7) // 8
+    rows = []
+    for i in range(out["count"]):
+        offset = FULL_MAP_PLACEMENT_OFF + FULL_MAP_PLACEMENT_FMT.size + i * FULL_MAP_PLACEMENT_RECORD_SIZE
+        row = dict(zip(FULL_MAP_PLACEMENT_TYPE_HDR, FULL_MAP_PLACEMENT_TYPE_FMT.unpack_from(raw, offset)))
+        if row["flags"] != 7 or not 0 <= row["count"] <= w * h:
+            continue
+        offset += FULL_MAP_PLACEMENT_TYPE_FMT.size
+        bitmap = memoryview(raw)[offset:offset + mask_size]
+        bits = int.from_bytes(bitmap, "little")
+        if bits.bit_length() > w * h or bits & ~legal or bits.bit_count() != row["count"]:
+            continue
+        cells = []
+        for byte_index, byte in enumerate(bitmap):
+            while byte:
+                lowest_bit = byte & -byte
+                index = byte_index * 8 + lowest_bit.bit_length() - 1
+                cells.append((x + index % w, y + index // w))
+                byte ^= lowest_bit
+        row["cells"] = cells
+        rows.append(row)
+    return {**out, "entries": rows}
+
+
+def decode_coordinates(raw, version):
+    if version < 15 or len(raw) < PRODUCTION_PAYMENT_OFF:
+        return None
+    out = dict(zip(COORDINATES_HDR, COORDINATES_FMT.unpack_from(raw, COORDINATES_OFF)))
+    x, y, w, h = (out[k] for k in ("origin_x", "origin_y", "width", "height"))
+    if out["state"] != 1 or not (0 <= x < x+w <= 512 and 0 <= y < y+h <= 512):
+        return None
+    out["bitmap"] = raw[COORDINATES_BITS_OFF:COORDINATES_BITS_OFF + (w * h + 7) // 8]
+    return out
+
+
+def decode_cell_passability(raw, version):
+    """Read static navigation domains in the absolute coordinate frame."""
+    if version < CELL_PASSABILITY_VERSION or len(raw) < UNEXPLORED_OFF:
+        return None
+    header = dict(zip(CELL_PASSABILITY_HDR, CELL_PASSABILITY_FMT.unpack_from(raw, CELL_PASSABILITY_OFF)))
+    x, y, w, h = (header[k] for k in ("origin_x", "origin_y", "width", "height"))
+    if not header["match_id"] or header["frame"] < 0 or not (0 <= x < x + w <= 512 and 0 <= y < y + h <= 512):
+        return None
+    size = (w * h + 7) // 8
+    return {"ground": {**header, "bitmap": raw[CELL_PASSABILITY_GROUND_OFF:CELL_PASSABILITY_GROUND_OFF + size]},
+            "water": {**header, "bitmap": raw[CELL_PASSABILITY_WATER_OFF:CELL_PASSABILITY_WATER_OFF + size]}}
+
+
+def decode_production_payment(raw, version):
+    """Cash invested in the local player's live factory objects, before delivery."""
+    if version < 16 or len(raw) < EXPLORATION_OFF:
+        return None
+    paid, ready_paid = PRODUCTION_PAYMENT_FMT.unpack_from(raw, PRODUCTION_PAYMENT_OFF)
+    return (paid, ready_paid) if 0 <= ready_paid <= paid else None
+
+
+def decode_exploration(raw, version):
+    # v17 serialized the same fields, but tested CellClass::Flags rather than the
+    # AltFlags bit used by the engine's black shroud. Never score those samples.
+    if version < EXPLORATION_VERSION or len(raw) < ASSET_LOSSES_OFF:
+        return None
+    state, frame, match, cells, total = EXPLORATION_FMT.unpack_from(raw, EXPLORATION_OFF)
+    if state == 1 and frame >= 0 and match and 0 <= cells <= total <= 512 * 512 and total:
+        return dict(frame=frame, match_id=match & 0xFFFFFFFF, explored_cells=cells, playable_cells=total)
+    return None
+
+
+def decode_unexplored(raw, version, *, exploration, coordinates):
+    """Read the plane paired with this main snapshot's exploration count."""
+    if (version < UNEXPLORED_VERSION or len(raw) < FULL_MAP_PLACEMENT_OFF
+            or exploration is None or coordinates is None):
+        return None
+    legal_frame = coordinates["frame"]
+    if (not 0 <= legal_frame <= exploration["frame"]
+            or coordinates["match_id"] & 0xFFFFFFFF != exploration["match_id"]):
+        return None
+
+    legal = coordinates["bitmap"]
+    bitmap = raw[UNEXPLORED_OFF:UNEXPLORED_OFF + len(legal)]
+    bits = int.from_bytes(bitmap, "little")
+    remaining = exploration["playable_cells"] - exploration["explored_cells"]
+    cells = coordinates["width"] * coordinates["height"]
+    if bits.bit_length() > cells or bits & ~int.from_bytes(legal, "little") or bits.bit_count() != remaining:
+        return None
+    return {**coordinates, "frame": exploration["frame"], "bitmap": bitmap}
+
+
+def decode_playable_area(raw, version, *, exploration, coordinates, unexplored):
+    """Read the static area counted by the same native exploration scan."""
+    if (version < PLAYABLE_AREA_VERSION or len(raw) < SIZE_V23
+            or unexplored is None or exploration is None or coordinates is None):
+        return None
+    legal = coordinates["bitmap"]
+    bitmap = raw[PLAYABLE_AREA_OFF:PLAYABLE_AREA_OFF + len(legal)]
+    bits = int.from_bytes(bitmap, "little")
+    if (bits & ~int.from_bytes(legal, "little")
+            or int.from_bytes(unexplored["bitmap"], "little") & ~bits
+            or bits.bit_count() != exploration["playable_cells"]):
+        return None
+    return {**coordinates, "bitmap": bitmap}
+
+
+def decode_asset_losses(raw, version):
+    """The local player's proven losses, sampled independently of policy reads."""
+    if version < ASSET_LOSSES_VERSION or len(raw) < CELL_PASSABILITY_OFF:
+        return None
+    state, match, *counts = ASSET_LOSSES_FMT.unpack_from(raw, ASSET_LOSSES_OFF)
+    if state != 1 or not match or min(counts) < 0:
+        return None
+    total = sum(counts)
+    events = []
+    for index in range(max(0, total - ASSET_LOSS_HISTORY), total):
+        base = ASSET_LOSSES_OFF + ASSET_LOSSES_FMT.size
+        frame, uid, type_hash, kind = ASSET_LOSS_EVENT_FMT.unpack_from(
+            raw, base + index % ASSET_LOSS_HISTORY * ASSET_LOSS_EVENT_FMT.size)
+        if frame < 0 or not uid or not 1 <= kind <= len(ASSET_LOSS_REASONS):
+            return None
+        events.append(dict(sequence=index + 1, frame=frame, unique_id=uid, type_hash=type_hash,
+                           reason=ASSET_LOSS_REASONS[kind - 1]))
+    return dict(match_id=match & 0xFFFFFFFF, counts=dict(zip(ASSET_LOSS_REASONS, counts)), events=events)
+
+
+def decode_combat_events(raw, version):
+    """Decode the v28 append-only history of native mobile losses and spy infiltrations."""
+    if version < COMBAT_EVENTS_VERSION or len(raw) < SIZE_V28:
+        return None
+    state, match, total, capacity, mobile_destroyed, spy_infiltrations = \
+        COMBAT_EVENTS_HDR_FMT.unpack_from(raw, COMBAT_EVENTS_OFF)
+    if (state != 1 or not match or capacity != COMBAT_EVENT_HISTORY or min(
+            total, mobile_destroyed, spy_infiltrations) < 0
+            or total != mobile_destroyed + spy_infiltrations):
+        return None
+    first = max(0, total - capacity)
+    events = []
+    base = COMBAT_EVENTS_OFF + COMBAT_EVENTS_HDR_FMT.size
+    for index in range(first, total):
+        frame, uid, actor_hash, target_hash, kind = COMBAT_EVENT_FMT.unpack_from(
+            raw, base + index % capacity * COMBAT_EVENT_FMT.size)
+        if (frame < 0 or not uid or not actor_hash
+                or kind not in (1, 2) or (kind == 1 and target_hash != 0)
+                or (kind == 2 and target_hash == 0)):
+            return None
+        events.append(dict(sequence=index + 1, frame=frame, unique_id=uid,
+                           actor_type_hash=actor_hash, target_type_hash=target_hash, kind=kind))
+    return dict(match_id=match & 0xFFFFFFFF, total=total, capacity=capacity,
+                history_start_sequence=first + 1 if total else 0,
+                history_complete=total <= capacity,
+                counts=dict(mobile_destroyed=mobile_destroyed, spy_infiltrations=spy_infiltrations),
+                events=events)
 
 # ---- 放置查询读取（v8）----
 def place(p, tries=300, want_mask=True):
@@ -676,61 +995,205 @@ def attach(instance: str):
     h = k32.CreateFileMappingA(None, None, 0x04, 0, SIZE, name.encode())
     if not h:
         raise SystemExit("CreateFileMapping failed err=%d (name=%s, size=%d)" % (ctypes.get_last_error(), name, SIZE))
-    p = k32.MapViewOfFile(h, FILE_MAP_ALL_ACCESS, 0, 0, SIZE)
-    if not p:
+    try:
+        for size in sorted(set(SUPPORTED_SIZES.values()), reverse=True):
+            p = k32.MapViewOfFile(h, FILE_MAP_ALL_ACCESS, 0, 0, size)
+            if p:
+                return name, p
         raise SystemExit("MapViewOfFile failed err=%d (size=%d；若游戏用旧版 DLL 会映射失败)" % (ctypes.get_last_error(), SIZE))
-    return name, p
+    finally:
+        k32.CloseHandle(h)
 
 
 TYPE_FIELDS = len(TYPE) + 2      # 每个类型条目在 unpack 元组里占的元素数（8×long + name + ini_name）
 
 
-def _split_types(tuple_slice, base):
-    out = []
-    for i in range(MAX_TYPE):
-        off = base + i * TYPE_FIELDS
-        vals = tuple_slice[off: off + len(TYPE)]
-        name = tuple_slice[off + len(TYPE)].split(b"\0", 1)[0].decode("latin1", "replace")
-        ini = tuple_slice[off + len(TYPE) + 1].split(b"\0", 1)[0].decode("latin1", "replace")
-        e = dict(zip(TYPE, vals))
-        # R6：名字完整性 —— name_truncated=1 时靠 hash / ini_name / ini_id 指代，不再"看起来是完整名"
-        e["name_truncated"] = 1 if e["name_len"] >= TYPE_NAME_LEN else 0
-        e["name"] = name
-        e["ini_name"] = ini
-        out.append(e)
-    return out
-
-
 def snapshot(p, tries=300):
-    a = b = None
+    """Read the base snapshot from a live mapping (diagnostic tools)."""
+    seq = ctypes.c_int32.from_address(p + OBS_SEQ_OFF)
     for _ in range(tries):
-        a = struct.unpack(FMT, ctypes.string_at(p, FMT_SIZE))
-        if a[2] & 1:
-            time.sleep(0.0005); continue
-        b = struct.unpack(FMT, ctypes.string_at(p, FMT_SIZE))
-        if a[2] == b[2]:
-            break
+        before = seq.value
+        if not before & 1:
+            version = ctypes.c_uint32.from_address(p + 4).value
+            size = SUPPORTED_SIZES.get(version, FMT_SIZE) if version >= ROUTE_INTENTS_VERSION else FMT_SIZE
+            raw = ctypes.string_at(p, size)
+            if seq.value == before:
+                return decode_snapshot(raw)
         time.sleep(0.0005)
-    hdr = dict(zip(HEADER, b[:len(HEADER)]))
-    tb = len(HEADER)
-    tsplit = b[tb: tb + MAX_TYPE * TYPE_FIELDS]
-    types = _split_types(tsplit, 0)[: max(0, min(hdr["type_count"], MAX_TYPE))]
-    hb = tb + MAX_TYPE * TYPE_FIELDS
-    hcount = b[hb]
-    hb += 1
+    raise RuntimeError("obs: no consistent snapshot")
+
+
+def type_catalog_bytes(raw, type_count):
+    """Return the used type catalog rows in engine order."""
+    type_start = FMT_HEADER.size
+    type_end = type_start + max(0, min(type_count, MAX_TYPE)) * TYPE_ENTRY_SIZE
+    return bytes(memoryview(raw)[type_start:type_end])
+
+
+def copy_training_observation_sections(ptr, size):
+    """Copy only the sections used by the training reader, at their original offsets.
+
+    The caller validates the main, ore, and sidebar sequences before using these
+    sections. Terrain, diagnostic queries, and the liveness mirror have their
+    own readers and are not part of this copy.
+    """
+    header = ctypes.string_at(ptr, FMT_HEADER.size)
+    fields = FMT_HEADER.unpack(header)
+    type_count = max(0, min(fields[_OBS_TYPE_COUNT_INDEX], MAX_TYPE))
+    entity_count = max(0, min(fields[_OBS_ENTITY_COUNT_INDEX], MAX_ENT))
+    ore_header = ctypes.string_at(ptr + ORE_OFF, ORE_HDR_SIZE)
+    ore_count, = struct.unpack_from("<I", ore_header, _ORE_CELLS_COUNT_OFF)
+    ore_size = 2 * min(ore_count, ORE_CAP)
+    houses_size = OBS_ENTITY_OFF - OBS_HOUSE_COUNT_OFF
+    tail_size = min(size, ROUTE_INTENT_OFF) - SB_OFF
+    parts = (
+        (0, header),
+        (FMT_HEADER.size, ctypes.string_at(ptr + FMT_HEADER.size, type_count * TYPE_ENTRY_SIZE)),
+        (OBS_HOUSE_COUNT_OFF, ctypes.string_at(ptr + OBS_HOUSE_COUNT_OFF,
+                                             houses_size + entity_count * FMT_ENTITY.size)),
+        (PROD_OFF, ctypes.string_at(ptr + PROD_OFF, PROD_SIZE)),
+        (ORE_OFF, ore_header),
+        (ORE_CELL_OFF, ctypes.string_at(ptr + ORE_CELL_OFF, ore_size)),
+        (SB_OFF, ctypes.string_at(ptr + SB_OFF, tail_size)),
+    )
+    if size in (SIZE_V24, SIZE_V25, SIZE_V26, SIZE_V27):
+        route_header = ctypes.string_at(ptr + ROUTE_INTENT_OFF, ROUTE_INTENT_HDR_FMT.size)
+        state, _, _, count, capacity = ROUTE_INTENT_HDR_FMT.unpack(route_header)
+        stride = ROUTE_INTENT_FMT_V25.size if size >= SIZE_V25 else ROUTE_INTENT_ROW_SIZE
+        used = count * stride if state == 1 and 0 <= count <= min(capacity, ROUTE_INTENT_CAP) else 0
+        parts += ((ROUTE_INTENT_OFF, route_header),
+                  (ROUTE_INTENT_ROWS_OFF, ctypes.string_at(ptr + ROUTE_INTENT_ROWS_OFF, used)))
+    if size in (SIZE_V26, SIZE_V27):
+        queue_header = ctypes.string_at(ptr + NATIVE_NAV_QUEUE_OFF, NATIVE_NAV_QUEUE_HDR_FMT.size)
+        state, _, _, count, capacity = NATIVE_NAV_QUEUE_HDR_FMT.unpack(queue_header)
+        used = count * NATIVE_NAV_QUEUE_ROW_SIZE if state == 1 and 0 <= count <= min(capacity, MAX_ENT) else 0
+        parts += ((NATIVE_NAV_QUEUE_OFF, queue_header),
+                  (NATIVE_NAV_QUEUE_ROWS_OFF, ctypes.string_at(ptr + NATIVE_NAV_QUEUE_ROWS_OFF, used)))
+    if size == SIZE_V27:
+        planning_header = ctypes.string_at(ptr + NATIVE_PLANNING_ROUTE_OFF, NATIVE_NAV_QUEUE_HDR_FMT.size)
+        state, _, _, count, capacity = NATIVE_NAV_QUEUE_HDR_FMT.unpack(planning_header)
+        used = count * NATIVE_NAV_QUEUE_ROW_SIZE if state == 1 and 0 <= count <= min(capacity, MAX_ENT) else 0
+        parts += ((NATIVE_PLANNING_ROUTE_OFF, planning_header),
+                  (NATIVE_PLANNING_ROUTE_ROWS_OFF, ctypes.string_at(ptr + NATIVE_PLANNING_ROUTE_ROWS_OFF, used)))
+    return parts
+
+
+def decode_type_catalog(catalog):
+    types = []
+    for row in FMT_TYPE.iter_unpack(catalog):
+        item = dict(zip(TYPE, row[:-2]))
+        item["name_truncated"] = int(item["name_len"] >= TYPE_NAME_LEN)
+        item["name"] = row[-2].split(b"\0", 1)[0].decode("latin1")
+        item["ini_name"] = row[-1].split(b"\0", 1)[0].decode("latin1")
+        types.append(item)
+    return types
+
+
+def decode_native_nav_queues(view, hdr, in_bounds, *, section_offset=NATIVE_NAV_QUEUE_OFF,
+                             field_name="native_nav_queue"):
+    state, frame, match, count, capacity = NATIVE_NAV_QUEUE_HDR_FMT.unpack_from(view, section_offset)
+    if (state != 1 or frame != hdr["frame"] or match != hdr["match_id"]
+            or not 0 <= count <= min(capacity, MAX_ENT)):
+        return
+    entities = {(e["id"], e["unique_id"]): e for e in hdr["entities"]}
+    visible_ids = {e["id"] for e in hdr["entities"] if e["visible"] == 1}
+    for index in range(count):
+        offset = section_offset + NATIVE_NAV_QUEUE_HDR_FMT.size + index * NATIVE_NAV_QUEUE_ROW_SIZE
+        entity_id, unique_id, row_state, original_count, token_count, truncated = NATIVE_NAV_QUEUE_ROW_HDR_FMT.unpack_from(view, offset)
+        entity = entities.get((entity_id, unique_id))
+        if (entity is None or row_state != 1 or original_count < 0
+                or token_count != min(original_count, NATIVE_NAV_QUEUE_TOKEN_CAP)
+                or truncated != int(original_count > token_count)):
+            continue
+        offset += NATIVE_NAV_QUEUE_ROW_HDR_FMT.size
+        tokens = []
+        for token_index in range(token_count):
+            kind, x, y, valid, target_id = NATIVE_NAV_TARGET_FMT.unpack_from(view, offset + token_index * NATIVE_NAV_TARGET_FMT.size)
+            safe = (kind in (NATIVE_GOAL_CELL, NATIVE_GOAL_OBJECT) and valid == 1 and in_bounds(x, y)
+                    and (kind != NATIVE_GOAL_OBJECT or target_id > 0 and target_id in visible_ids))
+            tokens.append({"kind": kind if safe else NATIVE_GOAL_UNAVAILABLE,
+                           "valid": safe, "cell": {"x": x, "y": y} if safe else None,
+                           "target_id": target_id if safe and kind == NATIVE_GOAL_OBJECT else None})
+        entity.update({field_name: tokens, field_name + "_count": original_count,
+                       field_name + "_truncated": bool(truncated)})
+
+
+def decode_snapshot(raw, *, want_types=True):
+    """Decode only the used rows of an immutable base snapshot."""
+    hdr = dict(zip(HEADER, FMT_HEADER.unpack_from(raw)))
+    view = memoryview(raw)
+    if want_types:
+        hdr["types"] = decode_type_catalog(type_catalog_bytes(raw, hdr["type_count"]))
+    house_count_off = OBS_HOUSE_COUNT_OFF
+    hcount, = struct.unpack_from("<i", view, house_count_off)
+    house_start = house_count_off + 4
     hdr["obs_house_count"] = hcount
-    houses = []
-    for i in range(min(hcount, MAX_HOUSE)):
-        off = hb + i * len(HOUSE)
-        houses.append(dict(zip(HOUSE, b[off:off + len(HOUSE)])))
-    eb = hb + MAX_HOUSE * len(HOUSE)
-    ents = []
-    for i in range(min(hdr["entity_count"], MAX_ENT)):
-        off = eb + i * len(ENT)
-        ents.append(dict(zip(ENT, b[off:off + len(ENT)])))
-    hdr["obs_houses"] = houses
-    hdr["types"] = types
-    hdr["entities"] = ents
+    house_end = house_start + max(0, min(hcount, MAX_HOUSE)) * FMT_HOUSE.size
+    hdr["obs_houses"] = [dict(zip(HOUSE, row))
+                         for row in FMT_HOUSE.iter_unpack(view[house_start:house_end])]
+    entity_start = OBS_ENTITY_OFF
+    entity_end = entity_start + max(0, min(hdr["entity_count"], MAX_ENT)) * FMT_ENTITY.size
+    hdr["entities"] = [dict(zip(ENT, row))
+                       for row in FMT_ENTITY.iter_unpack(view[entity_start:entity_end])]
+    # v25 changes only the stride of the v24 tail. Require its exact layout;
+    # a truncated v25 snapshot must never fall back to the v24 row format.
+    version = hdr["version"]
+    if version in (ROUTE_INTENTS_VERSION, NATIVE_GOAL_KIND_VERSION, NATIVE_NAV_QUEUE_VERSION,
+                   NATIVE_PLANNING_ROUTE_VERSION) and len(view) >= SUPPORTED_SIZES[version]:
+        extended = version >= NATIVE_GOAL_KIND_VERSION
+        fmt = ROUTE_INTENT_FMT_V25 if extended else ROUTE_INTENT_FMT
+        bounds = ((hdr["map_min_x"], hdr["map_min_y"], hdr["map_max_x"], hdr["map_max_y"])
+                  if hdr.get("map_bounds_valid") == 1 else None)
+        in_bounds = lambda x, y: (0 <= x < 512 and 0 <= y < 512 and
+                                  (bounds is None or bounds[0] <= x <= bounds[2]
+                                   and bounds[1] <= y <= bounds[3]))
+        route_hdr = ROUTE_INTENT_HDR_FMT.unpack_from(view, ROUTE_INTENT_OFF)
+        state, route_frame, route_match, route_count, route_capacity = route_hdr
+        hdr["route_intents_state"] = state
+        hdr["route_intents_frame"] = route_frame
+        hdr["route_intents_match_id"] = route_match
+        intents = {}
+        if (state == 1 and route_frame == hdr["frame"] and route_match == hdr["match_id"]
+                and 0 <= route_count <= min(route_capacity, ROUTE_INTENT_CAP)):
+            start = ROUTE_INTENT_ROWS_OFF
+            end = start + route_count * fmt.size
+            visible_entity_ids = {e["id"] for e in hdr["entities"] if e["visible"] == 1} if extended else set()
+            for row in fmt.iter_unpack(view[start:end]):
+                if extended:
+                    entity_id, unique_id, kind, gx, gy, goal_valid, target_id, count, next_index, *points = row
+                    if kind in (NATIVE_GOAL_NONE, NATIVE_GOAL_UNAVAILABLE):
+                        goal_valid = 0
+                    elif (kind not in (NATIVE_GOAL_CELL, NATIVE_GOAL_OBJECT) or goal_valid != 1
+                          or not in_bounds(gx, gy)):
+                        kind = goal_valid = None
+                else:
+                    entity_id, unique_id, gx, gy, goal_valid, count, next_index, *points = row
+                route_valid = ((count == 0 and next_index == 0 or 0 <= next_index < count <= 3)
+                               and all(in_bounds(points[i], points[i+1]) for i in range(0, 2 * count, 2)))
+                route = (tuple((points[i], points[i + 1]) for i in range(0, 2 * count, 2))
+                         if route_valid else None)
+                intent = {
+                    "native_goal_valid": bool(goal_valid) if goal_valid in (0, 1) else None,
+                    "native_goal_x": gx if goal_valid == 1 else None,
+                    "native_goal_y": gy if goal_valid == 1 else None,
+                    "route_count": count if route_valid else None,
+                    "route_next": next_index if route_valid else None,
+                    "route_points": route,
+                }
+                if extended:
+                    intent["native_goal_kind"] = kind
+                    intent["native_goal_target_id"] = (target_id if kind == NATIVE_GOAL_OBJECT and target_id > 0
+                                                       and target_id in visible_entity_ids else None)
+                intents[(entity_id, unique_id)] = intent
+        for entity in hdr["entities"]:
+            intent = intents.get((entity.get("id"), entity.get("unique_id")))
+            if intent:
+                entity.update(intent)
+        if version >= NATIVE_NAV_QUEUE_VERSION:
+            decode_native_nav_queues(view, hdr, in_bounds)
+        if version >= NATIVE_PLANNING_ROUTE_VERSION:
+            decode_native_nav_queues(view, hdr, in_bounds, section_offset=NATIVE_PLANNING_ROUTE_OFF,
+                                     field_name="native_planning_route")
     # v10（R7）：模式名（-1 = 读不到，不要当成战役）
     hdr["mode_name"] = MODE_NAMES.get(hdr.get("mode"), "unknown")
     return hdr
@@ -979,7 +1442,7 @@ def main():
                           "name": name, "live": extra,
                           "raw": {k: snap[k] for k in HEADER}}, ensure_ascii=False))
         return 2
-    if snap["version"] != VERSION:
+    if snap["version"] not in SUPPORTED_SIZES:
         # R2/R5：主段不可用时也要能说清"为什么"——顺手把存活段一并报出来
         try:
             extra = alive_report(ns.instance, seconds=0.0)
@@ -1160,7 +1623,7 @@ def main():
         ps2 = prodsupers(p)
         out["prod_count"] = ps2["prod_count"]
         out["super_count"] = ps2["super_count"]
-        out["layout_size"] = SIZE
+        out["layout_size"] = SUPPORTED_SIZES[s["version"]]
         # v9：停更原因（R2：主段冻结时也说得清为什么）+ 建造查询状态（R1）
         out["live"] = live_mirror(p)
         bs = build(p, want_mask=False)

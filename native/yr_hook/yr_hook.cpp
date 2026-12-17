@@ -1068,6 +1068,26 @@ struct ObsLossEvent {
     long frame, unique_id, type_hash, kind;  // 1=miner destroyed, 2=building destroyed, 3=transferred
 };
 
+// v28: native evidence for owned mobile-unit losses and successful spy infiltrations.
+// Event kind 1 stores the lost mobile type in actor_type_hash. Kind 2 stores SPY in
+// actor_type_hash and the infiltrated building type in target_type_hash.
+static constexpr int kObsCombatEventHistory = 256;
+static constexpr long kCombatEventMobileDestroyed = 1;
+static constexpr long kCombatEventSpyInfiltration = 2;
+struct ObsCombatEvent {
+    long frame;
+    unsigned long unique_id; // lost unit for kind 1, infiltrated building for kind 2
+    long actor_type_hash;
+    long target_type_hash;
+    long kind;
+};
+static_assert(sizeof(ObsCombatEvent) == 20);
+struct ObsCombatEvents {
+    long state, match_id, total, capacity, mobile_destroyed, spy_infiltrations;
+    ObsCombatEvent events[kObsCombatEventHistory];
+};
+static_assert(sizeof(ObsCombatEvents) == 5144);
+
 struct ObsBlock
 {
     unsigned int magic;          // 'RArO'
@@ -1279,6 +1299,7 @@ struct ObsBlock
     long planning_route_state, planning_route_frame, planning_route_match_id;
     long planning_route_count, planning_route_capacity;
     ObsNativeQueue planning_routes[kObsEntityCap];
+    ObsCombatEvents combat_events; // v28 append-only combat and infiltration event history
 };
 static_assert(offsetof(ObsBlock, current_build) == 4039152);
 static_assert(offsetof(ObsBlock, current_placement) == 4041232);
@@ -1294,9 +1315,10 @@ static_assert(offsetof(ObsBlock, route_state) == 4472820);
 static_assert(offsetof(ObsBlock, nav_queue_state) == 4472820 + 20 + kObsEntityCap * 60);
 static_assert(sizeof(ObsBlock::ObsNativeQueue) == 344);
 static_assert(offsetof(ObsBlock, planning_route_state) == 11091996);
-static_assert(sizeof(ObsBlock) == 16728112);
+static_assert(offsetof(ObsBlock, combat_events) == 16728112);
+static_assert(sizeof(ObsBlock) == 16733256);
 // The instance launcher also looks for the literal layout marker in the DLL.
-#define RA_R_OBS_VERSION 27
+#define RA_R_OBS_VERSION 28
 #define RA_R_STRINGIFY_IMPL(value) #value
 #define RA_R_STRINGIFY(value) RA_R_STRINGIFY_IMPL(value)
 static const unsigned int kObsVersion = RA_R_OBS_VERSION;
@@ -1441,6 +1463,7 @@ void EnsureObs()
     g_obs->max_entities = kObsEntityCap;
     LogFmt("obs: aircraft-reward-telemetry v2");
     LogFmt("obs: asset-loss-reward-telemetry v1");
+    LogFmt("obs: combat-event-reward-telemetry v1");
     LogFmt("obs: placement-shroud-guard v1");
     LogFmt("obs: shared memory '%s' ready (layout v" RA_R_STRINGIFY(RA_R_OBS_VERSION) ", sizeof=%u, typeEntry=%u, typeCap=%ld, entityCap=%ld, maxEntities=%d, terrCap=%ld, prodCap=%ld, superCap=%ld, placeCap=%ld, buildCap=%ld, oreCap=%ld)",
            name, (unsigned)sizeof(ObsBlock), (unsigned)sizeof(ObsTypeEntry), kObsTypeCap, kObsEntityCap,
@@ -4448,6 +4471,7 @@ static bool HasBuildingDeployRelocation(UnitClass const& unit, long entityId)
 struct OwnAssetLife {
     TechnoTypeClass const* type;
     long typeHash;
+    long whatami;
     bool building;
     bool selling;
 };
@@ -4455,6 +4479,73 @@ static std::unordered_map<unsigned long, OwnAssetLife> g_observedOwnAssets;
 static std::unordered_set<unsigned long> g_confirmedOwnDeaths;
 static long g_lossCounts[3]{};
 static ObsLossEvent g_lossHistory[kObsLossHistory]{};
+static long g_combatEventsMatchId = -1;
+static long g_combatEventsTotal = 0;
+static long g_combatMobileDestroyed = 0;
+static long g_combatSpyInfiltrations = 0;
+static ObsCombatEvent g_combatEventHistory[kObsCombatEventHistory]{};
+
+static void ResetCombatEvents(long matchId)
+{
+    g_combatEventsMatchId = matchId;
+    g_combatEventsTotal = 0;
+    g_combatMobileDestroyed = 0;
+    g_combatSpyInfiltrations = 0;
+    memset(g_combatEventHistory, 0, sizeof(g_combatEventHistory));
+}
+
+static void RecordCombatEvent(long kind, unsigned long uid, long actorTypeHash, long targetTypeHash)
+{
+    if (!g_ctrl || !g_ctrl->inMatch || !g_ctrl->matchId || !uid
+        || (kind != kCombatEventMobileDestroyed && kind != kCombatEventSpyInfiltration))
+        return;
+    if (g_combatEventsMatchId != g_ctrl->matchId)
+        ResetCombatEvents(g_ctrl->matchId);
+    long const frame = *reinterpret_cast<volatile long*>(0xA8ED84u);
+    g_combatEventHistory[g_combatEventsTotal % kObsCombatEventHistory] =
+        {frame, uid, actorTypeHash, targetTypeHash, kind};
+    ++g_combatEventsTotal;
+    if (kind == kCombatEventMobileDestroyed)
+        ++g_combatMobileDestroyed;
+    else
+        ++g_combatSpyInfiltrations;
+}
+
+static void PublishCombatEvents()
+{
+    if (!g_obs)
+        return;
+    auto& out = g_obs->combat_events;
+    out.state = g_ctrl && g_ctrl->inMatch && g_ctrl->matchId ? 1 : 0;
+    out.match_id = g_ctrl ? g_ctrl->matchId : 0;
+    out.total = g_combatEventsTotal;
+    out.capacity = kObsCombatEventHistory;
+    out.mobile_destroyed = g_combatMobileDestroyed;
+    out.spy_infiltrations = g_combatSpyInfiltrations;
+    memcpy(out.events, g_combatEventHistory, sizeof(g_combatEventHistory));
+}
+
+static bool IsMobileAssetKind(AbstractType kind)
+{
+    return kind == AbstractType::Unit || kind == AbstractType::Infantry
+        || kind == AbstractType::Aircraft;
+}
+
+static bool IsMinerType(AbstractType kind, TechnoTypeClass const* type)
+{
+    return type && (type->ResourceGatherer
+        || (kind == AbstractType::Unit && static_cast<UnitTypeClass const*>(type)->Harvester));
+}
+
+static void RecordSuccessfulSpyInfiltration(BuildingClass* building, HouseClass* infiltrator)
+{
+    HouseClass* const me = HouseClass::CurrentPlayer;
+    if (!building || !building->Owner || !building->Type || !me || infiltrator != me
+        || me->IsAlliedWith(building->Owner))
+        return;
+    RecordCombatEvent(kCombatEventSpyInfiltration, building->UniqueID,
+                      (long)Fnv1a("SPY"), (long)Fnv1a(building->Type->Name));
+}
 
 static void RecordOwnAssetLoss(unsigned long uid, long typeHash, long kind)
 {
@@ -4467,7 +4558,8 @@ static void RecordOwnAssetLoss(unsigned long uid, long typeHash, long kind)
 static void ObserveOwnAssetLife(TechnoClass& entity, HouseClass const* own, HouseClass const* player)
 {
     const AbstractType kind = entity.WhatAmI();
-    if (kind != AbstractType::Building && kind != AbstractType::Unit)
+    const bool building = kind == AbstractType::Building;
+    if (!building && !IsMobileAssetKind(kind))
         return;
     const unsigned long uid = entity.UniqueID;
     if (g_confirmedOwnDeaths.find(uid) != g_confirmedOwnDeaths.end())
@@ -4485,7 +4577,13 @@ static void ObserveOwnAssetLife(TechnoClass& entity, HouseClass const* own, Hous
                 RecordOwnAssetLoss(uid, prior.typeHash, 3);
             else if (type == prior.type && own == player && !alive && !prior.selling && !selling) {
                 g_confirmedOwnDeaths.insert(uid);
-                RecordOwnAssetLoss(uid, prior.typeHash, prior.building ? 2 : 1);
+                if (prior.building) {
+                    RecordOwnAssetLoss(uid, prior.typeHash, 2);
+                } else {
+                    RecordCombatEvent(kCombatEventMobileDestroyed, uid, prior.typeHash, 0);
+                    if (IsMinerType(static_cast<AbstractType>(prior.whatami), prior.type))
+                        RecordOwnAssetLoss(uid, prior.typeHash, 1);
+                }
             }
             g_observedOwnAssets.erase(it);
         } else {
@@ -4495,9 +4593,8 @@ static void ObserveOwnAssetLife(TechnoClass& entity, HouseClass const* own, Hous
     }
     // Undelivered factory objects are in limbo too; they have never been controlled.
     // After registering a live local asset, its subsequent dead state is valid even in limbo.
-    if (own == player && type && uid > 0 && alive && !entity.InLimbo
-        && (kind == AbstractType::Building || type->ResourceGatherer || static_cast<UnitTypeClass const*>(type)->Harvester)) {
-        g_observedOwnAssets.emplace(uid, OwnAssetLife{type, (long)Fnv1a(type->Name), kind == AbstractType::Building, selling});
+    if (own == player && type && uid > 0 && alive && !entity.InLimbo) {
+        g_observedOwnAssets.emplace(uid, OwnAssetLife{type, (long)Fnv1a(type->Name), (long)kind, building, selling});
     }
 }
 
@@ -4516,7 +4613,9 @@ static void ObserveRegisteredDestruction(TechnoClass* victim)
         return;
     }
     const AbstractType kind = victim->WhatAmI();
-    if (kind != AbstractType::Building && kind != AbstractType::Unit)
+    const bool building = kind == AbstractType::Building;
+    const bool mobile = IsMobileAssetKind(kind);
+    if (!building && !mobile)
         return;
     const unsigned long uid = victim->UniqueID;
     if (!uid || g_confirmedOwnDeaths.find(uid) != g_confirmedOwnDeaths.end())
@@ -4524,14 +4623,20 @@ static void ObserveRegisteredDestruction(TechnoClass* victim)
     const auto it = g_observedOwnAssets.find(uid);
     auto* const type = static_cast<TechnoTypeClass const*>(victim->GetType());
     if (!type || (it == g_observedOwnAssets.end() && victim->InLimbo)
-        || (kind == AbstractType::Unit && !type->ResourceGatherer && !static_cast<UnitTypeClass const*>(type)->Harvester)
-        || (kind == AbstractType::Building && (victim->GetCurrentMission() == Mission::Selling
+        || (building && (victim->GetCurrentMission() == Mission::Selling
             || (it != g_observedOwnAssets.end() && it->second.selling))))
         return;
     g_confirmedOwnDeaths.insert(uid);
     if (it != g_observedOwnAssets.end())
         g_observedOwnAssets.erase(it);
-    RecordOwnAssetLoss(uid, (long)Fnv1a(type->Name), kind == AbstractType::Building ? 2 : 1);
+    long const typeHash = (long)Fnv1a(type->Name);
+    if (building)
+        RecordOwnAssetLoss(uid, typeHash, 2);
+    else {
+        RecordCombatEvent(kCombatEventMobileDestroyed, uid, typeHash, 0);
+        if (IsMinerType(kind, type))
+            RecordOwnAssetLoss(uid, typeHash, 1);
+    }
 }
 
 #include "campaign_destructions.inc"
@@ -4708,6 +4813,7 @@ void WriteObs()
         g_observedOwnAssets.clear();
         g_confirmedOwnDeaths.clear();
         memset(g_lossCounts, 0, sizeof(g_lossCounts));
+        ResetCombatEvents(g_obs->match_id);
         g_obs->losses_match_id = g_obs->match_id;
         g_obs->losses_miner = g_obs->losses_building = g_obs->losses_transferred = 0;
     }
@@ -5259,6 +5365,7 @@ void WriteObs()
         g_obs->losses_transferred = g_lossCounts[2];
         memcpy(g_obs->losses, g_lossHistory, sizeof(g_lossHistory));
     }
+    PublishCombatEvents();
     // At the cap, we cannot prove the absence of a hostile near any airfield.
     if (n >= g_obsMaxEntities) {
         for (int i = 0; i < n; ++i)
@@ -8466,6 +8573,16 @@ DEFINE_HOOK(0x703230, YRHook_ObserveDestruction, 0x6)
         ObserveCampaignDestruction(victim, attacker);
     }
     ObserveRegisteredDestruction(victim);
+    return 0;
+}
+
+// BuildingClass::InfiltratedBy is reached only after the engine accepts an
+// infantry infiltration. Phobos' wrapper calls this original entry directly.
+DEFINE_HOOK(0x4571E0, YRHook_ObserveSpyInfiltration, 0x5)
+{
+    GET(BuildingClass*, building, ECX);
+    GET_STACK(HouseClass*, infiltrator, 0x4);
+    RecordSuccessfulSpyInfiltration(building, infiltrator);
     return 0;
 }
 

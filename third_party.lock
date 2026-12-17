@@ -13,9 +13,9 @@ notes       = 仅借鉴补丁语义与地址；本仓库不复制其代码树。
 local_copy  = .local/analysis/_src/yrpp-spawner-main（不入库）
 
 [syringe / syringeex]
-repo        = https://github.com/Phobos-developers/Syringe（现重定向至 SyringeEx）
+repo        = https://github.com/Phobos-developers/SyringeEx
 commit      = 535056d3
-license     = GPL-3.0
+license     = LGPL-3.0
 used_for    = 注入机制（CreateProcess(SUSPENDED|DEBUG_ONLY_THIS_PROCESS) + 入口点 INT3 + LoadLibrary 自举）、
               .syhks00 / .syexe00 元数据格式
 local_tool  = .local/tools/Syringe.exe（来自本机 E:\Mental Omega 的 "Syringe 0.7.3.0 mo"，仅支持旧式 .inj，不识别 .syhks00，已弃用）
@@ -40,7 +40,15 @@ notes       = 钩子元数据写入 .syhks00；宿主校验 .syexe00 + SyringeHa
 repo        = https://github.com/Phobos-developers/Phobos
 commit      = 388a46bf
 license     = GPL-3.0
-used_for    = 参考逐帧控制与已定位的原版流程；逐项区分原版行为与扩展行为
+used_for    = 参考帧控制、供电状态、矿物价值与运输载具登乘逻辑，核对原版与扩展行为
+notes       = 感谢 Phobos 开发团队与贡献者。运行时诊断会检查 Phobos.dll 的加载状态。
+
+[ares]
+repo        = https://github.com/Ares-Developers/Ares
+docs        = https://ares-developers.github.io/Ares-docs/
+used_for    = 兼容 Ares 的侧栏图标列表、建筑放置与超级武器目标判定
+notes       = 感谢 Ares 开发团队与贡献者。兼容处理见 native/yr_hook/yr_hook.cpp 和 docs/mental-omega.md。
+              Ares.dll 由游戏模组环境提供，本仓库未收录该二进制文件。
 
 [cnc-ddraw]
 repo        = https://github.com/FunkyFr3sh/cnc-ddraw（本机随副本自带 ddraw.dll，未改源码）

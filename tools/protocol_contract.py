@@ -15,8 +15,8 @@ import yr_observe as y   # noqa: E402
 
 EXPECT = {
     "MAGIC": 0x4F724152,
-    "VERSION": 27,
-    "SIZE": 16728112,         # == 游戏侧 sizeof(ObsBlock)
+    "VERSION": 28,
+    "SIZE": 16733256,         # == 游戏侧 sizeof(ObsBlock)
     "SIZE_V14": 4039152,
     "ROUTE_INTENT_OFF": 4472820,
     "ROUTE_INTENT_ROWS_OFF": 4472840,
@@ -25,8 +25,13 @@ EXPECT = {
     "SIZE_V24": 5324808,
     "SIZE_V25": 5455880,
     "SIZE_V26": 11091996,
+    "SIZE_V27": 16728112,
     "NATIVE_PLANNING_ROUTE_OFF": 11091996,
     "NATIVE_NAV_QUEUE_ROW_SIZE": 344,
+    "COMBAT_EVENTS_OFF": 16728112,
+    "COMBAT_EVENTS_HDR_SIZE": 24,
+    "COMBAT_EVENT_SIZE": 20,
+    "COMBAT_EVENT_HISTORY": 256,
     "PLACE_OFF": 3243544,     # 放置查询段起始（v14 实体 +4 B，整体后移）
     "BUILD_OFF": 3505752,     # 建造可用性段起始（紧跟放置掩码）
     "LIVE_MIRROR_OFF": 3509912,   # 停更镜像（主 seqlock 之外写）
@@ -66,8 +71,13 @@ def check_static() -> list:
         "SIZE_V24": y.SIZE_V24,
         "SIZE_V25": y.SIZE_V25,
         "SIZE_V26": y.SIZE_V26,
+        "SIZE_V27": y.SIZE_V27,
         "NATIVE_PLANNING_ROUTE_OFF": y.NATIVE_PLANNING_ROUTE_OFF,
         "NATIVE_NAV_QUEUE_ROW_SIZE": y.NATIVE_NAV_QUEUE_ROW_SIZE,
+        "COMBAT_EVENTS_OFF": y.COMBAT_EVENTS_OFF,
+        "COMBAT_EVENTS_HDR_SIZE": y.COMBAT_EVENTS_HDR_FMT.size,
+        "COMBAT_EVENT_SIZE": y.COMBAT_EVENT_FMT.size,
+        "COMBAT_EVENT_HISTORY": y.COMBAT_EVENT_HISTORY,
         "MAX_TYPE": y.MAX_TYPE, "MAX_ENT": y.MAX_ENT,
         "len(TYPE)": len(y.TYPE), "len(ENT)": len(y.ENT),
         "len(HEADER)": len(y.HEADER), "len(HOUSE)": len(y.HOUSE), "MAX_HOUSE": y.MAX_HOUSE,
@@ -98,8 +108,11 @@ def check_static() -> list:
     if calc != y.SIZE_V26:
         bad.append("v26 尾部尺寸自洽失败：%d != %d" % (calc, y.SIZE_V26))
     calc = y.NATIVE_PLANNING_ROUTE_OFF + y.NATIVE_NAV_QUEUE_HDR_FMT.size + y.MAX_ENT * y.NATIVE_NAV_QUEUE_ROW_SIZE
+    if calc != y.SIZE_V27:
+        bad.append("v27 尾部尺寸自洽失败：%d != %d" % (calc, y.SIZE_V27))
+    calc = y.COMBAT_EVENTS_OFF + y.COMBAT_EVENTS_HDR_FMT.size + y.COMBAT_EVENT_HISTORY * y.COMBAT_EVENT_FMT.size
     if calc != y.SIZE or y.SUPPORTED_SIZES.get(y.VERSION) != y.SIZE:
-        bad.append("v27 尾部尺寸自洽失败：%d != %d" % (calc, y.SIZE))
+        bad.append("v28 尾部尺寸自洽失败：%d != %d" % (calc, y.SIZE))
     return bad
 
 

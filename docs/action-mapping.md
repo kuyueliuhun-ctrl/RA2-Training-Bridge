@@ -24,12 +24,12 @@
 | 12 | unload | 🟡 通道就绪，未实测 | `mission Unload`(16) + 目标 | — |
 | 13 | assign_group | ❌ 未实现 | 无（需 `TechnoClass::Group` 字段） | — |
 | 14 | assign_group_batch | ❌ 未实现 | 无（= 13 的循环） | — |
-| 15 | deploy | ✅ 已实现 | opcode 4 → Unit `TryToDeploy`/`Deploy`；Infantry/Building `ClickedEvent(EventType::Deploy)` | MCV 建筑 0→1、GI 部署/收起、兵营切主要建筑 ✓ |
+| 15 | deploy | ✅ 已实现 | opcode 4 → MCV 原生 `TryToDeploy`；其他支持部署的单位/建筑走 `ClickedEvent(EventType::Deploy)` | MCV 展开、GI 部署/收起、切主要工厂 |
 | 16 | explore | ❌ 无专用接口 | **由 move 承载**（航点规划）/ 或 `mission Hunt`(15) | Hunt=15 ✓ |
 | 17 | produce | ⚠️ 已实现但**危险** | opcode 5 → `DemandProduction`+`Unsuspend` | 3/4 崩（§2.7） |
 | 18 | auto_attack | ❌ 未实现 | **由 attack + guard 承载** | — |
 | 19 | hunt | ✅ 已实现 | `mission Hunt`(15) | obs `mission=15` ✓ |
-| 20 | place_building | 🟡 已实现，未复测 | opcode 6 → `CanPlaceHere` + `Unlimbo` | 缺「完工待放」样本 |
+| 20 | place_building | ✅ 已实现 | opcode 6 → 匹配已完工待放的建筑 + `CanPlaceHere` + `Unlimbo` | 按类型与指定地基原点放置 |
 | 21 | support_power | ❌ 未实现 | 无（`SuperClass::ClickFire` 0x6CB920 已验证可调） | — |
 
 **计数**：✅ 已实现且本轮实测 **7** 个（3/4/5/6/11/15/19）；🟡 通道就绪、本轮未实测 **8** 个（1/2/7/8/9/10/12/20）；
@@ -60,7 +60,7 @@
 | `move` | opcode 1，`p1/p2` = 目标格 | ① 只给格坐标，**不给「到达」回执**（要靠 obs 位置或 `mission` 变化判断）；② 目标格越界 → `-4`；③ 路径不可达（水/墙）引擎自己处理，**不报错**（任务会失败但没有回执）；④ 不给编队/多单位同下（训练侧循环） |
 | `attack` | opcode 2，`p1` = 目标实体 id | ① `ObsFilter=1` 时**看不见的目标拿不到 id** ⇒ 训练侧不能「打看不见的敌人」（这是公平口径的必然结果，不是 bug）；② 目标销毁后再下 → `-6`；③ 不给攻击地面点（engine 的 Attack 支持地面坐标，我们只做了实体）；④ 不区分「强制攻击」与「移动中攻击」 |
 | `stop` | opcode 3 → `Guard`(5) | ① 语义是**原地守卫**（会还击、会追击），**不是**引擎的 `Stop`(13)；② 需要「完全不动」请用 `mission 13`；③ 停机后仍受引擎 AI 影响（Guard 会转向） |
-| `deploy` | opcode 4，按目标类型分派 | ① Unit：`TryToDeploy`/`Deploy`（MCV/可展开单位）；`TryToDeploy` 失败时兜底 `Deploy()`，**可能强行展开不该展开的单位**；展开后的新对象是**新 id**（旧 id 失效，实测 MCV 141 → 建造厂新 id）。② Infantry：`TechnoClass::ClickedEvent(EventType::Deploy)`，GI/Guardian GI 可部署/收起；实测 `is_deployed` 0↔1。③ Building：同一 ClickedEvent；失败用 `TogglePrimaryFactory`/`SetPrimaryFactory` 兜底（必要时懒建 `FactoryClass`），切换主要建筑；读 `is_primary` 确认。④ 目标类型不支持时回 `-7`；步兵/建筑没有新建筑产物，`post_state=2` 后看实体字段 |
+| `deploy` | opcode 4，按目标类型分派 | MCV 只启动一次原生展开，等同一辆车消失且新建筑出现；地基有障碍时可先移动，到位后重试。步兵和建筑走游戏原生操作；切主要工厂时，已是主工厂便跳过。`post_state=2` 代表尚待结算，读后续帧确认。 |
 | `guard` | `mission 5` | ① 与 `stop` 同义（`stop` 就是下 Guard）；② `Area Guard`(11) 单独可用，但**半径由引擎定**，不可配 |
 | `hunt` | `mission 15` | ① 引擎 Hunt = **主动搜索并攻击**，不是「探图」（不会系统扫全图）；② 对空/对地由武器决定，训练侧不能指定目标类型；③ 会脱离玩家控制直到任务结束 |
 | `retreat` | `mission 4` | ① 引擎 Retreat 的「退到哪」由引擎自己算（回基地/远离敌人），**不接受目标点**；② 对建筑/步兵语义弱（主要用于载具） |
@@ -79,7 +79,7 @@
 | `enter` | `mission 7`（Enter）+ 目标 | 需要运输载具/可进入建筑；进入后**乘客 id 会变**（obs 的 `passengers` 位要重读） |
 | `unload` | `mission 16`（Unload）+ 目标 | 「卸到哪」由引擎选最近空地；不能指定落点 |
 | `repair_building` | `mission 20`（Repair）+ 建筑目标 | 与 `repair` 同一条路；引擎**没有**单独的 RepairBuilding 任务（21 项任务表里没有） |
-| `place_building` | opcode 6 | ① 需要**已完工待放**状态（`FactoryClass` 产物 + `IsSuspended`），本轮没有构造出该状态；② 目标格不可放时**自动在 0..6 环内换格**，调用方必须读回执/obs 才知道实际落点；③ 与 `canplace`(opcode 7) 同源判定 |
+| `place_building` | opcode 6 | 只从当前房屋工厂选取指定类型的已完工待放产物。目标是地基原点，非法时拒绝，不换格；实体坐标可落在地基中心。地基检查和 `canplace` 同源，落地后释放本次使用的队列。 |
 
 ### 2.3 已实现但危险（必须单列）
 
@@ -103,7 +103,7 @@
 opcode 1 move      ──► SetDestination + Mission::Move(2)      ← explore（航点）、mine（先移动）
 opcode 2 attack    ──► SetTarget + Mission::Attack(1)        ← auto_attack（配合 guard）
 opcode 3 stop      ──► Mission::Guard(5)                     ← guard
-opcode 4 deploy    ──► TryToDeploy / Deploy
+opcode 4 deploy    ──► TryToDeploy / ClickedEvent
 opcode 5 produce   ──► DemandProduction + Unsuspend           ⚠️ 危险（P3b-2）
 opcode 6 place     ──► CanPlaceHere + Unlimbo                 ← place_building
 opcode 7 canplace  ──► BuildingTypeClass::CanPlaceHere        （查询，无副作用）
