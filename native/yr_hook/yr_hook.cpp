@@ -7252,10 +7252,15 @@ static bool ExecuteCommand(CtrlSlot& s, long opcode, long entId, long p1, long p
                 // Chrono Sphere 是两段式：第一段 ChronoSphere 记起点，第二段 ChronoWarp 落终点。
                 // AI 路径就是 pOwner->Fire_SW(Sphere, src) + Fire_SW(Warp, dst)。
                 SuperClass* pWarp = nullptr;
+                char requestedPostType[sizeof(s.type_ini_name)] = {};
+                memcpy(requestedPostType, s.type_ini_name, sizeof(requestedPostType));
+                requestedPostType[sizeof(requestedPostType) - 1] = '\0';
                 if (twoStage) {
                     for (int i = 0; i < pOwner->Supers.Count && !pWarp; ++i) {
                         SuperClass* const c = pOwner->Supers.GetItem(i);
-                        if (c && c->Type && c->Type->Type == SuperWeaponType::ChronoWarp)
+                        if (c && c->Type && c->Type->Type == SuperWeaponType::ChronoWarp
+                                && (!requestedPostType[0]
+                                    || _stricmp(c->Type->Name, requestedPostType) == 0))
                             pWarp = c;
                     }
                 }

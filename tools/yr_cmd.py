@@ -443,7 +443,7 @@ class CommandBatch:
         self.published = True
 
 
-def send(p, cmd, unit=0, target=0, cell=(0, 0), type_name="", house=-1, req="", wait=0.0,
+def send(p, cmd, unit=0, target=0, cell=(0, 0), type_name="", type_name2="", house=-1, req="", wait=0.0,
          opcode=0, mission=None, raw_p1=None, raw_p2=None, batch=None) -> dict:
     """下一条命令（库入口）。返回 {status, status_text, fault, fault_text, pre_state, ...,
     error, done_frame, latency_ms}。
@@ -516,7 +516,7 @@ def send(p, cmd, unit=0, target=0, cell=(0, 0), type_name="", house=-1, req="", 
         type_id = type_name
     elif cmd == "swfire2":
         # PreClick 两段式（opcode 22）：p1/p2 = 起点格；unit = 终点格打包 (y<<16)|x；
-        # type_hash = 超武名 hash（本机玩家专用）。
+        # type_hash = 起点超武名 hash（本机玩家专用）；type_ini_name 可选携带指定后段超武名。
         if not type_name:
             return {"error": "swfire2 需要 type_name（超武名，例如 Chrono Sphere）"}
         p1, p2 = int(cell[0]), int(cell[1])
@@ -552,7 +552,8 @@ def send(p, cmd, unit=0, target=0, cell=(0, 0), type_name="", house=-1, req="", 
     lo, hi = req_key(req) if req else (0, 0)
     slot = {"seq": seq, "opcode": op, "entity_id": unit, "p1": p1, "p2": p2,
             "req_lo": lo, "req_hi": hi, "type_hash": signed32(fnv1a(type_name)) if type_name else 0,
-            "type_id": type_id}
+            "type_id": type_id,
+            "type_ini_name": type_name2 if cmd == "swfire2" else ""}
     t0 = time.perf_counter()
     if plan:
         batch.payload.extend(pack_slot(slot))

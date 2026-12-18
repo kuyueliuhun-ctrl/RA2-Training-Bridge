@@ -517,15 +517,15 @@ class Bridge:
         """
         return self.cmd("swfire", unit=house, cell=(x, y), type_name=sw_name, **kw)
 
-    def swfire2(self, sw_name: str, src, dst, **kw) -> dict:
+    def swfire2(self, sw_name: str, src, dst, post_name: str = "", **kw) -> dict:
         """PreClick 超武两段式（opcode 22）：src=起点格，dst=终点格。
 
-        用于 Chrono Sphere：引擎把起点写进 SuperClass::ChronoMapCoords，ClickFire 的终点格才触发
-        Launch；当前只支持本机玩家。
+        用于 Chrono Sphere / Chronolift：引擎把起点写进 SuperClass::ChronoMapCoords，ClickFire 的
+        终点格才触发 Launch；当前只支持本机玩家。post_name 可指定配套的第二段超武类型名。
         """
         packed = ((int(dst[1]) & 0xFFFF) << 16) | (int(dst[0]) & 0xFFFF)
         return self.cmd("swfire2", unit=packed, cell=(int(src[0]), int(src[1])),
-                        type_name=sw_name, **kw)
+                        type_name=sw_name, type_name2=post_name, **kw)
 
     def swcharge(self, sw_name: str, house=-1, **kw) -> dict:
         """测试/训练辅助：把指定超武直接设为 ready（opcode 23）。"""
